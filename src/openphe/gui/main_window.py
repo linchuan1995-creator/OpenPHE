@@ -204,7 +204,7 @@ class MainWindow(QMainWindow):
         self.right_tabs.addTab(self.results_panel, "计算结果")
         self.right_tabs.addTab(self.sizing_panel, "选型反算")
         self.right_tabs.addTab(self.calib_panel, "试验标定")
-        self.right_tabs.addTab(self.sweep_panel, "扫描与 IPLV")
+        self.right_tabs.addTab(self.sweep_panel, "扫描与部分负荷")
         self.right_tabs.setCurrentWidget(self.preview_panel)
         self.right_tabs.currentChanged.connect(self._on_right_tab_changed)
 
