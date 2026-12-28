@@ -32,6 +32,8 @@ def detect_refprop_path(custom_path: str = "") -> str:
         if p.is_dir() and ((p / "REFPRP64.DLL").is_file() or (p / "REFPROP.DLL").is_file()):
             return str(p)
         return ""
+    if os.environ.get("OPENPHE_DISABLE_REFPROP", "").strip().lower() in ("1", "true", "yes"):
+        return ""
     candidates: list[str] = []
     for env_key in ("RPPREFIX", "RPprefix", "REFPROP_PATH"):
         v = os.environ.get(env_key, "").strip()
@@ -409,8 +411,9 @@ class PropertyEngine:
         try:
             rho = float(CP.PropsSI("D", "T", T_K, "P", P_Pa, cp_name))
         except Exception as exc:
+            err_l = str(exc).lower()
             # Handle zeotropic blend T-P inside two-phase glide region (e.g. R407C in CoolProp-only mode)
-            if (not is_incomp) and ("two-phase" in str(exc).lower() or "pseudo-pure" in str(exc).lower()):
+            if (not is_incomp) and ("two-phase" in err_l or "pseudo-pure" in err_l):
                 sat = self._cp_saturation_P(cp_name, P_kPa)
                 if sat.T_bub_C - 0.05 <= T_C <= sat.T_dew_C + 0.05 and sat.glide_K > 0.05:
                     x_est = max(0.0, min(1.0, (T_C - sat.T_bub_C) / max(sat.glide_K, 1e-4)))
@@ -418,12 +421,15 @@ class PropertyEngine:
                     st_2p.T_C = float(T_C)
                     st_2p.backend_used = "CoolProp (滑移两相)"
                     return st_2p
-            raise
+            # Handle pure fluid landing within 1e-4% of saturation boundary
+            if (not is_incomp) and ("saturation" in err_l or "within 1e-4" in err_l):
+                T_K = T_K + 0.02
+                T_C = T_K - 273.15
+                rho = float(CP.PropsSI("D", "T", T_K, "P", P_Pa, cp_name))
+            else:
+                raise
         h = float(CP.PropsSI("H", "T", T_K, "P", P_Pa, cp_name))
         cp = float(CP.PropsSI("C", "T", T_K, "P", P_Pa, cp_name))
-        k = float(CP.PropsSI("L", "T", T_K, "P", P_Pa, cp_name))
-        mu = float(CP.PropsSI("V", "T", T_K, "P", P_Pa, cp_name))
-        pr = cp * mu / max(k, 1e-8)
         phase = "liquid"
         q = -1.0
         if not is_incomp:
@@ -433,12 +439,22 @@ class PropertyEngine:
                     phase, q = "two_phase", q_cp
                 else:
                     ph_str = CP.PhaseSI("T", T_K, "P", P_Pa, cp_name).lower()
-                    if "supercritical" in ph_str:
+                    if ph_str == "supercritical":
                         phase, q = "supercritical", 2.0
                     elif "gas" in ph_str:
                         phase, q = "vapor", 1.5
             except Exception:
                 pass
+        try:
+            k = float(CP.PropsSI("L", "T", T_K, "P", P_Pa, cp_name))
+        except Exception:
+            # Fallback for newer HFOs (e.g. R1336mzz(Z)) lacking CoolProp conductivity correlation
+            k = 0.015 if phase in ("vapor", "supercritical") else 0.075
+        try:
+            mu = float(CP.PropsSI("V", "T", T_K, "P", P_Pa, cp_name))
+        except Exception:
+            mu = 1.2e-5 if phase in ("vapor", "supercritical") else 2.8e-4
+        pr = cp * mu / max(k, 1e-8)
         tag = "CoolProp INCOMP" if is_incomp else "CoolProp"
         return FluidState(
             T_C=T_C, P_kPa=P_kPa, rho=rho, h=h, cp=cp, k=k, mu=mu, Pr=pr,
@@ -597,10 +613,11 @@ class PropertyEngine:
 
         # CoolProp HP flash
         P_Pa = float(P_kPa) * 1000.0
+        sat_cp: Optional[SaturationState] = None
         try:
-            sat = self.saturation_P(fluid_id, P_kPa)
-            if sat.h_l <= h_J_kg <= sat.h_g:
-                x = (h_J_kg - sat.h_l) / max(sat.h_fg, 1.0)
+            sat_cp = self.saturation_P(fluid_id, P_kPa)
+            if sat_cp.h_l <= h_J_kg <= sat_cp.h_g:
+                x = (h_J_kg - sat_cp.h_l) / max(sat_cp.h_fg, 1.0)
                 return self.state_PQ(fluid_id, P_kPa, x)
         except Exception:
             pass
@@ -608,6 +625,22 @@ class PropertyEngine:
             T_K = float(CP.PropsSI("T", "H", float(h_J_kg), "P", P_Pa, cp_name))
             return self._cp_state_TP(cp_name, T_K - 273.15, P_kPa, is_incomp=False)
         except Exception:
+            if sat_cp is not None:
+                if h_J_kg < sat_cp.h_l:
+                    ref = self.state_PQ(fluid_id, P_kPa, 0.0)
+                    T_ext = sat_cp.T_bub_C + (h_J_kg - sat_cp.h_l) / max(sat_cp.cp_l, 500.0)
+                    return FluidState(
+                        T_C=T_ext, P_kPa=P_kPa, rho=sat_cp.rho_l, h=h_J_kg, cp=sat_cp.cp_l,
+                        k=sat_cp.k_l, mu=sat_cp.mu_l, Pr=sat_cp.Pr_l, phase="liquid",
+                        quality=-1.0, backend_used=ref.backend_used,
+                    )
+                ref = self.state_PQ(fluid_id, P_kPa, 1.0)
+                T_ext = sat_cp.T_dew_C + (h_J_kg - sat_cp.h_g) / max(sat_cp.cp_g, 500.0)
+                return FluidState(
+                    T_C=T_ext, P_kPa=P_kPa, rho=sat_cp.rho_g, h=h_J_kg, cp=sat_cp.cp_g,
+                    k=sat_cp.k_g, mu=sat_cp.mu_g, Pr=sat_cp.Pr_g, phase="vapor",
+                    quality=1.5, backend_used=ref.backend_used,
+                )
             ref = self.state_TP(fluid_id, max(5.0, T_guess_C), P_kPa)
             T_ext = ref.T_C + (h_J_kg - ref.h) / max(ref.cp, 500.0)
             return FluidState(

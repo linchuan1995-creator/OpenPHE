@@ -8,6 +8,7 @@ from pathlib import Path
 from openpyxl import Workbook
 from openpyxl.styles import Alignment, Font, PatternFill
 
+from ..correlations.validation import get_cached_validation_map, get_correlation_stats
 from ..models.project import PHEProject
 from ..properties.catalog import friendly_fluid_label
 from ..solver.segmented import SimulationResult
@@ -72,6 +73,12 @@ def export_result_excel(project: PHEProject, result: SimulationResult, filepath:
     sv = project.solver
     oil_h_txt = "无油系统 (0%)" if op.hot.oil_free or op.hot.oil_conc_pct <= 0 else f"含油 {op.hot.oil_conc_pct:.1f}%"
     oil_c_txt = "无油系统 (0%)" if op.cold.oil_free or op.cold.oil_conc_pct <= 0 else f"含油 {op.cold.oil_conc_pct:.1f}%"
+
+    def _fmt_val(corr_id: str, cat: str) -> str:
+        st_v = get_correlation_stats(corr_id, cat)
+        if st_v.n_points <= 0:
+            return f"{corr_id} (自定义/未对照实验验证)"
+        return f"N={st_v.n_points}, MAPE={st_v.mape_pct:.1f}%, Bias={st_v.bias_pct:+.1f}%, ±30%={st_v.within_30_pct:.0f}%"
 
     rows: list[tuple[str, ...]] = [
         ("一、结构与几何参数",),
@@ -139,6 +146,8 @@ def export_result_excel(project: PHEProject, result: SimulationResult, filepath:
         ("",),
         ("四、采用文献关联式、物性引擎与工程校核审计信息",),
         ("单相关联式 (热/冷)", f"{sv.sp_corr_hot} / {sv.sp_corr_cold}", "蒸发 / 冷凝关联式", f"{sv.evap_corr} / {sv.cond_corr}", f"两相压降: {sv.tp_dp_corr}"),
+        ("单相传热实验验证 (热/冷)", _fmt_val(sv.sp_corr_hot, "single_phase_htc"), "单相摩擦实验验证 (热/冷)", _fmt_val(sv.sp_corr_hot, "single_phase_dp"), f"适用范围: {get_correlation_stats(sv.sp_corr_hot, 'single_phase_htc').applicability_range}"),
+        ("两相传热实验验证 (蒸/冷)", f"蒸: {_fmt_val(sv.evap_corr, 'evaporation')} | 冷: {_fmt_val(sv.cond_corr, 'condensation')}", "两相压降实验验证", _fmt_val(sv.tp_dp_corr, "two_phase_dp"), f"适用: {get_correlation_stats(sv.evap_corr, 'evaporation').applicability_range}"),
         ("物性模式 / 实际后端", f"{sv.property_backend} ({result.backend_hot} + {result.backend_cold})", "分段数 / 收敛状态", f"N={sv.n_segments}, {'已收敛' if result.converged else '未收敛'} [{result.solver_method}] ({result.iterations} iter)", f"标定倍率 ht={sv.calib_ht_scale:.4f}, dp={sv.calib_dp_scale:.4f}"),
         ("承压与设计限值", f"P_des={a.P_design_MPa:.2f} MPa, T_des={a.T_design_C:.1f}°C", "接管布置", f"{ps.nozzle_layout} 型 ({ps.label})", f"壁面黏度修正: {'启用' if sv.enable_wall_viscosity else '关闭'}"),
         ("工程适用边界说明", "本计算书基于公开文献通用关联式，用于热力/水力校核与方案初筛；正式报价建议结合实测板型标定，且不替代 ASME / GB 150 承压强度机械设计。", "", "", ""),
@@ -187,6 +196,30 @@ def export_result_excel(project: PHEProject, result: SimulationResult, filepath:
             round(s.Q_seg_W, 1), round(s.dP_hot_cum_kPa, 4), round(s.dP_cold_cum_kPa, 4),
             round(s.Re_hot, 1), round(s.Re_cold, 1),
         ])
+
+    # Sheet 3: Open-Literature Experimental Validation Benchmark (MAPE / Bias / Scope)
+    ws3 = wb.create_sheet("实验验证基准 (MAPE_Bias)")
+    ws3.append([
+        "验证维度", "关联式 ID", "关联式名称", "验证状态", "实测样本数 N",
+        "MAPE (%)", "Bias (%)", "±20% 命中率 (%)", "±30% 命中率 (%)",
+        "适用范围", "验证工质", "实验数据源", "原文献全库说明",
+    ])
+    for c in ws3[1]:
+        c.font = hdr_font
+        c.fill = sec_fill
+    for st_v in get_cached_validation_map().values():
+        ws3.append([
+            st_v.category_cn, st_v.corr_id, st_v.display_name, st_v.status_badge, st_v.n_points,
+            round(st_v.mape_pct, 2), round(st_v.bias_pct, 2),
+            round(st_v.within_20_pct, 1), round(st_v.within_30_pct, 1),
+            st_v.applicability_range, st_v.validated_fluids, st_v.dataset_sources,
+            st_v.published_benchmark_note,
+        ])
+    for col_l, w_col in (
+        ("A", 18), ("B", 22), ("C", 30), ("D", 18), ("E", 13),
+        ("F", 11), ("G", 11), ("H", 14), ("I", 14), ("J", 36), ("K", 26), ("L", 34), ("M", 34),
+    ):
+        ws3.column_dimensions[col_l].width = w_col
 
     wb.save(out)
     return out

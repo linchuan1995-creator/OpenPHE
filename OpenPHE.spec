@@ -12,6 +12,7 @@ a = Analysis(
     datas=[
         (str(project_root / "LICENSE"), "."),
         (str(project_root / "README.md"), "."),
+        (str(project_root / "data" / "experimental_benchmarks.json"), "data"),
     ],
     hiddenimports=[
         "ctREFPROP",

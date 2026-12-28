@@ -449,7 +449,7 @@ class MainWindow(QMainWindow):
         super().closeEvent(event)
 
     def _show_literature(self) -> None:
-        dlg = LiteratureDialog(self)
+        dlg = LiteratureDialog(self, engine=self._engine)
         dlg.exec()
 
     def _show_about(self) -> None:
@@ -459,12 +459,13 @@ class MainWindow(QMainWindow):
             "OpenPHE — 完全独立净室开发的开源板式换热器设计仿真软件 (MIT License)\n\n"
             "【物性引擎说明】\n"
             "• 优先调用用户本机合法安装的 NIST REFPROP 10（纯质流体、制冷剂及 .MIX 混合制冷剂；发行包不含 REFPROP 商业 DLL）\n"
-            "• 未检测到 REFPROP 时自动协同 CoolProp（含任意自定义浓度乙二醇/丙二醇/盐水载冷剂与导热油）\n\n"
-            "【公开文献关联式】\n"
-            "• 单相传热与压降: Martin (1996) / VDI Heat Atlas, Wanniarachchi (1995), Muley & Manglik (1999), Kumar (1984), Chisholm & Wanniarachchi (1992)\n"
-            "• 两相蒸发沸腾: Amalfi et al. (2016), Han, Lee & Kim (2003), Longo et al. (2015)\n"
-            "• 两相冷凝: Longo et al. (2015), Shah (1979/2016 修正), Yan, Lio & Lin (1999)\n"
-            "• 两相压降: Friedel (1979), Lockhart-Martinelli (Chisholm C=8), Homogeneous\n\n"
+            "• 未检测到 REFPROP 时自动协同开源 CoolProp（含任意自定义浓度乙二醇/丙二醇/盐水载冷剂与导热油）\n\n"
+            "【公开文献关联式与实验验证】\n"
+            "• 单相传热与压降: Martin (1996) / VDI N6, Dović (2009), Wanniarachchi (1995), Muley & Manglik (1999), Kumar (1984), CW (1992)\n"
+            "• 两相蒸发沸腾: Amalfi et al. (2016), Longo et al. (2015), Han, Lee & Kim (2003), Huang (2012)\n"
+            "• 两相冷凝: Longo et al. (2015), Han, Lee & Kim (2003), Shah (1979/2016), Yan, Lio & Lin (1999)\n"
+            "• 两相压降: Friedel (1979), MSH (1986), Amalfi (2016), Lockhart-Martinelli (C=8), Homogeneous\n"
+            "• 内置公开文献 (h, ΔP) 实测基准库，支持在「文献与关联式库」与 Excel 计算书中实时审计 MAPE / Bias / 适用范围\n\n"
             "【工程适用边界】\n"
             "• 适用于热力/水力校核、方案初筛与试验标定；不替代 ASME / GB 150 承压强度机械设计。",
         )

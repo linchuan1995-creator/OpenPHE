@@ -1,0 +1,103 @@
+name: OpenPHE CI & Windows Build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  test-coolprop-only:
+    name: Test (CoolProp-only, ${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux Qt offscreen libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libegl1 libgl1 libxkbcommon0 libfontconfig1 libdbus-1-3 libglib2.0-0
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+
+      - name: Sync Python dependencies
+        run: uv sync --frozen
+
+      - name: Run full unit, benchmark, and experimental validation suite (CoolProp-only)
+        env:
+          QT_QPA_PLATFORM: offscreen
+          OPENPHE_DISABLE_REFPROP: "1"
+          PYTHONPATH: src
+        run: uv run python -m unittest discover -s tests -v
+
+  build-windows-exe:
+    name: Build & Smoke-Test Windows EXE
+    needs: test-coolprop-only
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+
+      - name: Sync dependencies + PyInstaller
+        run: |
+          uv sync --frozen
+          uv pip install pyinstaller
+
+      - name: Build standalone OpenPHE.exe
+        run: |
+          uv run pyinstaller --clean --noconfirm OpenPHE.spec
+          New-Item -ItemType Directory -Force -Path dist\OpenPHE\data | Out-Null
+          Copy-Item data\plate_library.json dist\OpenPHE\data\plate_library.json -Force
+          Copy-Item data\experimental_benchmarks.json dist\OpenPHE\data\experimental_benchmarks.json -Force
+
+      - name: Offscreen launch smoke test
+        shell: pwsh
+        run: |
+          $env:QT_QPA_PLATFORM = 'offscreen'
+          $env:OPENPHE_DISABLE_REFPROP = '1'
+          $p = Start-Process -FilePath 'dist\OpenPHE\OpenPHE.exe' -PassThru -NoNewWindow
+          Start-Sleep -Seconds 6
+          if ($p.HasExited) {
+            Write-Error "OpenPHE.exe exited prematurely with code $($p.ExitCode)"
+            exit 1
+          }
+          Stop-Process -Id $p.Id -Force
+          Write-Host "SMOKE TEST PASSED: dist\OpenPHE\OpenPHE.exe"
+
+      - name: Package OpenPHE-win64.zip
+        shell: pwsh
+        run: |
+          Compress-Archive -Path 'dist\OpenPHE\*' -DestinationPath 'OpenPHE-win64.zip' -Force
+
+      - name: Upload Windows build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: OpenPHE-win64
+          path: OpenPHE-win64.zip
+          retention-days: 30
+
+      - name: Publish GitHub Release on version tags
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: OpenPHE-win64.zip
+          generate_release_notes: true

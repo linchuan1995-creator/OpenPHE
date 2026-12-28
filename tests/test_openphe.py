@@ -110,7 +110,8 @@ class TestPropertyEngine(unittest.TestCase):
 
     def test_refrigeration_cycle_helper(self) -> None:
         cyc = self.eng.compute_vapor_compression_cycle("R410A", 2.0, 45.0, 5.0, 5.0, 30.0)
-        self.assertIn("REFPROP", str(cyc["backend"]))
+        expected_backend = "REFPROP" if self.eng.refprop_available else "CoolProp"
+        self.assertIn(expected_backend, str(cyc["backend"]))
         self.assertTrue(0.15 < float(cyc["x_evap_in"]) < 0.40)
         self.assertTrue(65.0 < float(cyc["T_cond_in_C"]) < 95.0)
         self.assertTrue(2.5 < float(cyc["COP_cool"]) < 5.0)
@@ -122,12 +123,13 @@ class TestSegmentedSolverAndExport(unittest.TestCase):
         cls.eng = PropertyEngine("auto")
 
     def test_all_four_duty_templates(self) -> None:
+        expected_backend = "REFPROP" if self.eng.refprop_available else "CoolProp"
         # 1. Glycol chiller (BPHE)
         p_gly = make_template_project("glycol_chiller")
         r_gly = solve_project(p_gly, self.eng)
         self.assertTrue(r_gly.converged)
         self.assertLess(r_gly.energy_balance_err_pct, 0.5)
-        self.assertIn("REFPROP", r_gly.backend_hot)
+        self.assertIn(expected_backend, r_gly.backend_hot)
         self.assertEqual(r_gly.backend_cold, "CoolProp INCOMP")
         self.assertGreater(r_gly.Q_total_kW, 50.0)
         self.assertGreater(r_gly.dp_hot.hydraulic_kPa, 1.0)
@@ -139,7 +141,7 @@ class TestSegmentedSolverAndExport(unittest.TestCase):
         r_ev = solve_project(p_ev, self.eng)
         self.assertTrue(r_ev.converged)
         self.assertLess(r_ev.energy_balance_err_pct, 0.5)
-        self.assertIn("REFPROP", r_ev.backend_cold)
+        self.assertIn(expected_backend, r_ev.backend_cold)
         self.assertEqual(r_ev.phase_cold_in, "two_phase")
         self.assertEqual(r_ev.phase_cold_out, "vapor")
         self.assertGreater(r_ev.zones_cold.two_phase_area_pct, 30.0)
@@ -150,7 +152,7 @@ class TestSegmentedSolverAndExport(unittest.TestCase):
         r_cd = solve_project(p_cd, self.eng)
         self.assertTrue(r_cd.converged)
         self.assertLess(r_cd.energy_balance_err_pct, 0.5)
-        self.assertIn("REFPROP", r_cd.backend_hot)
+        self.assertIn(expected_backend, r_cd.backend_hot)
         self.assertEqual(r_cd.phase_hot_in, "vapor")
         self.assertEqual(r_cd.phase_hot_out, "liquid")
         self.assertGreater(r_cd.zones_hot.superheated_area_pct, 5.0)
@@ -209,7 +211,7 @@ class TestSegmentedSolverAndExport(unittest.TestCase):
             base.save(proj_p)
 
             wb = load_workbook(xlsx)
-            self.assertEqual(wb.sheetnames, ["设计计算书", "沿程分段分布"])
+            self.assertEqual(wb.sheetnames, ["设计计算书", "沿程分段分布", "实验验证基准 (MAPE_Bias)"])
             self.assertGreater(wb["沿程分段分布"].max_row, 15)
             self.assertGreater(csv_p.stat().st_size, 400)
             loaded = PHEProject.load(proj_p)
@@ -784,8 +786,11 @@ class TestPySide6HeadlessGUI(unittest.TestCase):
         app = QApplication.instance() or QApplication([])
         win = MainWindow()
         try:
-            # 1. Verify REFPROP badge visible
-            self.assertIn("REFPROP", win.lbl_rp_status.text())
+            # 1. Verify property backend status badge visible (works with or without REFPROP)
+            self.assertTrue(
+                ("REFPROP" in win.lbl_rp_status.text()) or ("CoolProp" in win.lbl_rp_status.text()),
+                msg=f"Unexpected backend badge: {win.lbl_rp_status.text()}",
+            )
 
             # 2. Verify BPHE hides gasket fields & GPHE shows gasket fields
             win.struct_panel.tabs.setCurrentIndex(1)

@@ -44,11 +44,23 @@ uv run python -m openphe.main
 .venv\Scripts\python.exe -m openphe.main
 ```
 
-### 运行全量自动化测试（26 项单元测试与回归基准）
+### 运行全量自动化测试（27 项单元测试、公开实验基准与回归验证）
+
+支持 **NIST REFPROP + CoolProp** 与 **纯 CoolProp-only（无 REFPROP 环境）** 双模式全量通过：
 
 ```powershell
+# 默认自动模式（检测本机 REFPROP 或自动走 CoolProp）
+.venv\Scripts\python.exe -m unittest discover -s tests -v
+
+# 强制模拟无 REFPROP 环境的纯 CoolProp-only CI 模式
+$env:OPENPHE_DISABLE_REFPROP="1"; $env:QT_QPA_PLATFORM="offscreen"
 .venv\Scripts\python.exe -m unittest discover -s tests -v
 ```
+
+### 公开实验 `(h, ΔP)` 验证数据集与 CI/CD 构建
+
+- 内置 `data/experimental_benchmarks.json`（涵盖 Muley & Manglik 1999、Focke 1985 / Dović 2009、Longo 2007–2015、Han-Lee-Kim 2003、Yan & Lin 1999 等公开文献实测基准点），软件内「文献与关联式库 → 公开实验数据验证 (MAPE / Bias)」、计算结果页及 Excel 计算书第 3 工作表均自动展示各关联式的 `N / MAPE / Bias / ±30% 命中率 / 适用范围`。
+- GitHub Actions（`.github/workflows/ci.yml`）在每次提交自动执行 **Ubuntu + Windows 纯 CoolProp-only 全量测试** 并自动打包上传 `OpenPHE-win64.zip` 独立可执行构建包。
 
 ### 打包 Windows 独立可执行程序
 
