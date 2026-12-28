@@ -1,0 +1,273 @@
+"""Correlation and numerical solver settings panel."""
+
+from __future__ import annotations
+
+from typing import Optional
+
+from PySide6.QtCore import Signal
+from PySide6.QtWidgets import (
+    QCheckBox,
+    QComboBox,
+    QDoubleSpinBox,
+    QFileDialog,
+    QFormLayout,
+    QGroupBox,
+    QHBoxLayout,
+    QLineEdit,
+    QPushButton,
+    QSpinBox,
+    QVBoxLayout,
+    QWidget,
+)
+
+from ..correlations.single_phase import SINGLE_PHASE_CORRELATIONS
+from ..correlations.two_phase import (
+    CONDENSATION_CORRELATIONS,
+    EVAPORATION_CORRELATIONS,
+    TWO_PHASE_DP_CORRELATIONS,
+)
+from ..models.project import PHEProject, SolverSettings
+
+
+def _dspin(lo: float, hi: float, dec: int, step: float, val: float) -> QDoubleSpinBox:
+    sb = QDoubleSpinBox()
+    sb.setRange(lo, hi)
+    sb.setDecimals(dec)
+    sb.setSingleStep(step)
+    sb.setValue(val)
+    return sb
+
+
+class CorrelationPanel(QWidget):
+    """Select literature correlations, numerical discretization, and calibration multipliers."""
+
+    settingsChanged = Signal()
+    refpropPathChanged = Signal(str)
+
+    def __init__(self, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self._loading = False
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(6, 6, 6, 6)
+
+        grp_c = QGroupBox("传热与压降公开文献关联式")
+        cf = QFormLayout(grp_c)
+
+        self.cmb_sp_hot = QComboBox()
+        self.cmb_sp_cold = QComboBox()
+        for code, desc in SINGLE_PHASE_CORRELATIONS:
+            self.cmb_sp_hot.addItem(desc, code)
+            self.cmb_sp_cold.addItem(desc, code)
+
+        self.cmb_evap = QComboBox()
+        for code, desc in EVAPORATION_CORRELATIONS:
+            self.cmb_evap.addItem(desc, code)
+
+        self.cmb_cond = QComboBox()
+        for code, desc in CONDENSATION_CORRELATIONS:
+            self.cmb_cond.addItem(desc, code)
+
+        self.cmb_tp_dp = QComboBox()
+        for code, desc in TWO_PHASE_DP_CORRELATIONS:
+            self.cmb_tp_dp.addItem(desc, code)
+
+        cf.addRow("热侧单相关联式:", self.cmb_sp_hot)
+        cf.addRow("冷侧单相关联式:", self.cmb_sp_cold)
+        cf.addRow("蒸发沸腾关联式:", self.cmb_evap)
+        cf.addRow("冷凝相变关联式:", self.cmb_cond)
+        cf.addRow("两相压降模型:", self.cmb_tp_dp)
+        root.addWidget(grp_c)
+
+        grp_n = QGroupBox("分段求解、收敛控制与试验修正")
+        nf = QFormLayout(grp_n)
+        self.sp_nseg = QSpinBox()
+        self.sp_nseg.setRange(12, 100)
+        self.sp_nseg.setValue(40)
+        self.sp_max_iter = QSpinBox()
+        self.sp_max_iter.setRange(10, 500)
+        self.sp_max_iter.setValue(80)
+        self.sp_tol = _dspin(1e-6, 1e-2, 6, 1e-5, 1e-4)
+        self.sp_ht_scale = _dspin(0.30, 3.00, 4, 0.05, 1.0)
+        self.sp_dp_scale = _dspin(0.30, 3.00, 4, 0.05, 1.0)
+        self.chk_wall_visc = QCheckBox("启用单相壁面黏度修正 (μ/μ_w 真实壁温迭代)")
+        self.chk_wall_visc.setChecked(True)
+        self.chk_wall_visc.toggled.connect(lambda: (not self._loading) and self.settingsChanged.emit())
+
+        rp_row = QHBoxLayout()
+        self.ed_refprop_path = QLineEdit()
+        self.ed_refprop_path.setPlaceholderText("留空自动检测默认安装目录 (如 C:/Program Files (x86)/REFPROP)")
+        self.ed_refprop_path.editingFinished.connect(self._on_rp_path_edited)
+        btn_rp = QPushButton("浏览...")
+        btn_rp.setFixedWidth(64)
+        btn_rp.clicked.connect(self._browse_refprop_dir)
+        rp_row.addWidget(self.ed_refprop_path, 1)
+        rp_row.addWidget(btn_rp)
+
+        nf.addRow("轴向分段数 N:", self.sp_nseg)
+        nf.addRow("最大迭代步数 max_iter:", self.sp_max_iter)
+        nf.addRow("相对收敛容差 tolerance:", self.sp_tol)
+        nf.addRow("传热标定修正倍率:", self.sp_ht_scale)
+        nf.addRow("压降标定修正倍率:", self.sp_dp_scale)
+        nf.addRow("自定义 REFPROP 目录:", rp_row)
+        nf.addRow("", self.chk_wall_visc)
+        root.addWidget(grp_n)
+
+        grp_p = QGroupBox("自定义幂律参数（选 CustomPowerLaw 时生效）")
+        pf = QFormLayout(grp_p)
+        self.sp_C = _dspin(0.01, 5.0, 4, 0.02, 0.30)
+        self.sp_m = _dspin(0.20, 1.20, 3, 0.02, 0.68)
+        self.sp_n = _dspin(0.10, 0.60, 3, 0.02, 0.333)
+        self.sp_K1 = _dspin(0.05, 30.0, 3, 0.1, 1.20)
+        self.sp_n1 = _dspin(-1.00, 0.00, 3, 0.02, -0.25)
+        pf.addRow("Nu = C · Re^m · Pr^n  中 C:", self.sp_C)
+        pf.addRow("雷诺数指数 m:", self.sp_m)
+        pf.addRow("普朗特数指数 n:", self.sp_n)
+        pf.addRow("f_Darcy = K1 · Re^n1  中 K1:", self.sp_K1)
+        pf.addRow("压降指数 n1:", self.sp_n1)
+        root.addWidget(grp_p)
+        root.addStretch(1)
+
+        for w in (self.cmb_sp_hot, self.cmb_sp_cold, self.cmb_evap, self.cmb_cond, self.cmb_tp_dp):
+            w.currentIndexChanged.connect(lambda: (not self._loading) and self.settingsChanged.emit())
+        for w in (
+            self.sp_nseg, self.sp_max_iter, self.sp_tol, self.sp_ht_scale, self.sp_dp_scale,
+            self.sp_C, self.sp_m, self.sp_n, self.sp_K1, self.sp_n1,
+        ):
+            w.valueChanged.connect(lambda: (not self._loading) and self.settingsChanged.emit())
+
+    def _browse_refprop_dir(self) -> None:
+        d = QFileDialog.getExistingDirectory(self, "选择 NIST REFPROP 安装目录", self.ed_refprop_path.text())
+        if d:
+            self.ed_refprop_path.setText(d)
+            self._on_rp_path_edited()
+
+    def _on_rp_path_edited(self) -> None:
+        if not self._loading:
+            self.refpropPathChanged.emit(self.ed_refprop_path.text().strip())
+            self.settingsChanged.emit()
+
+    def get_refprop_path(self) -> str:
+        return self.ed_refprop_path.text().strip()
+
+    def get_settings(self, backend_mode: str = "auto") -> SolverSettings:
+        return SolverSettings(
+            property_backend=backend_mode,
+            refprop_path=self.ed_refprop_path.text().strip(),
+            n_segments=self.sp_nseg.value(),
+            max_iter=self.sp_max_iter.value(),
+            tolerance=self.sp_tol.value(),
+            sp_corr_hot=str(self.cmb_sp_hot.currentData() or "Martin1996"),
+            sp_corr_cold=str(self.cmb_sp_cold.currentData() or "Martin1996"),
+            evap_corr=str(self.cmb_evap.currentData() or "Amalfi2016"),
+            cond_corr=str(self.cmb_cond.currentData() or "LongoCond2015"),
+            tp_dp_corr=str(self.cmb_tp_dp.currentData() or "Friedel1979"),
+            enable_wall_viscosity=self.chk_wall_visc.isChecked(),
+            calib_ht_scale=self.sp_ht_scale.value(),
+            calib_dp_scale=self.sp_dp_scale.value(),
+            custom_C=self.sp_C.value(),
+            custom_m=self.sp_m.value(),
+            custom_n=self.sp_n.value(),
+            custom_K1=self.sp_K1.value(),
+            custom_n1=self.sp_n1.value(),
+        )
+
+    def apply_calibration_scales(self, ht_scale: float, dp_scale: float) -> None:
+        """Apply heat-transfer and pressure-drop scale multipliers without altering active base correlations."""
+        self.sp_ht_scale.setValue(ht_scale)
+        self.sp_dp_scale.setValue(dp_scale)
+
+    def apply_scale_with_base_corr(
+        self,
+        ht_scale: float,
+        dp_scale: float,
+        base_hot: str = "",
+        base_cold: str = "",
+        custom_params: Optional[tuple[float, float, float, float, float]] = None,
+    ) -> None:
+        """Apply a library plate's scale calibration along with its recorded baseline correlations & power-law params."""
+        tgt_h = base_hot or ("Martin1996" if self.cmb_sp_hot.currentData() == "CustomPowerLaw" else "")
+        tgt_c = base_cold or ("Martin1996" if self.cmb_sp_cold.currentData() == "CustomPowerLaw" else "")
+        if tgt_h:
+            idx = self.cmb_sp_hot.findData(tgt_h)
+            if idx >= 0:
+                self.cmb_sp_hot.setCurrentIndex(idx)
+        if tgt_c:
+            idx = self.cmb_sp_cold.findData(tgt_c)
+            if idx >= 0:
+                self.cmb_sp_cold.setCurrentIndex(idx)
+        if custom_params is not None and (tgt_h == "CustomPowerLaw" or tgt_c == "CustomPowerLaw"):
+            c_v, m_v, n_v, k1_v, n1_v = custom_params
+            self.sp_C.setValue(c_v)
+            self.sp_m.setValue(m_v)
+            self.sp_n.setValue(n_v)
+            self.sp_K1.setValue(k1_v)
+            self.sp_n1.setValue(n1_v)
+        self.sp_ht_scale.setValue(ht_scale)
+        self.sp_dp_scale.setValue(dp_scale)
+
+    def reset_plate_library_calibration(self, reset_power_law: bool = False) -> None:
+        """Reset calibration overrides that were previously installed by a calibrated library plate."""
+        self.sp_ht_scale.setValue(1.0)
+        self.sp_dp_scale.setValue(1.0)
+        if reset_power_law:
+            if self.cmb_sp_hot.currentData() == "CustomPowerLaw":
+                idx = self.cmb_sp_hot.findData("Martin1996")
+                if idx >= 0:
+                    self.cmb_sp_hot.setCurrentIndex(idx)
+            if self.cmb_sp_cold.currentData() == "CustomPowerLaw":
+                idx = self.cmb_sp_cold.findData("Martin1996")
+                if idx >= 0:
+                    self.cmb_sp_cold.setCurrentIndex(idx)
+            self.sp_C.setValue(0.30)
+            self.sp_m.setValue(0.68)
+            self.sp_n.setValue(0.333)
+            self.sp_K1.setValue(1.20)
+            self.sp_n1.setValue(-0.25)
+
+    def apply_power_law_params(
+        self, C: float, m: float, K1: float, n1: float, n: Optional[float] = None,
+    ) -> None:
+        idx_h = self.cmb_sp_hot.findData("CustomPowerLaw")
+        idx_c = self.cmb_sp_cold.findData("CustomPowerLaw")
+        if idx_h >= 0:
+            self.cmb_sp_hot.setCurrentIndex(idx_h)
+        if idx_c >= 0:
+            self.cmb_sp_cold.setCurrentIndex(idx_c)
+        self.sp_ht_scale.setValue(1.0)
+        self.sp_dp_scale.setValue(1.0)
+        self.sp_C.setValue(C)
+        self.sp_m.setValue(m)
+        if n is not None:
+            self.sp_n.setValue(n)
+        self.sp_K1.setValue(K1)
+        self.sp_n1.setValue(n1)
+
+    def load_project(self, project: PHEProject) -> None:
+        self._loading = True
+        try:
+            s = project.solver
+            for cmb, val in (
+                (self.cmb_sp_hot, s.sp_corr_hot),
+                (self.cmb_sp_cold, s.sp_corr_cold),
+                (self.cmb_evap, s.evap_corr),
+                (self.cmb_cond, s.cond_corr),
+                (self.cmb_tp_dp, s.tp_dp_corr),
+            ):
+                idx = cmb.findData(val)
+                if idx >= 0:
+                    cmb.setCurrentIndex(idx)
+            self.sp_nseg.setValue(s.n_segments)
+            self.sp_max_iter.setValue(s.max_iter)
+            self.sp_tol.setValue(s.tolerance)
+            self.ed_refprop_path.setText(s.refprop_path)
+            self.chk_wall_visc.setChecked(s.enable_wall_viscosity)
+            self.sp_ht_scale.setValue(s.calib_ht_scale)
+            self.sp_dp_scale.setValue(s.calib_dp_scale)
+            self.sp_C.setValue(s.custom_C)
+            self.sp_m.setValue(s.custom_m)
+            self.sp_n.setValue(s.custom_n)
+            self.sp_K1.setValue(s.custom_K1)
+            self.sp_n1.setValue(s.custom_n1)
+        finally:
+            self._loading = False

@@ -1,0 +1,111 @@
+"""Curated open literature references, correlations, handbooks, and public datasets for PHE/BPHE."""
+
+from __future__ import annotations
+
+LITERATURE_CATALOG: tuple[dict[str, str], ...] = (
+    {
+        "category": "单相传热与压降",
+        "name": "Martin (1996) / VDI Heat Atlas Section N6",
+        "citation": "Martin, H. (1996). A theoretical approach to predict the performance of chevron-type plate heat exchangers. Chem. Eng. Process., 35(4), 301-310.",
+        "scope": "广义 Lévêque 理论关联式；覆盖 β=15°~78°、层流-湍流全区，工业界最权威通用基准。",
+        "status": "已内置 (Martin1996)",
+    },
+    {
+        "category": "单相传热与压降",
+        "name": "Dović, Palm & Švaić (2009)",
+        "citation": "Dović, D., Palm, B., & Švaić, S. (2009). Generalized correlations for predicting heat transfer and pressure drop in plate heat exchanger channels of arbitrary geometry. Int. J. Heat Mass Transfer, 52(19-20), 4553-4563.",
+        "scope": "基于正弦单元流道高宽比 b/Λ 与波纹角 β 的广义关联式，覆盖 Re=10~10⁴ 任意几何板型。",
+        "status": "已内置 (Dovic2009)",
+    },
+    {
+        "category": "单相传热与压降",
+        "name": "Wanniarachchi et al. (1995)",
+        "citation": "Wanniarachchi, A. S., Ratnam, U., Tilton, B. E., & Dutta-Roy, K. (1995). Approximate correlations for chevron-type plate heat exchangers. ASME HTD-Vol. 314, 145-151.",
+        "scope": "层流+湍流立方渐近混合（Re=1~10⁴），对高黏度乙二醇/丙二醇溶液与低 Re 油品过渡区极平滑。",
+        "status": "已内置 (Wanniarachchi1995)",
+    },
+    {
+        "category": "单相传热与压降",
+        "name": "Muley & Manglik (1999)",
+        "citation": "Muley, A., & Manglik, R. M. (1999). Experimental study of turbulent flow heat transfer and pressure drop in a plate heat exchanger with chevron plates. ASME J. Heat Transfer, 121(1), 110-117.",
+        "scope": "显式引入波纹展开系数 Φ 与波纹角 β 多项式，适合不同波深/节距板型的几何优化对比。",
+        "status": "已内置 (MuleyManglik1999)",
+    },
+    {
+        "category": "单相传热与压降",
+        "name": "Kumar (1984) & Chisholm-Wanniarachchi (1992)",
+        "citation": "Kumar, H. (1984). Inst. Chem. Eng. Symp. Ser. 86, 1275-1288; Chisholm & Wanniarachchi (1992).",
+        "scope": "经典商业软件与教科书（Shah & Sekulić / Kakaç）广泛采用的分段幂律公式。",
+        "status": "已内置 (Kumar1984 / CW1992)",
+    },
+    {
+        "category": "两相蒸发沸腾",
+        "name": "Amalfi, Vakili-Farahani & Thome (2016)",
+        "citation": "Amalfi, R. L., Vakili-Farahani, F., & Thome, J. R. (2016). Flow boiling and frictional pressure gradients in plate heat exchangers (Part 1 & 2). Int. J. Refrigeration, 61, 166-203.",
+        "scope": "汇总全球 1903 组实验数据（18种工质，含 HFC/HFO/HC/NH₃/CO₂），按 Bond 数 Bd=4 区分微/宏尺度。",
+        "status": "已内置 (Amalfi2016)",
+    },
+    {
+        "category": "两相蒸发沸腾",
+        "name": "Han, Lee & Kim (2003)",
+        "citation": "Han, D. H., Lee, K. J., & Kim, Y. H. (2003). Experiments on the characteristics of evaporation of R410A in brazed plate heat exchangers. Appl. Therm. Eng., 23, 1209-1225.",
+        "scope": "经典 R410A/R22 钎焊板换蒸发关联式（原实验范围 β=45°~70°，软板 <45° 采用平滑物理外推），显式包含 pitch/Dh 与 Bo。",
+        "status": "已内置 (HanLeeKim2003)",
+    },
+    {
+        "category": "两相蒸发沸腾",
+        "name": "Longo, Mancin, Righetti & Zilio (2015) — 蒸发",
+        "citation": "Longo, G. A., Mancin, S., Righetti, G., & Zilio, C. (2015). A new model for refrigerant boiling inside Brazed Plate Heat Exchangers (BPHEs). Int. J. Heat Mass Transfer, 91, 144-149 (DOI: 10.1016/j.ijheatmasstransfer.2015.07.078).",
+        "scope": "核态沸腾（VDI/Gorenflo 1993 原式 0.58·Φ·h₀·F(p*)·(q/q₀)^0.467 + 未知工质 Cooper 回退）与对流沸腾取包络，对 HFC/HFO/HC 低 GWP 制冷剂吻合度佳。",
+        "status": "已内置 (Longo2015)",
+    },
+    {
+        "category": "两相蒸发沸腾",
+        "name": "Huang, Sheen & Wang (2012)",
+        "citation": "Huang, J., Sheen, J. H., & Wang, C. C. (2012). Heat transfer and pressure drop of R134a and R507A in brazed plate heat exchangers. Int. J. Heat Mass Transfer, 55, 5819-5830.",
+        "scope": "针对 R134a / R507A 等制冷剂钎焊板换蒸发器的核态沸腾主导关联式。",
+        "status": "已内置 (Huang2012)",
+    },
+    {
+        "category": "两相冷凝",
+        "name": "Longo, Righetti & Zilio (2015) — 冷凝",
+        "citation": "Longo, G. A., Righetti, G., & Zilio, C. (2015). A new computational procedure for refrigerant condensation inside herringbone-type Brazed Plate Heat Exchangers. Int. J. Heat Mass Transfer, 82, 530-536 (DOI: 10.1016/j.ijheatmasstransfer.2014.11.032).",
+        "scope": "按当量雷诺数 Re_eq=1600 清晰区分重力主导膜状冷凝与蒸汽剪切强制对流冷凝。",
+        "status": "已内置 (LongoCond2015)",
+    },
+    {
+        "category": "两相冷凝",
+        "name": "Han, Lee & Kim (2003) — 冷凝",
+        "citation": "Han, D. H., Lee, K. J., & Kim, Y. H. (2003). The characteristics of condensation in brazed plate heat exchangers with different chevron angles. J. Korean Phys. Soc., 43(1), 66-73.",
+        "scope": "显式耦合 pitch/Dh 与波纹角的人字板换冷凝关联式，与 Han-Lee-Kim 蒸发配套。",
+        "status": "已内置 (HanLeeKimCond2003)",
+    },
+    {
+        "category": "两相冷凝",
+        "name": "Shah (1979/2016 修正) & Yan, Lio & Lin (1999)",
+        "citation": "Shah, M. M. (1979) Int. J. Heat Mass Transfer 22, 547-556 / (2016) ASHRAE Trans.; Yan, Y. Y., Lio, H. C., & Lin, T. F. (1999) Int. J. Heat Mass Transfer 42, 993-1006.",
+        "scope": "Shah 膜状冷凝倍增法（基于板换液相 h_lo）与 Yan-Lio-Lin 板换冷凝对比模型。",
+        "status": "已内置 (Shah2016 / YanLioLin1999)",
+    },
+    {
+        "category": "两相压降",
+        "name": "Amalfi (2016 Part 2) / Müller-Steinhagen & Heck (1986) / Friedel / LM",
+        "citation": "Amalfi, R. L. et al. (2016) Int. J. Refrigeration 61, 185-203 (1,513 PHE points); Müller-Steinhagen & Heck (1986) Chem. Eng. Process. 20, 297-308; Friedel (1979); Chisholm (1967) C=8.",
+        "scope": "含板换专用 Amalfi 两相摩擦关联式（完整含 We_m、Bd^0.255、β*、ρ* 及 f_D=2·f_tp）、宽干度平滑 MSH (1986) 模型及 Friedel / LM 倍增模型。",
+        "status": "已内置 (Amalfi2016DP / MSH1986 / Friedel / LM)",
+    },
+    {
+        "category": "权威手册与开源数据集",
+        "name": "VDI Heat Atlas / SWEP Handbook / Alfa Laval Thermal Handbook",
+        "citation": "VDI-GVC (2010) VDI Heat Atlas 2nd Ed.; SWEP Refrigerant Handbook; Shah & Sekulić (2003) Fundamentals of Heat Exchanger Design; ASHRAE Handbook — Fundamentals.",
+        "scope": "工程设计规范、非对称流道选型指南、分配器压降、油膜与防冻余量权威参考。",
+        "status": "工程设计参考",
+    },
+    {
+        "category": "权威手册与开源数据集",
+        "name": "NIST REFPROP 10 / CoolProp Melinder / ACHP / Zenodo",
+        "citation": "Lemmon et al. (2018) NIST REFPROP 10; Bell et al. (2014) CoolProp + Melinder (2010) Aqueous Solutions; Purdue ACHP (GitHub); Zenodo PHE Datasets.",
+        "scope": "权威工质物性库、防冻液冰点与输运表、以及开源板换实验验证数据集。",
+        "status": "已集成物性引擎",
+    },
+)

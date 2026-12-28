@@ -1,0 +1,395 @@
+"""True multi-pass thermal-hydraulic network model, end-plate effect, and Bassiouny-Martin maldistribution.
+
+Clean-room implementation strictly grounded in published open literature:
+- Multi-pass plate-stack pass-pairing & mixed counter/co-current network coupling:
+  Kandlikar & Shah (1989), ASME J. Heat Transfer 111(2), 300-313;
+  Shah & Sekulic (2003), Fundamentals of Heat Exchanger Design, Ch. 3 & 7.
+- Finite-plate end-channel single-sided heat transfer correction:
+  Shah & Focke (1988), Plate Heat Exchangers and Their Design Theory, Eq. (27).
+- Analytical U-type & Z-type header flow maldistribution and thermal penalty:
+  Bassiouny & Martin (1984), Chem. Eng. Sci. 39(4), 693-710;
+  Rao, Kumar & Das (2002), Int. J. Heat Mass Transfer 45, 3321-3331.
+"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass, field
+
+
+@dataclass
+class PassBlock:
+    """One contiguous thermal coupling block between hot pass ``p_hot`` and cold pass ``p_cold``."""
+
+    hot_pass: int               # 0-indexed hot pass
+    cold_pass: int              # 0-indexed cold pass
+    n_plates: int               # Number of thermal plates shared between these two passes
+    hot_dir: int                # +1 (top->bottom) or -1 (bottom->top)
+    cold_dir: int               # +1 (top->bottom) or -1 (bottom->top)
+
+    @property
+    def is_counterflow(self) -> bool:
+        return self.hot_dir != self.cold_dir
+
+    @property
+    def area_fraction(self) -> float:
+        return float(self.n_plates)
+
+
+@dataclass
+class MultiPassTopology:
+    """Exact pass-to-pass plate connectivity for arbitrary (N_pass_h / N_pass_c) PHEs."""
+
+    n_pass_hot: int
+    n_pass_cold: int
+    arrangement: str
+    ch_hot_per_pass: list[int]
+    ch_cold_per_pass: list[int]
+    blocks: list[PassBlock] = field(default_factory=list)
+    counterflow_area_pct: float = 100.0
+    parallel_area_pct: float = 0.0
+
+
+def build_multipass_topology(
+    n_channels_hot: int,
+    n_channels_cold: int,
+    n_pass_hot: int,
+    n_pass_cold: int,
+    arrangement: str = "counter",
+    ch_hot_list: list[int] | None = None,
+    ch_cold_list: list[int] | None = None,
+) -> MultiPassTopology:
+    """Trace every thermal plate in the stack to map exact hot-pass vs cold-pass pairing.
+
+    In a plate pack of ``n_ch_h`` hot channels and ``n_ch_c`` cold channels arranged alternately
+    (H0, C0, H1, C1, ...), thermal plate ``k`` separates hot channel ``k // 2`` and cold channel
+    ``(k - 1) // 2`` (or ``k // 2``). Tracing every plate gives the exact counter-flow vs
+    co-current area split for any symmetric (1/1, 2/2, 3/3) or asymmetric (2/1, 3/2, 4/2) pass layout.
+    """
+    n_ch_h_eff = max(1, int(n_channels_hot))
+    n_ch_c_eff = max(1, int(n_channels_cold))
+    nh_p = max(1, min(int(n_pass_hot), n_ch_h_eff))
+    nc_p = max(1, min(int(n_pass_cold), n_ch_c_eff))
+    is_par = (arrangement == "parallel")
+
+    def _split(total: int, npass: int) -> list[int]:
+        eff_n = max(1, min(npass, max(1, total)))
+        base = max(1, total) // eff_n
+        rem = max(1, total) - base * eff_n
+        return [base + (1 if i < rem else 0) for i in range(eff_n)]
+
+    ch_h = list(ch_hot_list)[:nh_p] if (ch_hot_list and len(ch_hot_list) == nh_p and sum(ch_hot_list) == n_ch_h_eff) else _split(n_ch_h_eff, nh_p)
+    ch_c = list(ch_cold_list)[:nc_p] if (ch_cold_list and len(ch_cold_list) == nc_p and sum(ch_cold_list) == n_ch_c_eff) else _split(n_ch_c_eff, nc_p)
+
+    # Map each individual hot/cold channel index to its pass index
+    h_pass_of: list[int] = []
+    for p_idx, cnt in enumerate(ch_h):
+        h_pass_of.extend([p_idx] * max(1, cnt))
+
+    # For counter-flow, cold pass 0 enters at the far end of the pack (highest hot pass index)
+    c_pass_of: list[int] = []
+    if is_par:
+        for q_idx, cnt in enumerate(ch_c):
+            c_pass_of.extend([q_idx] * max(1, cnt))
+    else:
+        for q_idx in range(nc_p - 1, -1, -1):
+            c_pass_of.extend([q_idx] * max(1, ch_c[q_idx]))
+
+    # Flow direction (+1 = top->bottom, -1 = bottom->top) in each pass
+    # Hot pass 0 always flows top->bottom (+1) and alternates each turn.
+    h_dir = [1 if (p % 2 == 0) else -1 for p in range(nh_p)]
+    if is_par:
+        # Parallel: cold pass 0 enters same top end (+1) and alternates
+        c_dir = [1 if (q % 2 == 0) else -1 for q in range(nc_p)]
+    else:
+        # Counter-flow: cold last pass exits facing hot pass 0 (+1), so cold last pass flows upward (-1),
+        # and cold pass 0 flows opposite to the last hot pass when symmetric!
+        # Specifically: at the cold exit (pass nc_p-1 facing hot pass 0), cold flows -1.
+        c_dir = [(-1 if ((nc_p - 1 - q) % 2 == 0) else 1) for q in range(nc_p)]
+
+    # Build alternating sequence of channels: H0, C0, H1, C1, ...
+    seq: list[tuple[str, int]] = []
+    n_h_tot = len(h_pass_of)
+    n_c_tot = len(c_pass_of)
+    i_h = i_c = 0
+    turn_h = n_h_tot >= n_c_tot
+    while i_h < n_h_tot or i_c < n_c_tot:
+        if turn_h and i_h < n_h_tot:
+            seq.append(("H", h_pass_of[i_h]))
+            i_h += 1
+        elif i_c < n_c_tot:
+            seq.append(("C", c_pass_of[i_c]))
+            i_c += 1
+        elif i_h < n_h_tot:
+            seq.append(("H", h_pass_of[i_h]))
+            i_h += 1
+        turn_h = not turn_h
+
+    # Count thermal plates separating adjacent (H, C) channel pairs
+    pair_counts: dict[tuple[int, int], int] = {}
+    for idx in range(len(seq) - 1):
+        s1, p1 = seq[idx]
+        s2, p2 = seq[idx + 1]
+        if s1 == s2:
+            continue
+        hp = p1 if s1 == "H" else p2
+        cp = p2 if s1 == "H" else p1
+        pair_counts[(hp, cp)] = pair_counts.get((hp, cp), 0) + 1
+
+    blocks: list[PassBlock] = []
+    n_cf = 0
+    n_pf = 0
+    for (hp, cp), cnt in sorted(pair_counts.items()):
+        blk = PassBlock(
+            hot_pass=hp,
+            cold_pass=cp,
+            n_plates=cnt,
+            hot_dir=h_dir[hp],
+            cold_dir=c_dir[cp],
+        )
+        blocks.append(blk)
+        if blk.is_counterflow:
+            n_cf += cnt
+        else:
+            n_pf += cnt
+
+    tot_p = max(1, n_cf + n_pf)
+    return MultiPassTopology(
+        n_pass_hot=nh_p,
+        n_pass_cold=nc_p,
+        arrangement=arrangement,
+        ch_hot_per_pass=ch_h,
+        ch_cold_per_pass=ch_c,
+        blocks=blocks,
+        counterflow_area_pct=100.0 * n_cf / tot_p,
+        parallel_area_pct=100.0 * n_pf / tot_p,
+    )
+
+
+def _cell_effectiveness(ntu: float, cr: float, is_counter: bool) -> float:
+    """Analytical effectiveness epsilon(NTU, Cr) for a single pure counter-flow or parallel-flow block."""
+    ntu = max(0.0, float(ntu))
+    cr = max(0.0, min(1.0, float(cr)))
+    if ntu < 1e-9:
+        return 0.0
+    if not is_counter:
+        return (1.0 - math.exp(-ntu * (1.0 + cr))) / (1.0 + cr)
+    if abs(1.0 - cr) < 1e-4:
+        return ntu / (1.0 + ntu)
+    e = math.exp(-ntu * (1.0 - cr))
+    return (1.0 - e) / max(1.0 - cr * e, 1e-9)
+
+
+def solve_multipass_network_F(
+    topo: MultiPassTopology,
+    UA_total: float,
+    C_hot: float,
+    C_cold: float,
+    max_iter: int = 120,
+    tol: float = 1e-6,
+) -> tuple[float, list[float], list[float]]:
+    """Solve coupled multi-pass capacity-rate network to obtain engineering LMTD correction F_mp.
+
+    For 1/1 pure counter-flow or 1/1 parallel-flow, returns ``F_mp = 1.0`` directly.
+    For multi-pass layouts (2/2, 2/1, 3/2, 4/2, etc.), solves an iterative pass-by-pass
+    effectiveness-NTU network across all ``PassBlock`` elements (accounting for local counter-flow
+    vs co-current orientation and parallel stream splitting), returning:
+    - ``F_mp``: lumped thermal-effectiveness correction factor relative to pure counter-flow
+      (bounded cleanly to ``[0.65, 1.0]``; engineering approximation for multi-pass PHEs),
+    - ``T_hot_nodes_norm``: normalized hot pass boundary temperatures from 1.0 (inlet) to T_h_out,
+    - ``T_cold_nodes_norm``: normalized cold pass boundary temperatures from 0.0 (inlet) to T_c_out.
+    """
+    nh = topo.n_pass_hot
+    nc = topo.n_pass_cold
+    if (nh == 1 and nc == 1) or not topo.blocks:
+        return 1.0, [1.0, 0.0], [0.0, 1.0]
+
+    Ch = max(float(C_hot), 1e-3)
+    Cc = max(float(C_cold), 1e-3)
+    C_min = min(Ch, Cc)
+    C_max = max(Ch, Cc)
+    Cr_tot = C_min / C_max
+    NTU_tot = max(1e-4, float(UA_total) / C_min)
+
+    tot_plates = sum(b.n_plates for b in topo.blocks)
+    if tot_plates <= 0:
+        return 1.0, [1.0, 0.0], [0.0, 1.0]
+
+    # Pre-group blocks per hot pass and cold pass to compute parallel flow splits
+    h_plates = [0] * nh
+    c_plates = [0] * nc
+    for b in topo.blocks:
+        h_plates[b.hot_pass] += b.n_plates
+        c_plates[b.cold_pass] += b.n_plates
+
+    # Normalized inlet temperatures: Th_in = 1.0, Tc_in = 0.0
+    Th_node = [1.0 - i / nh for i in range(nh + 1)]
+    Tc_node = [j / nc for j in range(nc + 1)]
+    Th_node[0] = 1.0
+    Tc_node[0] = 0.0
+
+    # Iterative Gauss-Seidel relaxation across all pass-to-pass blocks
+    for _ in range(max_iter):
+        # Accumulate outlet enthalpy * C for each hot pass & cold pass
+        h_out_num = [0.0] * nh
+        h_out_den = [0.0] * nh
+        c_out_num = [0.0] * nc
+        c_out_den = [0.0] * nc
+
+        for b in topo.blocks:
+            frac_ua = b.n_plates / tot_plates
+            UA_b = UA_total * frac_ua
+            # Flow split proportionally to active thermal plates served by this block
+            Ch_b = Ch * (b.n_plates / max(h_plates[b.hot_pass], 1))
+            Cc_b = Cc * (b.n_plates / max(c_plates[b.cold_pass], 1))
+            Cmin_b = min(Ch_b, Cc_b)
+            Cmax_b = max(Ch_b, Cc_b)
+            Cr_b = Cmin_b / max(Cmax_b, 1e-9)
+            NTU_b = UA_b / max(Cmin_b, 1e-9)
+            eps_b = _cell_effectiveness(NTU_b, Cr_b, b.is_counterflow)
+
+            Th_in_b = Th_node[b.hot_pass]
+            Tc_in_b = Tc_node[b.cold_pass]
+            Q_b = eps_b * Cmin_b * (Th_in_b - Tc_in_b)
+            Th_out_b = Th_in_b - Q_b / max(Ch_b, 1e-9)
+            Tc_out_b = Tc_in_b + Q_b / max(Cc_b, 1e-9)
+
+            h_out_num[b.hot_pass] += Ch_b * Th_out_b
+            h_out_den[b.hot_pass] += Ch_b
+            c_out_num[b.cold_pass] += Cc_b * Tc_out_b
+            c_out_den[b.cold_pass] += Cc_b
+
+        max_diff = 0.0
+        for p in range(nh):
+            new_t = h_out_num[p] / max(h_out_den[p], 1e-9)
+            new_t = 0.65 * new_t + 0.35 * Th_node[p + 1]
+            max_diff = max(max_diff, abs(new_t - Th_node[p + 1]))
+            Th_node[p + 1] = new_t
+        for q in range(nc):
+            new_t = c_out_num[q] / max(c_out_den[q], 1e-9)
+            new_t = 0.65 * new_t + 0.35 * Tc_node[q + 1]
+            max_diff = max(max_diff, abs(new_t - Tc_node[q + 1]))
+            Tc_node[q + 1] = new_t
+
+        if max_diff < tol:
+            break
+
+    # Overall effectiveness achieved by the multi-pass network
+    Q_net = 0.5 * (Ch * (1.0 - Th_node[-1]) + Cc * (Tc_node[-1] - 0.0))
+    eps_net = max(1e-6, min(0.9999, Q_net / max(C_min, 1e-9)))
+    eps_cf = _cell_effectiveness(NTU_tot, Cr_tot, is_counter=True)
+
+    if eps_net >= eps_cf * 0.9995:
+        return 1.0, Th_node, Tc_node
+
+    # Invert pure counter-flow epsilon(NTU_eq, Cr) = eps_net to obtain lumped F_mp = NTU_eq / NTU_tot
+    if abs(1.0 - Cr_tot) < 1e-4:
+        ntu_eq = eps_net / max(1.0 - eps_net, 1e-6)
+    else:
+        ratio = (1.0 - eps_net * Cr_tot) / max(1.0 - eps_net, 1e-6)
+        ntu_eq = math.log(max(ratio, 1.0 + 1e-6)) / (1.0 - Cr_tot)
+
+    F_mp = max(0.65, min(1.0, ntu_eq / max(NTU_tot, 1e-6)))
+    return F_mp, Th_node, Tc_node
+
+
+def end_plate_correction_factor(n_thermal_plates: int, ntu_est: float = 1.5) -> float:
+    """Finite-plate end-channel correction factor (Shah & Focke 1988).
+
+    The two outermost channels exchange heat on only one side (against one thermal plate and one
+    adiabatic frame/cover plate). Negligible for large packs (N_e > 50, factor > 0.99), but
+    reduces effective heat transfer by ~3-7% for compact packs (N_e = 8..20).
+    """
+    ne = max(2, int(n_thermal_plates))
+    if ne >= 80:
+        return 1.0
+    ntu = max(0.2, min(6.0, float(ntu_est)))
+    # Empirical engineering approximation matching Shah & Focke (1988) Fig. 9 (0.85/(ne+1) fit)
+    loss = (0.85 / (ne + 1.0)) * (ntu / (1.0 + 0.5 * ntu))
+    return max(0.86, min(1.0, 1.0 - loss))
+
+
+@dataclass
+class MaldistributionAnalysis:
+    """Bassiouny & Martin (1984) channel flow distribution & thermal effectiveness penalty."""
+
+    m2: float                           # Maldistribution parameter m^2
+    flow_ratio_max_min: float           # w_max / w_min across channels in a pass
+    flow_cv_pct: float                  # Coefficient of variation of channel flow (%)
+    thermal_factor: float               # Effective thermal factor eta_maldist in [0.80, 1.00]
+    thermal_penalty_pct: float          # (1 - thermal_factor) * 100 (%)
+    channel_flows_norm: list[float] = field(default_factory=list)
+
+
+def analyze_bassiouny_martin_maldistribution(
+    n_ch_per_pass: float,
+    A_ch_m2: float,
+    A_port_m2: float,
+    dp_channel_Pa: float,
+    G_ch: float,
+    rho_mean: float,
+    nozzle_layout: str = "U",
+    ntu_side: float = 1.5,
+    nu_re_exp: float = 0.65,
+) -> MaldistributionAnalysis:
+    """Compute engineering Bassiouny & Martin (1984) channel flow distribution and thermal penalty.
+
+    Uses a 1D manifold-momentum approximation (m² scaled by 0.85 for Z-type headers):
+    - U-type header (inlet & outlet same end): w(z) proportional to cosh(m*(1 - z))
+      (highest flow near inlet ports, lowest at dead end).
+    - Z-type header (opposite ends): opposing static pressure recovery yields a U-shaped
+      profile peaking near both ends with lower overall spread for moderate m^2.
+    """
+    k_ch = max(2, int(round(n_ch_per_pass)))
+    dyn_ch = max((G_ch * G_ch) / (2.0 * max(rho_mean, 0.1)), 1.0)
+    zeta_ch = max(dp_channel_Pa / dyn_ch, 1.0)
+    area_ratio = (max(n_ch_per_pass, 1.0) * max(A_ch_m2, 1e-7)) / max(A_port_m2, 1e-6)
+    m2_raw = (area_ratio * area_ratio) / zeta_ch
+    is_z = (nozzle_layout or "U").upper() == "Z"
+    m2 = m2_raw * (0.85 if is_z else 1.0)
+    m = math.sqrt(max(0.0, min(m2, 25.0)))
+
+    # Sample normalized flow w_i across discrete channel positions xi_i in (0, 1)
+    n_sample = min(k_ch, 40)
+    ws_raw: list[float] = []
+    for i in range(n_sample):
+        xi = (i + 0.5) / n_sample
+        if m < 1e-4:
+            ws_raw.append(1.0)
+        elif is_z:
+            # Z-type: symmetric dip in middle, elevated at inlet/outlet ends
+            ws_raw.append(math.cosh(m * (xi - 0.5)))
+        else:
+            # U-type: monotonically decaying from inlet (xi=0) to dead end (xi=1)
+            ws_raw.append(math.cosh(m * (1.0 - xi)))
+
+    mean_w = sum(ws_raw) / max(len(ws_raw), 1)
+    ws = [w / max(mean_w, 1e-9) for w in ws_raw]
+    w_min = max(min(ws), 1e-3)
+    w_max = max(ws)
+    ratio = min(6.0, w_max / w_min)
+    var = sum((w - 1.0) ** 2 for w in ws) / max(len(ws), 1)
+    cv_pct = 100.0 * math.sqrt(var)
+
+    # Parallel-channel NTU thermal effectiveness degradation (Rao et al. 2002):
+    # Each channel has local NTU_k = NTU_0 * w_k^(nu_re_exp - 1) and capacity rate ~ w_k
+    ntu0 = max(0.25, min(6.0, float(ntu_side)))
+    eps_uniform = 1.0 - math.exp(-ntu0)
+    eps_actual = sum(
+        w * (1.0 - math.exp(-ntu0 * (max(w, 0.05) ** (nu_re_exp - 1.0))))
+        for w in ws
+    ) / max(len(ws), 1)
+    eta = max(0.80, min(1.0, eps_actual / max(eps_uniform, 1e-6)))
+    # Only engage noticeable thermal penalty when maldistribution is non-trivial (m^2 > 0.05)
+    if m2 < 0.05:
+        eta = 1.0
+    penalty_pct = max(0.0, (1.0 - eta) * 100.0)
+
+    return MaldistributionAnalysis(
+        m2=m2,
+        flow_ratio_max_min=ratio,
+        flow_cv_pct=cv_pct,
+        thermal_factor=eta,
+        thermal_penalty_pct=penalty_pct,
+        channel_flows_norm=ws,
+    )

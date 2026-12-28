@@ -1,0 +1,1579 @@
+"""1D enthalpy-marching segmented thermal-hydraulic solver for PHE / BPHE.
+
+Supports all operating regimes cleanly:
+- Single-phase liquid-liquid (water, glycol/brine custom concentrations, oils)
+- Evaporator with automatic 3-zone tracking (subcooled -> boiling -> superheated)
+- Condenser with automatic 3-zone tracking (desuperheating -> condensing -> subcooling)
+- Economizer / refrigerant-to-refrigerant two-phase on either or both sides
+- Counter-flow, parallel-flow, and multi-pass (N_h / N_c) arrangements
+- Coupled local pressure-drop feedback (important for low-pressure evaporators)
+"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass, field
+from typing import Optional
+
+import numpy as np
+from scipy.optimize import brentq
+
+from ..correlations.single_phase import eval_single_phase
+from ..correlations.two_phase import (
+    eval_condensation,
+    eval_evaporation,
+    eval_two_phase_dp_multiplier,
+    oil_correction_factors,
+)
+from ..models.assembly import BRAZE_MAX_TEMP_C, GASKET_MAX_TEMP_C
+from ..models.fluid_case import FluidStreamSpec, kgs_to_unit, unit_to_kgs
+from ..models.plate import PLATE_MATERIALS
+from ..models.project import PHEProject
+from ..properties.backend import FluidState, PropertyEngine, SaturationState
+from ..properties.catalog import friendly_fluid_label
+from .diagnostics import (
+    MechanicalHydraulicDiagnostics,
+    ThermalResistanceBreakdown,
+    TwoPhaseRegimeSummary,
+    analyze_two_phase_regime,
+    compute_mechanical_hydraulics,
+    compute_resistance_breakdown,
+)
+from .multipass import (
+    analyze_bassiouny_martin_maldistribution,
+    build_multipass_topology,
+    end_plate_correction_factor,
+    solve_multipass_network_F,
+)
+from .pressure_drop import (
+    PressureDropBreakdown,
+    acceleration_pressure_drop_Pa,
+    estimate_dry_weight_kg,
+    gravity_pressure_drop_Pa,
+    port_pressure_drop_Pa,
+)
+
+
+@dataclass
+class SegmentResult:
+    """Local state and heat transfer data for one axial plate segment."""
+
+    index: int
+    z_frac: float               # Normalized axial position (0 = hot inlet, 1 = hot outlet)
+    z_mm: float                 # Axial position along L_eff (mm)
+    T_hot_C: float
+    T_cold_C: float
+    T_wall_C: float
+    P_hot_kPa: float
+    P_cold_kPa: float
+    x_hot: float                # <0 subcooled, [0,1] two-phase, >1 superheated
+    x_cold: float
+    phase_hot: str
+    phase_cold: str
+    h_hot: float                # W/(m²·K)
+    h_cold: float               # W/(m²·K)
+    U: float                    # W/(m²·K)
+    q_flux_kW_m2: float         # Local heat flux (kW/m²)
+    Q_seg_W: float              # Segment heat transfer rate (W)
+    dP_hot_cum_kPa: float       # Cumulative frictional dP from hot inlet (kPa)
+    dP_cold_cum_kPa: float      # Cumulative frictional dP from cold inlet (kPa)
+    Re_hot: float
+    Re_cold: float
+    rho_hot: float = 1000.0
+    rho_cold: float = 1000.0
+    T_wall_hot_C: float = 0.0
+    T_wall_cold_C: float = 0.0
+
+
+@dataclass
+class ZoneSummary:
+    """Summary of subcooled / two-phase / superheated zone fractions on one side."""
+
+    subcooled_area_pct: float = 0.0
+    two_phase_area_pct: float = 0.0
+    superheated_area_pct: float = 0.0
+    subcooled_Q_kW: float = 0.0
+    two_phase_Q_kW: float = 0.0
+    superheated_Q_kW: float = 0.0
+
+
+@dataclass
+class SimulationResult:
+    """Complete thermal-hydraulic simulation output."""
+
+    project_name: str
+    duty_mode: str
+    converged: bool
+    iterations: int
+    # Thermal KPIs
+    Q_total_W: float
+    U_avg: float                # Area-averaged overall U (W/(m²·K))
+    LMTD_K: float
+    F_multipass: float
+    effectiveness: float
+    NTU: float
+    A_total_m2: float
+    heat_flux_avg_kW_m2: float
+    energy_balance_err_pct: float
+    # Hot side summary
+    T_hot_in_C: float
+    T_hot_out_C: float
+    P_hot_in_kPa: float
+    P_hot_out_kPa: float
+    x_hot_in: float
+    x_hot_out: float
+    phase_hot_in: str
+    phase_hot_out: str
+    m_dot_hot_kgs: float
+    vol_hot_m3h: float
+    vol_hot_Lmin: float
+    rho_hot_in: float
+    h_hot_avg: float
+    Re_hot_avg: float
+    v_ch_hot: float
+    v_port_hot: float
+    G_hot: float
+    dp_hot: PressureDropBreakdown
+    backend_hot: str
+    zones_hot: ZoneSummary
+    # Cold side summary
+    T_cold_in_C: float
+    T_cold_out_C: float
+    P_cold_in_kPa: float
+    P_cold_out_kPa: float
+    x_cold_in: float
+    x_cold_out: float
+    phase_cold_in: str
+    phase_cold_out: str
+    m_dot_cold_kgs: float
+    vol_cold_m3h: float
+    vol_cold_Lmin: float
+    rho_cold_in: float
+    h_cold_avg: float
+    Re_cold_avg: float
+    v_ch_cold: float
+    v_port_cold: float
+    G_cold: float
+    dp_cold: PressureDropBreakdown
+    backend_cold: str
+    zones_cold: ZoneSummary
+    # Profiles & diagnostics
+    segments: list[SegmentResult] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
+    # Extended engineering diagnostics (Items 1-10)
+    U_clean: float = 0.0                # Clean overall U without fouling (W/(m²·K))
+    fouling_margin_pct: float = 0.0     # (U_clean / U_avg - 1) * 100 (%)
+    T_wall_min_C: float = 0.0
+    T_wall_max_C: float = 0.0
+    T_wall_hot_min_C: float = 0.0
+    T_wall_cold_min_C: float = 0.0
+    is_two_phase_case: bool = False
+    T_freeze_hot_C: Optional[float] = None
+    T_freeze_cold_C: Optional[float] = None
+    freeze_margin_hot_K: Optional[float] = None
+    freeze_margin_cold_K: Optional[float] = None
+    vol_internal_hot_L: float = 0.0     # Internal hold-up volume (L)
+    vol_internal_cold_L: float = 0.0
+    charge_hot_kg: float = 0.0          # Fluid/refrigerant mass inventory inside exchanger (kg)
+    charge_cold_kg: float = 0.0
+    weight_dry_kg: float = 0.0          # Dry metal mass (kg)
+    weight_wet_kg: float = 0.0          # Operating wet mass (kg)
+    maldist_m2_hot: float = 0.0         # Bassiouny-Martin / Shah-Focke m^2
+    maldist_m2_cold: float = 0.0
+    flow_ratio_hot: float = 1.0         # Estimated max/min channel velocity ratio
+    flow_ratio_cold: float = 1.0
+    # Engineering multi-pass, end-plate, resistance breakdown, shear/erosion, and two-phase regime diagnostics
+    end_plate_factor: float = 1.0
+    maldist_penalty_pct: float = 0.0
+    counterflow_area_pct: float = 100.0
+    pass_temps_hot_C: list[float] = field(default_factory=list)
+    pass_temps_cold_C: list[float] = field(default_factory=list)
+    resistance: ThermalResistanceBreakdown = field(default_factory=ThermalResistanceBreakdown)
+    mech_hydraulics: MechanicalHydraulicDiagnostics = field(default_factory=MechanicalHydraulicDiagnostics)
+    regime_hot: TwoPhaseRegimeSummary = field(default_factory=TwoPhaseRegimeSummary)
+    regime_cold: TwoPhaseRegimeSummary = field(default_factory=TwoPhaseRegimeSummary)
+    A_clean_required_m2: float = 0.0
+    overdesign_clean_pct: float = 0.0
+    solver_method: str = "shooting"     # "shooting" | "bvp" | "parallel"
+    cell_residual_pct: float = 0.0      # BVP cell-wise ε-NTU residual (%)
+
+    @property
+    def Q_total_kW(self) -> float:
+        return self.Q_total_W / 1000.0
+
+
+def _resolve_inlet_state(spec: FluidStreamSpec, eng: PropertyEngine) -> FluidState:
+    """Evaluate inlet FluidState from (T_in, P_in), (P_in, x_in), or TXV subcooled liquid expansion."""
+    P_ch_in = max(20.0, float(spec.P_in_kPa) - max(0.0, float(spec.dP_distributor_kPa)))
+    if not eng.is_incompressible(spec.fluid_id):
+        if spec.use_subcooled_liq_inlet:
+            # Isenthalpic expansion from subcooled liquid at T_liq_before_txv_C into channel pressure P_ch_in
+            try:
+                P_sat_liq = eng.saturation_pressure_at_T(spec.fluid_id, spec.T_liq_before_txv_C)
+                st_liq = eng.state_TP(spec.fluid_id, spec.T_liq_before_txv_C, max(P_sat_liq * 1.05, P_ch_in + 50.0))
+                return eng.state_HP(spec.fluid_id, st_liq.h, P_ch_in, T_guess_C=spec.T_in_C)
+            except Exception:
+                pass
+        if spec.use_inlet_quality:
+            return eng.state_PQ(spec.fluid_id, P_ch_in, spec.x_in)
+    T_frz = eng.freezing_point_C(spec.fluid_id)
+    if T_frz is not None and spec.T_in_C <= T_frz + 0.05:
+        raise ValueError(
+            f"介质 {friendly_fluid_label(spec.fluid_id)} 进口温度 {spec.T_in_C:.2f}°C 低于冰点/最低物性下限 ({T_frz:.2f}°C)，"
+            f"请提高进口温度或调整溶液浓度"
+        )
+    return eng.state_TP(spec.fluid_id, spec.T_in_C, P_ch_in)
+
+
+def _local_htc_and_dp(
+    side: str,
+    spec: FluidStreamSpec,
+    state: FluidState,
+    G: float,
+    dz_m: float,
+    q_flux_est: float,
+    project: PHEProject,
+    eng: PropertyEngine,
+    sat_cache: dict[tuple[str, float], Optional[SaturationState]],
+    T_wall_est: Optional[float] = None,
+) -> tuple[float, float, float]:
+    """Return ``(h_W_m2K, dP_fric_Pa, Re)`` for one segment on hot or cold side."""
+    plate = project.plate
+    settings = project.solver
+    cg = plate.side_geometry(side)
+    De_m = cg.De_mm * 1e-3
+
+    # Determine whether this segment is in two-phase boiling/condensation
+    force_sp = (project.operating.duty_mode == "liquid_liquid") or (spec.phase_mode == "single_phase")
+    is_two_phase = (not force_sp) and (state.phase == "two_phase") and (not eng.is_incompressible(spec.fluid_id))
+
+    if is_two_phase:
+        pkey = (spec.fluid_id, round(state.P_kPa, 1))
+        if pkey not in sat_cache:
+            try:
+                sat_cache[pkey] = eng.saturation_P(spec.fluid_id, state.P_kPa)
+            except Exception:
+                sat_cache[pkey] = None
+        sat = sat_cache[pkey]
+        if sat is not None:
+            # Respect explicit phase_mode ('evap'/'cond'); only default to heat direction when 'auto'
+            if spec.phase_mode == "evap":
+                is_evap = True
+            elif spec.phase_mode == "cond":
+                is_evap = False
+            else:
+                is_evap = (side == "cold")
+            if is_evap:
+                h_val = eval_evaporation(
+                    settings.evap_corr, plate, sat, G, state.quality, q_flux_est, settings,
+                    side=side, fluid_id=spec.fluid_id,
+                )
+            else:
+                dT_film = abs(state.T_C - T_wall_est) if T_wall_est is not None else 5.0
+                h_val = eval_condensation(settings.cond_corr, plate, sat, G, state.quality, settings, side=side, dT_film_K=dT_film)
+            phi_lo2, f_lo = eval_two_phase_dp_multiplier(settings.tp_dp_corr, plate, sat, G, state.quality, settings, side=side)
+            # Apply compressor oil correction (exact 1.0, 1.0 for oil-free compressors!)
+            oil_h, oil_dp = oil_correction_factors(spec.oil_free, spec.oil_conc_pct, is_evap=is_evap, x=state.quality)
+            h_val *= oil_h
+            dP_fric = oil_dp * phi_lo2 * f_lo * (dz_m / max(De_m, 1e-5)) * (G * G) / (2.0 * max(sat.rho_l, 1.0))
+            Re_eq = G * ((1.0 - state.quality) + state.quality * math.sqrt(sat.rho_l / max(sat.rho_g, 0.1))) * De_m / max(sat.mu_l, 1e-7)
+            return h_val, dP_fric, Re_eq
+
+    # Optional real wall-viscosity lookup (mu / mu_w) for single-phase liquids (glycols, oils, water)
+    mu_wall: Optional[float] = None
+    if settings.enable_wall_viscosity and T_wall_est is not None and state.phase == "liquid" and abs(T_wall_est - state.T_C) > 1.5:
+        is_pure_water = spec.fluid_id.strip().lower() == "water"
+        if (not is_pure_water) or T_wall_est > 0.5:
+            try:
+                mu_wall = eng.state_TP(spec.fluid_id, round(T_wall_est, 1), round(state.P_kPa, 0)).mu
+            except Exception:
+                mu_wall = None
+
+    corr = settings.sp_corr_hot if side == "hot" else settings.sp_corr_cold
+    sp = eval_single_phase(corr, plate, state, G, settings, mu_wall=mu_wall, side=side)
+    dP_fric = sp.f_darcy * (dz_m / max(De_m, 1e-5)) * (G * G) / (2.0 * max(state.rho, 0.05))
+    return sp.h, dP_fric, sp.Re
+
+
+def _effective_inv_C(
+    state: FluidState,
+    m_dot: float,
+    spec: FluidStreamSpec,
+    eng: PropertyEngine,
+    sat_cache: dict[tuple[str, float], Optional[SaturationState]],
+) -> float:
+    """Return dT/dQ = 1 / C_eff (K/W) locally (0 for isothermal pure-fluid phase change)."""
+    if state.phase == "two_phase" and not eng.is_incompressible(spec.fluid_id):
+        pkey = (spec.fluid_id, round(state.P_kPa, 1))
+        if pkey not in sat_cache:
+            try:
+                sat_cache[pkey] = eng.saturation_P(spec.fluid_id, state.P_kPa)
+            except Exception:
+                sat_cache[pkey] = None
+        sat = sat_cache[pkey]
+        if sat is not None:
+            if sat.glide_K < 0.05:
+                return 0.0
+            # Zeotropic blend: dT/dH ~ glide / h_fg
+            return (sat.glide_K / max(sat.h_fg, 1000.0)) / max(m_dot, 1e-6)
+        return 0.0
+    return 1.0 / max(m_dot * max(state.cp, 200.0), 1e-3)
+
+
+def solve_project(project: PHEProject, engine: Optional[PropertyEngine] = None) -> SimulationResult:
+    """Solve the complete 1D segmented thermal-hydraulic problem for ``project``."""
+    settings = project.solver
+    eng = engine or PropertyEngine(mode=settings.property_backend, refprop_path=settings.refprop_path)
+    plate = project.plate
+    asm = project.assembly
+    passes = project.passes
+    op = project.operating
+
+    warnings: list[str] = list(plate.validate())
+    if eng.refprop_error and settings.property_backend != "coolprop":
+        warnings.append(f"REFPROP 加载回退 CoolProp: {eng.refprop_error}")
+
+    # 1. Inlet states & flow rates (converting user units using inlet density)
+    st_h_in = _resolve_inlet_state(op.hot, eng)
+    st_c_in = _resolve_inlet_state(op.cold, eng)
+
+    m_h = max(1e-5, unit_to_kgs(op.hot.flow_value, op.hot.flow_unit, st_h_in.rho))
+    m_c = max(1e-5, unit_to_kgs(op.cold.flow_value, op.cold.flow_unit, st_c_in.rho))
+
+    # Channel distribution & mass fluxes (enforce n_pass <= n_channels on both sides)
+    n_pass_h_eff = max(1, min(int(passes.n_pass_hot), asm.n_channels_hot))
+    n_pass_c_eff = max(1, min(int(passes.n_pass_cold), asm.n_channels_cold))
+    if passes.n_pass_hot > asm.n_channels_hot:
+        warnings.append(f"热侧流程数 ({passes.n_pass_hot}) 大于热侧总流道数 ({asm.n_channels_hot})，已自动限幅为 {n_pass_h_eff} 流程")
+    if passes.n_pass_cold > asm.n_channels_cold:
+        warnings.append(f"冷侧流程数 ({passes.n_pass_cold}) 大于冷侧总流道数 ({asm.n_channels_cold})，已自动限幅为 {n_pass_c_eff} 流程")
+    ch_h_list = passes.channels_per_pass(asm.n_channels_hot, n_pass_h_eff)
+    ch_c_list = passes.channels_per_pass(asm.n_channels_cold, n_pass_c_eff)
+    n_ch_h_pass = max(1.0, sum(ch_h_list) / len(ch_h_list))
+    n_ch_c_pass = max(1.0, sum(ch_c_list) / len(ch_c_list))
+
+    A_ch_h = max(plate.side_geometry("hot").A_channel_m2, 1e-7)
+    A_ch_c = max(plate.side_geometry("cold").A_channel_m2, 1e-7)
+    G_h = m_h / (n_ch_h_pass * A_ch_h)
+    G_c = m_c / (n_ch_c_pass * A_ch_c)
+
+    A_total = asm.n_thermal_plates * plate.A_plate_m2
+    N = max(10, min(120, int(settings.n_segments)))
+    dA = A_total / N
+    L_eff_m = plate.L_eff_mm * 1e-3
+    dz_h = (n_pass_h_eff * L_eff_m) / N
+    dz_c = (n_pass_c_eff * L_eff_m) / N
+
+    R_wall = (plate.delta * 1e-3) / max(plate.k_wall, 1.0)
+    R_fixed = R_wall + max(0.0, op.hot.R_fouling) + max(0.0, op.cold.R_fouling)
+
+    # Multi-pass plate-stack topology + finite-plate end-channel & maldistribution network factors
+    mp_topo = build_multipass_topology(
+        asm.n_channels_hot,
+        asm.n_channels_cold,
+        n_pass_h_eff,
+        n_pass_c_eff,
+        passes.arrangement,
+        ch_h_list,
+        ch_c_list,
+    )
+    C_h_init = max(m_h * max(st_h_in.cp, 500.0), 10.0)
+    C_c_init = max(m_c * max(st_c_in.cp, 500.0), 10.0)
+    UA_init = 2500.0 * A_total
+    F_mp, th_nodes_norm, tc_nodes_norm = solve_multipass_network_F(mp_topo, UA_init, C_h_init, C_c_init)
+    end_plate_fac = end_plate_correction_factor(asm.n_thermal_plates, UA_init / max(min(C_h_init, C_c_init), 10.0))
+    eta_maldist_active = 1.0
+    F_eff_active = F_mp * end_plate_fac * eta_maldist_active
+
+    sat_cache: dict[tuple[str, float], Optional[SaturationState]] = {}
+
+    if st_h_in.T_C <= st_c_in.T_C + 0.05:
+        warnings.append(f"热侧进口温度 ({st_h_in.T_C:.2f}°C) 未高于冷侧进口温度 ({st_c_in.T_C:.2f}°C)，无法正向换热")
+
+    # Helper: march along z=0..L for a given counter-flow trial Q (or parallel-flow)
+    def march_profile(
+        Q_trial: float,
+        P_h_prof: list[float],
+        P_c_prof: list[float],
+        is_counter: bool,
+        n_sub: int = 2,
+    ) -> tuple[float, list[SegmentResult], FluidState, FluidState, float, float]:
+        """March all N segments from z=0 (hot inlet) to z=L (hot outlet).
+
+        Returns (H_c_end - h_cold_in, segments, st_h_out, st_c_end, dP_h_fric_Pa, dP_c_fric_Pa).
+        """
+        H_h = st_h_in.h
+        T_h_guess = st_h_in.T_C
+        if is_counter:
+            H_c = st_c_in.h + Q_trial / m_c
+            T_c_guess = min(st_h_in.T_C, st_c_in.T_C + 20.0)
+        else:
+            H_c = st_c_in.h
+            T_c_guess = st_c_in.T_C
+
+        segs: list[SegmentResult] = []
+        dp_h_cum_Pa = 0.0
+        dp_c_segs_Pa: list[float] = []
+        st_h_cur = st_h_in
+        st_c_cur = eng.state_HP(op.cold.fluid_id, H_c, P_c_prof[0], T_c_guess) if is_counter else st_c_in
+        st_c_at_z0 = st_c_cur
+        q_flux_prev = 15000.0
+        pinch_hit = False
+
+        for i in range(N):
+            Ph_i = P_h_prof[i]
+            Pc_i = P_c_prof[i]
+
+            dT_start = st_h_cur.T_C - st_c_cur.T_C
+            if dT_start <= 1e-5:
+                q_seg = 0.0
+                h_h, dph_i, Re_h = _local_htc_and_dp("hot", op.hot, st_h_cur, G_h, dz_h, 1000.0, project, eng, sat_cache)
+                h_c, dpc_i, Re_c = _local_htc_and_dp("cold", op.cold, st_c_cur, G_c, dz_c, 1000.0, project, eng, sat_cache)
+                U_i = F_eff_active / (1.0 / max(h_h, 1.0) + R_fixed + 1.0 / max(h_c, 1.0))
+                st_h_mid, st_c_mid = st_h_cur, st_c_cur
+                st_h_next, st_c_next = st_h_cur, st_c_cur
+            else:
+                # Smooth cell balance with strict non-crossing exit-face bisection (continuous across phase boundaries)
+                q_seg = 0.0
+                st_h_mid, st_c_mid = st_h_cur, st_c_cur
+                h_h = h_c = U_i = Re_h = Re_c = dph_i = dpc_i = 0.0
+
+                def _cell_end_states(q_try: float) -> tuple[FluidState, FluidState]:
+                    hh_n = H_h - q_try / m_h
+                    hc_n = (H_c - q_try / m_c) if is_counter else (H_c + q_try / m_c)
+                    sh_n = eng.state_HP(op.hot.fluid_id, hh_n, Ph_i, st_h_cur.T_C)
+                    sc_n = eng.state_HP(op.cold.fluid_id, hc_n, Pc_i, st_c_cur.T_C)
+                    return sh_n, sc_n
+
+                T_w_est = 0.5 * (st_h_cur.T_C + st_c_cur.T_C)
+                for _sub in range(n_sub):
+                    h_h, dph_i, Re_h = _local_htc_and_dp("hot", op.hot, st_h_mid, G_h, dz_h, q_flux_prev, project, eng, sat_cache, T_wall_est=T_w_est)
+                    h_c, dpc_i, Re_c = _local_htc_and_dp("cold", op.cold, st_c_mid, G_c, dz_c, q_flux_prev, project, eng, sat_cache, T_wall_est=T_w_est)
+                    U_i = F_eff_active / (1.0 / max(h_h, 1.0) + R_fixed + 1.0 / max(h_c, 1.0))
+                    UA_i = U_i * dA
+
+                    R_h_s = 1.0 / max(h_h, 1.0) + max(0.0, op.hot.R_fouling) + 0.5 * R_wall
+                    R_t_s = R_h_s + 0.5 * R_wall + max(0.0, op.cold.R_fouling) + 1.0 / max(h_c, 1.0)
+                    T_w_est = st_h_mid.T_C - (R_h_s / max(R_t_s, 1e-9)) * (st_h_mid.T_C - st_c_mid.T_C)
+
+                    inv_Ch = _effective_inv_C(st_h_mid, m_h, op.hot, eng, sat_cache)
+                    inv_Cc = _effective_inv_C(st_c_mid, m_c, op.cold, eng, sat_cache)
+                    alpha = UA_i * (inv_Ch - inv_Cc) if is_counter else UA_i * (inv_Ch + inv_Cc)
+                    # Conservative negative alpha bound prevents explosive overshoot when straddling phase boundaries
+                    alpha_c = max(-1.2, min(25.0, alpha))
+                    if abs(alpha_c) < 1e-5:
+                        factor = 1.0
+                    else:
+                        factor = (1.0 - math.exp(-alpha_c)) / alpha_c
+                    q_seg = max(0.0, UA_i * dT_start * factor)
+
+                    # Midpoint state update with safe damping if midpoint crosses
+                    H_h_mid = H_h - 0.5 * q_seg / m_h
+                    H_c_mid = (H_c - 0.5 * q_seg / m_c) if is_counter else (H_c + 0.5 * q_seg / m_c)
+                    st_h_mid = eng.state_HP(op.hot.fluid_id, H_h_mid, Ph_i, st_h_cur.T_C)
+                    st_c_mid = eng.state_HP(op.cold.fluid_id, H_c_mid, Pc_i, st_c_cur.T_C)
+                    if st_h_mid.T_C < st_c_mid.T_C:
+                        lo_q, hi_q = 0.0, q_seg
+                        for _ in range(8):
+                            mid_q = 0.5 * (lo_q + hi_q)
+                            shm = eng.state_HP(op.hot.fluid_id, H_h - 0.5 * mid_q / m_h, Ph_i, st_h_cur.T_C)
+                            scm = eng.state_HP(op.cold.fluid_id, (H_c - 0.5 * mid_q / m_c) if is_counter else (H_c + 0.5 * mid_q / m_c), Pc_i, st_c_cur.T_C)
+                            if shm.T_C >= scm.T_C + 1e-4:
+                                lo_q = mid_q
+                                st_h_mid, st_c_mid = shm, scm
+                            else:
+                                hi_q = mid_q
+                        q_seg = lo_q
+                    q_flux_prev = max(500.0, q_seg / max(dA, 1e-6))
+
+                # Step to cell exit face & enforce strict non-crossing via continuous bisection on [0, q_seg]
+                q_adjusted = False
+                st_h_next, st_c_next = _cell_end_states(q_seg)
+                dT_end = st_h_next.T_C - st_c_next.T_C
+                if dT_end < 0.0:
+                    # Continuous pinch limit: bisect q_seg so exit face satisfies T_h_next >= T_c_next
+                    # and q_seg <= UA_i * LMTD(dT_start, dT_end)
+                    lo_q, hi_q = 0.0, q_seg
+                    best_sh, best_sc = st_h_cur, st_c_cur
+                    for _ in range(20):
+                        mid_q = 0.5 * (lo_q + hi_q)
+                        sh_t, sc_t = _cell_end_states(mid_q)
+                        dt_t = sh_t.T_C - sc_t.T_C
+                        if dt_t > 1e-6:
+                            if abs(dT_start - dt_t) < 1e-4:
+                                lmtd_c = 0.5 * (dT_start + dt_t)
+                            else:
+                                lmtd_c = (dT_start - dt_t) / math.log(dT_start / dt_t)
+                            if mid_q <= UA_i * lmtd_c:
+                                lo_q = mid_q
+                                best_sh, best_sc = sh_t, sc_t
+                            else:
+                                hi_q = mid_q
+                        else:
+                            hi_q = mid_q
+                    q_seg = lo_q
+                    st_h_next, st_c_next = best_sh, best_sc
+                    q_adjusted = True
+                elif is_counter and dT_end > 1.35 * dT_start:
+                    # Guard against over-predicting q across a boiling->superheat jump when dT expands sharply
+                    lmtd_c = (dT_end - dT_start) / math.log(dT_end / max(dT_start, 1e-6))
+                    q_lmtd = UA_i * lmtd_c
+                    if q_seg > q_lmtd * 1.05:
+                        q_seg = 0.5 * (q_seg + q_lmtd)
+                        st_h_next, st_c_next = _cell_end_states(q_seg)
+                        q_adjusted = True
+
+                if q_adjusted:
+                    # Keep midpoint states consistent with finalized q_seg (prevents stale negative mid-cell dT)
+                    H_h_mid = H_h - 0.5 * q_seg / m_h
+                    H_c_mid = (H_c - 0.5 * q_seg / m_c) if is_counter else (H_c + 0.5 * q_seg / m_c)
+                    st_h_mid = eng.state_HP(op.hot.fluid_id, H_h_mid, Ph_i, st_h_cur.T_C)
+                    st_c_mid = eng.state_HP(op.cold.fluid_id, H_c_mid, Pc_i, st_c_cur.T_C)
+
+                H_h = H_h - q_seg / m_h
+                H_c = (H_c - q_seg / m_c) if is_counter else (H_c + q_seg / m_c)
+
+            dp_h_cum_Pa += dph_i
+            dp_c_segs_Pa.append(dpc_i)
+
+            # Per-side local wall surface temperatures (hot surface & cold surface) + mid-wall T
+            R_conv_h = 1.0 / max(h_h, 1.0) + max(0.0, op.hot.R_fouling)
+            R_conv_c = 1.0 / max(h_c, 1.0) + max(0.0, op.cold.R_fouling)
+            R_tot_local = R_conv_h + R_wall + R_conv_c
+            dT_local = st_h_mid.T_C - st_c_mid.T_C
+            T_wall_hot = st_h_mid.T_C - (R_conv_h / max(R_tot_local, 1e-9)) * dT_local
+            T_wall_cold = st_c_mid.T_C + (R_conv_c / max(R_tot_local, 1e-9)) * dT_local
+            T_wall = 0.5 * (T_wall_hot + T_wall_cold)
+
+            z_frac = (i + 0.5) / N
+            segs.append(SegmentResult(
+                index=i,
+                z_frac=z_frac,
+                z_mm=z_frac * plate.L_eff_mm,
+                T_hot_C=st_h_mid.T_C,
+                T_cold_C=st_c_mid.T_C,
+                T_wall_C=T_wall,
+                P_hot_kPa=Ph_i,
+                P_cold_kPa=Pc_i,
+                x_hot=st_h_mid.quality,
+                x_cold=st_c_mid.quality,
+                phase_hot=st_h_mid.phase,
+                phase_cold=st_c_mid.phase,
+                h_hot=h_h,
+                h_cold=h_c,
+                U=U_i,
+                q_flux_kW_m2=(q_seg / max(dA, 1e-7)) / 1000.0,
+                Q_seg_W=q_seg,
+                dP_hot_cum_kPa=dp_h_cum_Pa / 1000.0,
+                dP_cold_cum_kPa=0.0,
+                Re_hot=Re_h,
+                Re_cold=Re_c,
+                rho_hot=st_h_mid.rho,
+                rho_cold=st_c_mid.rho,
+                T_wall_hot_C=T_wall_hot,
+                T_wall_cold_C=T_wall_cold,
+            ))
+
+            st_h_cur = st_h_next
+            st_c_cur = st_c_next
+
+        # Fill cumulative cold frictional dP from cold inlet
+        dp_c_tot_Pa = sum(dp_c_segs_Pa)
+        if is_counter:
+            cum = 0.0
+            for idx in range(N - 1, -1, -1):
+                cum += dp_c_segs_Pa[idx]
+                segs[idx].dP_cold_cum_kPa = cum / 1000.0
+            st_c_out = st_c_at_z0
+        else:
+            cum = 0.0
+            for idx in range(N):
+                cum += dp_c_segs_Pa[idx]
+                segs[idx].dP_cold_cum_kPa = cum / 1000.0
+            st_c_out = st_c_cur
+
+        residual = H_c - st_c_in.h
+        return residual, segs, st_h_cur, st_c_out, dp_h_cum_Pa, dp_c_tot_Pa
+
+    def solve_bvp_counterflow(
+        P_h_prof: list[float],
+        P_c_prof: list[float],
+        q_max_bound: float,
+        max_sweeps: int = 60,
+    ) -> tuple[bool, float, list[SegmentResult], FluidState, FluidState, float, float]:
+        """Simultaneous coupled linear ε-NTU boundary-value counter-flow solver.
+
+        Assembles and directly solves the coupled 2(N+1) x 2(N+1) cell enthalpy linear
+        system at every outer iteration using cell secant dT/dH slopes and resistance-ratio
+        wall temperatures. Eliminates Gauss-Seidel oscillation on equal-capacity high-NTU
+        micro-flow and stiff two-phase pinch cases, enforces post-relaxation global Q_max
+        and strict face-wise 2nd-law non-crossing, and checks true cell ε-NTU residuals.
+        """
+        n_nodes = N + 1
+        # Initialize with gentle linear enthalpy profile (25% of Q_max) to avoid flat-slope startup
+        q_init = min(q_max_bound * 0.25, q_max_bound * 0.95)
+        Hh = [st_h_in.h - (q_init * (k / N)) / m_h for k in range(n_nodes)]
+        Hc = [st_c_in.h + (q_init * ((N - k) / N)) / m_c for k in range(n_nodes)]
+        Th = [st_h_in.T_C] * n_nodes
+        Tc = [st_c_in.T_C] * n_nodes
+        q_arr = [q_init / N] * N
+        U_arr = [2000.0] * N
+        hh_arr = [4000.0] * N
+        hc_arr = [4000.0] * N
+        dph_arr = [0.0] * N
+        dpc_arr = [0.0] * N
+        reh_arr = [500.0] * N
+        rec_arr = [500.0] * N
+        bvp_conv = False
+        bvp_iters = 0
+        last_cell_res = 1.0
+
+        def _eval_faces(
+            hh_v: list[float], hc_v: list[float]
+        ) -> tuple[list[FluidState], list[FluidState], float]:
+            sh_f: list[FluidState] = []
+            sc_f: list[FluidState] = []
+            min_dt_v = 1e9
+            for k in range(n_nodes):
+                if k == 0:
+                    sh_k = st_h_in
+                else:
+                    sh_k = eng.state_HP(op.hot.fluid_id, hh_v[k], P_h_prof[min(k, N - 1)], Th[k])
+                if k == N:
+                    sc_k = st_c_in
+                else:
+                    sc_k = eng.state_HP(op.cold.fluid_id, hc_v[k], P_c_prof[min(k, N - 1)], Tc[k])
+                sh_f.append(sh_k)
+                sc_f.append(sc_k)
+                dt_k = sh_k.T_C - sc_k.T_C
+                if dt_k < min_dt_v:
+                    min_dt_v = dt_k
+            return sh_f, sc_f, min_dt_v
+
+        def _compute_slopes(
+            sh_f: list[FluidState], sc_f: list[FluidState]
+        ) -> tuple[list[float], list[float]]:
+            sh_sl: list[float] = []
+            sc_sl: list[float] = []
+            for i in range(N):
+                dHh = Hh[i] - Hh[i + 1]
+                if dHh > 1.0:
+                    s_h = max(0.0, (sh_f[i].T_C - sh_f[i + 1].T_C) / dHh)
+                else:
+                    s_h = _effective_inv_C(sh_f[i], m_h, op.hot, eng, sat_cache) * m_h
+                dHc = Hc[i] - Hc[i + 1]
+                if dHc > 1.0:
+                    s_c = max(0.0, (sc_f[i].T_C - sc_f[i + 1].T_C) / dHc)
+                else:
+                    s_c = _effective_inv_C(sc_f[i + 1], m_c, op.cold, eng, sat_cache) * m_c
+                sh_sl.append(s_h)
+                sc_sl.append(s_c)
+            return sh_sl, sc_sl
+
+        def _wall_temp_est(T_hm: float, T_cm: float, hh_v: float, hc_v: float) -> float:
+            Rc_h = 1.0 / max(hh_v, 1.0) + max(0.0, op.hot.R_fouling)
+            Rc_c = 1.0 / max(hc_v, 1.0) + max(0.0, op.cold.R_fouling)
+            R_tot = Rc_h + R_wall + Rc_c
+            dT_l = T_hm - T_cm
+            T_wh = T_hm - (Rc_h / max(R_tot, 1e-9)) * dT_l
+            T_wc = T_cm + (Rc_c / max(R_tot, 1e-9)) * dT_l
+            return 0.5 * (T_wh + T_wc)
+
+        def _cell_G(UA_i: float, s_h: float, s_c: float) -> float:
+            C_h_loc = (m_h / s_h) if s_h > 1e-11 else 1e12
+            C_c_loc = (m_c / s_c) if s_c > 1e-11 else 1e12
+            C_min = min(C_h_loc, C_c_loc)
+            C_max = max(C_h_loc, C_c_loc)
+            if C_min > 1e11:
+                return UA_i
+            ntu_i = UA_i / C_min
+            cr_i = C_min / C_max
+            if abs(1.0 - cr_i) < 1e-4:
+                eps_i = ntu_i / (1.0 + ntu_i)
+            else:
+                e_v = math.exp(-min(50.0, ntu_i * (1.0 - cr_i)))
+                eps_i = (1.0 - e_v) / max(1.0 - cr_i * e_v, 1e-9)
+            return eps_i * C_min
+
+        def _enforce_post_relax_2nd_law() -> tuple[list[FluidState], list[FluidState], float]:
+            """Project q_arr onto exact enthalpy balance, global Q_max, and non-crossing faces."""
+            nonlocal Hh, Hc
+            for idx in range(N):
+                if q_arr[idx] < 0.0:
+                    q_arr[idx] = 0.0
+            qt_cur = sum(q_arr)
+            # Soft safety ceiling above Q_max (strict face-wise 2nd-law bisection below enforces exact T_h >= T_c)
+            q_cap = max(0.0, q_max_bound * 1.005)
+            if qt_cur > q_cap and qt_cur > 1e-9:
+                sc_f = q_cap / qt_cur
+                for idx in range(N):
+                    q_arr[idx] *= sc_f
+
+            def _rebuild_and_eval(scale: float) -> tuple[list[float], list[float], list[FluidState], list[FluidState], float]:
+                hh_t = [0.0] * n_nodes
+                hc_t = [0.0] * n_nodes
+                hh_t[0] = st_h_in.h
+                for idx in range(N):
+                    hh_t[idx + 1] = hh_t[idx] - (scale * q_arr[idx]) / m_h
+                hc_t[N] = st_c_in.h
+                for idx in range(N - 1, -1, -1):
+                    hc_t[idx] = hc_t[idx + 1] + (scale * q_arr[idx]) / m_c
+                sh_t, sc_t, min_dt_val = _eval_faces(hh_t, hc_t)
+                return hh_t, hc_t, sh_t, sc_t, min_dt_val
+
+            hh_try, hc_try, sh_try, sc_try, min_dt_try = _rebuild_and_eval(1.0)
+            if min_dt_try >= -1e-4:
+                Hh, Hc = hh_try, hc_try
+                for k in range(n_nodes):
+                    Th[k], Tc[k] = sh_try[k].T_C, sc_try[k].T_C
+                return sh_try, sc_try, min_dt_try
+
+            # Bisect global scale factor in [lo_s, 1] with tight bracket so pinch precision is ~1e-6
+            lo_s, hi_s = 0.0, 1.0
+            best_hh, best_hc, best_sh, best_sc, best_dt = hh_try, hc_try, sh_try, sc_try, min_dt_try
+            for probe in (0.98, 0.90, 0.50):
+                hh_p, hc_p, sh_p, sc_p, dt_p = _rebuild_and_eval(probe)
+                if dt_p >= 1e-6:
+                    lo_s = probe
+                    best_hh, best_hc, best_sh, best_sc, best_dt = hh_p, hc_p, sh_p, sc_p, dt_p
+                    break
+                else:
+                    hi_s = probe
+            for _ in range(14):
+                mid_s = 0.5 * (lo_s + hi_s)
+                hh_m, hc_m, sh_m, sc_m, dt_m = _rebuild_and_eval(mid_s)
+                if dt_m >= 1e-6:
+                    lo_s = mid_s
+                    best_hh, best_hc, best_sh, best_sc, best_dt = hh_m, hc_m, sh_m, sc_m, dt_m
+                else:
+                    hi_s = mid_s
+            for idx in range(N):
+                q_arr[idx] *= lo_s
+            if best_dt < -1e-4:
+                best_hh, best_hc, best_sh, best_sc, best_dt = _rebuild_and_eval(lo_s)
+            Hh, Hc = best_hh, best_hc
+            for k in range(n_nodes):
+                Th[k], Tc[k] = best_sh[k].T_C, best_sc[k].T_C
+            return best_sh, best_sc, best_dt
+
+        sh_faces, sc_faces, _ = _eval_faces(Hh, Hc)
+        for k in range(n_nodes):
+            Th[k], Tc[k] = sh_faces[k].T_C, sc_faces[k].T_C
+        sh_slopes, sc_slopes = _compute_slopes(sh_faces, sc_faces)
+
+        prev_res = 1e9
+        for it in range(max_sweeps):
+            bvp_iters = it + 1
+            q_prev = list(q_arr)
+
+            # Update HTCs using resistance-ratio wall temperature (freeze U_arr after it>=24 to eliminate dryout-cell limit cycles)
+            recompute_htc = (it < 3) or (it < 24 and it % 3 == 0)
+            if recompute_htc:
+                for i in range(N):
+                    Ph_i = P_h_prof[i]
+                    Pc_i = P_c_prof[i]
+                    sh_m = eng.state_HP(op.hot.fluid_id, 0.5 * (Hh[i] + Hh[i + 1]), Ph_i, Th[i])
+                    sc_m = eng.state_HP(op.cold.fluid_id, 0.5 * (Hc[i] + Hc[i + 1]), Pc_i, Tc[i + 1])
+                    qf = max(500.0, q_arr[i] / max(dA, 1e-6))
+                    T_w_est = _wall_temp_est(sh_m.T_C, sc_m.T_C, hh_arr[i], hc_arr[i])
+                    hh_v, dph_v, reh_v = _local_htc_and_dp("hot", op.hot, sh_m, G_h, dz_h, qf, project, eng, sat_cache, T_wall_est=T_w_est)
+                    hc_v, dpc_v, rec_v = _local_htc_and_dp("cold", op.cold, sc_m, G_c, dz_c, qf, project, eng, sat_cache, T_wall_est=T_w_est)
+                    U_new = F_eff_active / (1.0 / max(hh_v, 1.0) + R_fixed + 1.0 / max(hc_v, 1.0))
+                    # Smooth U updates after initial transient to damp phase-boundary cell jumping
+                    u_blend = 1.0 if it < 9 else 0.45
+                    U_arr[i] = (1.0 - u_blend) * U_arr[i] + u_blend * U_new
+                    hh_arr[i], hc_arr[i] = hh_v, hc_v
+                    dph_arr[i], dpc_arr[i] = dph_v, dpc_v
+                    reh_arr[i], rec_arr[i] = reh_v, rec_v
+
+            # Assemble 2(N+1) x 2(N+1) simultaneous coupled linear system for [Hh_0..N, Hc_0..N]
+            dim = 2 * n_nodes
+            A_mat = np.zeros((dim, dim), dtype=np.float64)
+            b_vec = np.zeros(dim, dtype=np.float64)
+            # Fixed inlet Dirichlet BCs
+            A_mat[0, 0] = 1.0
+            b_vec[0] = st_h_in.h
+            A_mat[1, n_nodes + N] = 1.0
+            b_vec[1] = st_c_in.h
+
+            row = 2
+            for i in range(N):
+                G_i = _cell_G(U_arr[i] * dA, sh_slopes[i], sc_slopes[i])
+                s_h = sh_slopes[i]
+                s_c = sc_slopes[i]
+                # Eq 1: cell enthalpy conservation m_h*(Hh[i] - Hh[i+1]) - m_c*(Hc[i] - Hc[i+1]) = 0
+                A_mat[row, i] = m_h
+                A_mat[row, i + 1] = -m_h
+                A_mat[row, n_nodes + i] = -m_c
+                A_mat[row, n_nodes + i + 1] = m_c
+                b_vec[row] = 0.0
+                row += 1
+                # Eq 2: linearized ε-NTU duty m_h*(Hh[i] - Hh[i+1]) = G_i*(T_h_lin(Hh[i]) - T_c_lin(Hc[i+1]))
+                A_mat[row, i] = m_h - G_i * s_h
+                A_mat[row, i + 1] = -m_h
+                A_mat[row, n_nodes + i + 1] = G_i * s_c
+                b_vec[row] = G_i * ((Th[i] - s_h * Hh[i]) - (Tc[i + 1] - s_c * Hc[i + 1]))
+                row += 1
+
+            try:
+                sol = np.linalg.solve(A_mat, b_vec)
+            except np.linalg.LinAlgError:
+                sol, *_ = np.linalg.lstsq(A_mat, b_vec, rcond=None)
+
+            Hh_sol = sol[:n_nodes]
+            q_sol = [max(0.0, m_h * float(Hh_sol[i] - Hh_sol[i + 1])) for i in range(N)]
+
+            # Adaptive relaxation to guarantee smooth convergence even on coarse N=12 phase transitions
+            if it < 12:
+                omega = 0.72
+            elif it < 26:
+                omega = 0.45
+            else:
+                omega = 0.25 if prev_res < 0.05 else 0.18
+
+            for i in range(N):
+                q_arr[i] = max(0.0, (1.0 - omega) * q_arr[i] + omega * q_sol[i])
+
+            # Post-relaxation strict 2nd-law & global Q_max clamp (reuses evaluated faces directly!)
+            sh_faces, sc_faces, min_face_dt = _enforce_post_relax_2nd_law()
+            sh_slopes, sc_slopes = _compute_slopes(sh_faces, sc_faces)
+
+            # Compute grid-independent area-averaged normalized cell-temperature residual:
+            # |(T_h,i - T_c,i+1) - q_i/G_i| averaged over N cells, divided by terminal dT_span.
+            # Unlike sum(|G*dT - q|)/Q, this does NOT diverge linearly with N in pinched zones!
+            qt = sum(q_arr)
+            dT_span_bvp = max(st_h_in.T_C - st_c_in.T_C, 0.1)
+            dT_res_sum = 0.0
+            for i in range(N):
+                dT_in_i = max(0.0, Th[i] - Tc[i + 1])
+                G_chk = _cell_G(U_arr[i] * dA, sh_slopes[i], sc_slopes[i])
+                dT_eq_i = q_arr[i] / max(G_chk, 1e-9)
+                dT_res_sum += abs(dT_in_i - dT_eq_i)
+            cell_res = (dT_res_sum / max(N, 1)) / dT_span_bvp
+            dq_rel = sum(abs(q_arr[i] - q_prev[i]) for i in range(N)) / max(qt, 1e-6)
+            last_cell_res = cell_res
+            prev_res = cell_res
+
+            tol_step = max(settings.tolerance * 5.0, 1.5e-3)
+            if it >= 3 and dq_rel < tol_step and cell_res < 5e-3 and min_face_dt >= -5e-3:
+                bvp_conv = True
+                break
+
+        # Final clean pass to build exact SegmentResult list with unified resistance-ratio wall temperatures & dP
+        eng.consume_fallback_warnings()
+        segs_out: list[SegmentResult] = []
+        dp_h_cum = 0.0
+        dp_c_list: list[float] = []
+        for i in range(N):
+            Ph_i = P_h_prof[i]
+            Pc_i = P_c_prof[i]
+            sh_m = eng.state_HP(op.hot.fluid_id, 0.5 * (Hh[i] + Hh[i + 1]), Ph_i, Th[i])
+            sc_m = eng.state_HP(op.cold.fluid_id, 0.5 * (Hc[i] + Hc[i + 1]), Pc_i, Tc[i + 1])
+            qf = max(500.0, q_arr[i] / max(dA, 1e-6))
+            T_w_est = _wall_temp_est(sh_m.T_C, sc_m.T_C, hh_arr[i], hc_arr[i])
+            hh_v, dph_v, reh_v = _local_htc_and_dp("hot", op.hot, sh_m, G_h, dz_h, qf, project, eng, sat_cache, T_wall_est=T_w_est)
+            hc_v, dpc_v, rec_v = _local_htc_and_dp("cold", op.cold, sc_m, G_c, dz_c, qf, project, eng, sat_cache, T_wall_est=T_w_est)
+            U_i = F_eff_active / (1.0 / max(hh_v, 1.0) + R_fixed + 1.0 / max(hc_v, 1.0))
+            dp_h_cum += dph_v
+            dp_c_list.append(dpc_v)
+
+            R_conv_h = 1.0 / max(hh_v, 1.0) + max(0.0, op.hot.R_fouling)
+            R_conv_c = 1.0 / max(hc_v, 1.0) + max(0.0, op.cold.R_fouling)
+            R_tot_loc = R_conv_h + R_wall + R_conv_c
+            dT_loc = sh_m.T_C - sc_m.T_C
+            T_wh = sh_m.T_C - (R_conv_h / max(R_tot_loc, 1e-9)) * dT_loc
+            T_wc = sc_m.T_C + (R_conv_c / max(R_tot_loc, 1e-9)) * dT_loc
+            z_f = (i + 0.5) / N
+            segs_out.append(SegmentResult(
+                index=i, z_frac=z_f, z_mm=z_f * plate.L_eff_mm,
+                T_hot_C=sh_m.T_C, T_cold_C=sc_m.T_C, T_wall_C=0.5 * (T_wh + T_wc),
+                P_hot_kPa=Ph_i, P_cold_kPa=Pc_i,
+                x_hot=sh_m.quality, x_cold=sc_m.quality,
+                phase_hot=sh_m.phase, phase_cold=sc_m.phase,
+                h_hot=hh_v, h_cold=hc_v, U=U_i,
+                q_flux_kW_m2=(q_arr[i] / max(dA, 1e-7)) / 1000.0,
+                Q_seg_W=q_arr[i],
+                dP_hot_cum_kPa=dp_h_cum / 1000.0, dP_cold_cum_kPa=0.0,
+                Re_hot=reh_v, Re_cold=rec_v,
+                rho_hot=sh_m.rho, rho_cold=sc_m.rho,
+                T_wall_hot_C=T_wh, T_wall_cold_C=T_wc,
+            ))
+
+        cum_c = 0.0
+        for idx in range(N - 1, -1, -1):
+            cum_c += dp_c_list[idx]
+            segs_out[idx].dP_cold_cum_kPa = cum_c / 1000.0
+        sh_end = eng.state_HP(op.hot.fluid_id, Hh[N], P_h_prof[-1], Th[N])
+        sc_end = eng.state_HP(op.cold.fluid_id, Hc[0], P_c_prof[0], Tc[0])
+        return bvp_conv, bvp_iters, last_cell_res * 100.0, segs_out, sh_end, sc_end, dp_h_cum, sum(dp_c_list)
+
+    def solve_bvp_parallel(
+        P_h_prof: list[float],
+        P_c_prof: list[float],
+    ) -> tuple[bool, float, list[SegmentResult], FluidState, FluidState, float, float]:
+        """Exact cell-by-cell parallel-flow ε-NTU solver with Joule-Thomson thermal re-equilibration.
+
+        Handles stiff micro-flow parallel-flow condensers and evaporators without overshoot or
+        local midpoint crossing. If axial pressure drop causes Joule-Thomson vapor cooling below
+        the equilibrated cold stream temperature, permits physical micro-re-equilibration so both
+        co-flowing streams track thermal equilibrium cleanly.
+        """
+        eng.consume_fallback_warnings()
+        H_h = st_h_in.h
+        H_c = st_c_in.h
+        T_h_g = st_h_in.T_C
+        T_c_g = st_c_in.T_C
+        segs_out: list[SegmentResult] = []
+        dp_h_cum = 0.0
+        dp_c_cum = 0.0
+        dT_span_p = max(st_h_in.T_C - st_c_in.T_C, 0.1)
+        dT_res_sum = 0.0
+
+        for i in range(N):
+            Ph_i = P_h_prof[i]
+            Pc_i = P_c_prof[i]
+            sh_in = eng.state_HP(op.hot.fluid_id, H_h, Ph_i, T_h_g)
+            sc_in = eng.state_HP(op.cold.fluid_id, H_c, Pc_i, T_c_g)
+            dT_in = sh_in.T_C - sc_in.T_C
+
+            hh_v, dph_v, reh_v = _local_htc_and_dp("hot", op.hot, sh_in, G_h, dz_h, 15000.0, project, eng, sat_cache)
+            hc_v, dpc_v, rec_v = _local_htc_and_dp("cold", op.cold, sc_in, G_c, dz_c, 15000.0, project, eng, sat_cache)
+            U_i = F_eff_active / (1.0 / max(hh_v, 1.0) + R_fixed + 1.0 / max(hc_v, 1.0))
+            UA_i = U_i * dA
+
+            inv_Ch = _effective_inv_C(sh_in, m_h, op.hot, eng, sat_cache)
+            inv_Cc = _effective_inv_C(sc_in, m_c, op.cold, eng, sat_cache)
+            C_h_loc = (1.0 / inv_Ch) if inv_Ch > 1e-11 else 1e12
+            C_c_loc = (1.0 / inv_Cc) if inv_Cc > 1e-11 else 1e12
+            C_min = min(C_h_loc, C_c_loc)
+            C_max = max(C_h_loc, C_c_loc)
+            if C_min > 1e11:
+                G_i = UA_i
+            else:
+                ntu_i = UA_i / C_min
+                cr_i = C_min / C_max
+                eps_i = (1.0 - math.exp(-min(50.0, ntu_i * (1.0 + cr_i)))) / (1.0 + cr_i)
+                G_i = eps_i * C_min
+
+            q_seg = G_i * dT_in
+            if q_seg > 0.0:
+                sh_o = eng.state_HP(op.hot.fluid_id, H_h - q_seg / m_h, Ph_i, sh_in.T_C)
+                sc_o = eng.state_HP(op.cold.fluid_id, H_c + q_seg / m_c, Pc_i, sc_in.T_C)
+                if sh_o.T_C < sc_o.T_C:
+                    lo_q, hi_q = 0.0, q_seg
+                    for _ in range(20):
+                        mid_q = 0.5 * (lo_q + hi_q)
+                        sho = eng.state_HP(op.hot.fluid_id, H_h - mid_q / m_h, Ph_i, sh_in.T_C)
+                        sco = eng.state_HP(op.cold.fluid_id, H_c + mid_q / m_c, Pc_i, sc_in.T_C)
+                        if sho.T_C >= sco.T_C:
+                            lo_q = mid_q
+                        else:
+                            hi_q = mid_q
+                    q_seg = lo_q
+            elif q_seg < 0.0:
+                # Physical Joule-Thomson re-equilibration: bisect so streams equilibrate without crossing back
+                lo_q, hi_q = q_seg, 0.0
+                sh_o = eng.state_HP(op.hot.fluid_id, H_h - q_seg / m_h, Ph_i, sh_in.T_C)
+                sc_o = eng.state_HP(op.cold.fluid_id, H_c + q_seg / m_c, Pc_i, sc_in.T_C)
+                if sh_o.T_C > sc_o.T_C:
+                    for _ in range(18):
+                        mid_q = 0.5 * (lo_q + hi_q)
+                        sho = eng.state_HP(op.hot.fluid_id, H_h - mid_q / m_h, Ph_i, sh_in.T_C)
+                        sco = eng.state_HP(op.cold.fluid_id, H_c + mid_q / m_c, Pc_i, sc_in.T_C)
+                        if sho.T_C >= sco.T_C:
+                            lo_q = mid_q
+                        else:
+                            hi_q = mid_q
+                    q_seg = lo_q
+
+            sh_m = eng.state_HP(op.hot.fluid_id, H_h - 0.5 * q_seg / m_h, Ph_i, sh_in.T_C)
+            sc_m = eng.state_HP(op.cold.fluid_id, H_c + 0.5 * q_seg / m_c, Pc_i, sc_in.T_C)
+            qf = max(500.0, abs(q_seg) / max(dA, 1e-6))
+            R_ch = 1.0 / max(hh_v, 1.0) + max(0.0, op.hot.R_fouling)
+            R_cc = 1.0 / max(hc_v, 1.0) + max(0.0, op.cold.R_fouling)
+            T_w_e = 0.5 * (
+                sh_m.T_C - (R_ch / max(R_ch + R_wall + R_cc, 1e-9)) * (sh_m.T_C - sc_m.T_C)
+                + sc_m.T_C + (R_cc / max(R_ch + R_wall + R_cc, 1e-9)) * (sh_m.T_C - sc_m.T_C)
+            )
+            hh_v, dph_v, reh_v = _local_htc_and_dp("hot", op.hot, sh_m, G_h, dz_h, qf, project, eng, sat_cache, T_wall_est=T_w_e)
+            hc_v, dpc_v, rec_v = _local_htc_and_dp("cold", op.cold, sc_m, G_c, dz_c, qf, project, eng, sat_cache, T_wall_est=T_w_e)
+            U_i = F_eff_active / (1.0 / max(hh_v, 1.0) + R_fixed + 1.0 / max(hc_v, 1.0))
+
+            H_h -= q_seg / m_h
+            H_c += q_seg / m_c
+            sh_end_i = eng.state_HP(op.hot.fluid_id, H_h, Ph_i, sh_m.T_C)
+            sc_end_i = eng.state_HP(op.cold.fluid_id, H_c, Pc_i, sc_m.T_C)
+            T_h_g, T_c_g = sh_end_i.T_C, sc_end_i.T_C
+            dp_h_cum += dph_v
+            dp_c_cum += dpc_v
+            dT_res_sum += abs(dT_in - q_seg / max(G_i, 1e-9))
+
+            R_conv_h = 1.0 / max(hh_v, 1.0) + max(0.0, op.hot.R_fouling)
+            R_conv_c = 1.0 / max(hc_v, 1.0) + max(0.0, op.cold.R_fouling)
+            R_tot_loc = R_conv_h + R_wall + R_conv_c
+            dT_loc = sh_m.T_C - sc_m.T_C
+            T_wh = sh_m.T_C - (R_conv_h / max(R_tot_loc, 1e-9)) * dT_loc
+            T_wc = sc_m.T_C + (R_conv_c / max(R_tot_loc, 1e-9)) * dT_loc
+            z_f = (i + 0.5) / N
+            segs_out.append(SegmentResult(
+                index=i, z_frac=z_f, z_mm=z_f * plate.L_eff_mm,
+                T_hot_C=sh_m.T_C, T_cold_C=sc_m.T_C, T_wall_C=0.5 * (T_wh + T_wc),
+                P_hot_kPa=Ph_i, P_cold_kPa=Pc_i,
+                x_hot=sh_m.quality, x_cold=sc_m.quality,
+                phase_hot=sh_m.phase, phase_cold=sc_m.phase,
+                h_hot=hh_v, h_cold=hc_v, U=U_i,
+                q_flux_kW_m2=(q_seg / max(dA, 1e-7)) / 1000.0,
+                Q_seg_W=q_seg,
+                dP_hot_cum_kPa=dp_h_cum / 1000.0, dP_cold_cum_kPa=dp_c_cum / 1000.0,
+                Re_hot=reh_v, Re_cold=rec_v,
+                rho_hot=sh_m.rho, rho_cold=sc_m.rho,
+                T_wall_hot_C=T_wh, T_wall_cold_C=T_wc,
+            ))
+
+        sh_out = eng.state_HP(op.hot.fluid_id, H_h, P_h_prof[-1], T_h_g)
+        sc_out = eng.state_HP(op.cold.fluid_id, H_c, P_c_prof[-1], T_c_g)
+        cres_pct = 100.0 * (dT_res_sum / max(N, 1)) / dT_span_p
+        min_dt_p = min((s.T_hot_C - s.T_cold_C for s in segs_out), default=0.0)
+        p_ok = (sc_out.T_C <= sh_out.T_C + 0.005) and (min_dt_p >= -0.005)
+        return p_ok, cres_pct, segs_out, sh_out, sc_out, dp_h_cum, dp_c_cum
+
+    # Two outer passes for pressure-drop coupling (Pass 0 = nominal P_in - dP_dist, Pass 1 = actual P(z))
+    is_counter = passes.arrangement != "parallel"
+    P_h_ch_in = max(20.0, op.hot.P_in_kPa - max(0.0, op.hot.dP_distributor_kPa))
+    P_c_ch_in = max(20.0, op.cold.P_in_kPa - max(0.0, op.cold.dP_distributor_kPa))
+    P_h_prof = [P_h_ch_in] * N
+    P_c_prof = [P_c_ch_in] * N
+
+    def _compute_Q_max(p_h_out: float, p_c_out: float) -> float:
+        try:
+            st_h_at_Tc = eng.state_TP(op.hot.fluid_id, st_c_in.T_C + 1e-3, p_h_out)
+            qm_h = max(0.0, m_h * (st_h_in.h - st_h_at_Tc.h))
+        except Exception:
+            qm_h = max(0.0, m_h * st_h_in.cp * max(0.0, st_h_in.T_C - st_c_in.T_C))
+        try:
+            # Stay strictly below T_hot_in so Q_max never violates 2nd-law (T_cold_out <= T_hot_in)
+            st_c_at_Th = eng.state_TP(op.cold.fluid_id, st_h_in.T_C - 1e-3, p_c_out)
+            qm_c = max(0.0, m_c * (st_c_at_Th.h - st_c_in.h))
+        except Exception:
+            qm_c = max(0.0, m_c * st_c_in.cp * max(0.0, st_h_in.T_C - st_c_in.T_C))
+        return max(1e-3, min(qm_h, qm_c))
+
+    Q_max = _compute_Q_max(P_h_ch_in, P_c_ch_in)
+    converged = True
+    solver_method = "shooting" if is_counter else "parallel"
+    cell_res_pct = 0.0
+    total_evals = 0
+    best_Q = 0.0
+    segs: list[SegmentResult] = []
+    st_h_out = st_h_in
+    st_c_out = st_c_in
+    dp_h_fric_Pa = 0.0
+    dp_c_fric_Pa = 0.0
+
+    for outer in range(2):
+        Q_max = _compute_Q_max(P_h_prof[-1], P_c_prof[0])
+        if st_h_in.T_C <= st_c_in.T_C + 0.05:
+            best_Q = 0.0
+            _, segs, st_h_out, st_c_out, dp_h_fric_Pa, dp_c_fric_Pa = march_profile(0.0, P_h_prof, P_c_prof, is_counter)
+            break
+
+        if not is_counter:
+            converged = True
+            solver_method = "parallel"
+            cell_res_pct = 0.0
+            _, segs, st_h_out, st_c_out, dp_h_fric_Pa, dp_c_fric_Pa = march_profile(0.0, P_h_prof, P_c_prof, False)
+            best_Q = sum(s.Q_seg_W for s in segs)
+            total_evals += 1
+            _qh_p = m_h * (st_h_in.h - st_h_out.h)
+            _qc_p = m_c * (st_c_out.h - st_c_in.h)
+            _qt_p = 0.5 * (_qh_p + _qc_p) if (_qh_p > 0 and _qc_p > 0) else best_Q
+            _eb_abs_p = max(abs(_qh_p - _qc_p), abs(_qh_p - best_Q), abs(_qc_p - best_Q))
+            _eb_p = (100.0 * _eb_abs_p / max(abs(_qt_p), 1e-3)) if abs(_qt_p) > 1e-3 else 0.0
+            _min_seg_p = min((s.T_hot_C - s.T_cold_C for s in segs), default=0.0)
+            _law2_p_bad = (
+                (st_c_out.T_C > st_h_out.T_C + 0.005)
+                or (_min_seg_p < -0.005)
+                or (_eb_p > 0.10 and _eb_abs_p > 0.05)
+            )
+            if _law2_p_bad:
+                p_ok, cell_res_pct, segs, st_h_out, st_c_out, dp_h_fric_Pa, dp_c_fric_Pa = solve_bvp_parallel(
+                    P_h_prof, P_c_prof
+                )
+                solver_method = "bvp"
+                converged = p_ok
+                best_Q = sum(s.Q_seg_W for s in segs)
+                total_evals += 1
+        else:
+            converged = True
+            solver_method = "shooting"
+            cell_res_pct = 0.0
+
+            def resid_fn(q_val: float) -> float:
+                nonlocal total_evals
+                total_evals += 1
+                res, *_ = march_profile(q_val, P_h_prof, P_c_prof, True, n_sub=1)
+                return res
+
+            f_lo = resid_fn(0.0)
+            f_hi = resid_fn(Q_max * 0.9999)
+            if f_lo >= 0.0:
+                best_Q = 0.0
+            elif f_hi <= 0.0:
+                best_Q = Q_max * 0.9999
+                converged = False
+                warnings.append("传热面积极大，出口逼近热力学夹点极限")
+            else:
+                try:
+                    # Scale xtol strictly to Q_max so micro-flow cases (Q_max ~ 10 W) converge accurately
+                    xtol_scaled = max(1e-6, Q_max * min(settings.tolerance, 1e-4) * 0.25)
+                    rtol_scaled = min(max(settings.tolerance, 1e-6), 1e-4)
+                    best_Q = float(brentq(
+                        resid_fn, 0.0, Q_max * 0.9999,
+                        xtol=xtol_scaled,
+                        rtol=rtol_scaled,
+                        maxiter=max(35, settings.max_iter),
+                    ))
+                except Exception as exc:
+                    converged = False
+                    warnings.append(f"逆流迭代求解未完全收敛: {exc}")
+                    best_Q = 0.5 * Q_max
+
+            # Clear any transient out-of-range bracket probe warnings from brentq before evaluating final converged profile
+            eng.consume_fallback_warnings()
+            _, segs, st_h_out, st_c_out, dp_h_fric_Pa, dp_c_fric_Pa = march_profile(best_Q, P_h_prof, P_c_prof, True, n_sub=1)
+
+            # Auto-fallback to simultaneous coupled linear ε-NTU BVP solver if shooting hit stiff pinch / micro-flow
+            _qh_chk = m_h * (st_h_in.h - st_h_out.h)
+            _qc_chk = m_c * (st_c_out.h - st_c_in.h)
+            _qs_chk = sum(s.Q_seg_W for s in segs)
+            _qt_chk = 0.5 * (_qh_chk + _qc_chk) if (_qh_chk > 0 and _qc_chk > 0) else _qs_chk
+            _eb_abs_chk = max(abs(_qh_chk - _qc_chk), abs(_qh_chk - _qs_chk), abs(_qc_chk - _qs_chk))
+            _eb_chk = (
+                100.0 * _eb_abs_chk / max(abs(_qt_chk), 1e-3)
+                if abs(_qt_chk) > 1e-3
+                else 0.0
+            )
+            _min_seg_chk = min((s.T_hot_C - s.T_cold_C for s in segs), default=0.0)
+            _law2_bad = (
+                (st_c_out.T_C > st_h_in.T_C + 0.005)
+                or (st_h_out.T_C < st_c_in.T_C - 0.005)
+                or (_min_seg_chk < -0.005)
+            )
+            if (not converged) or (_eb_chk > 0.10 and _eb_abs_chk > 0.05) or _law2_bad:
+                bvp_ok, bvp_n_it, cell_res_pct, segs, st_h_out, st_c_out, dp_h_fric_Pa, dp_c_fric_Pa = solve_bvp_counterflow(
+                    P_h_prof, P_c_prof, Q_max
+                )
+                solver_method = "bvp"
+                converged = bvp_ok
+                best_Q = sum(s.Q_seg_W for s in segs)
+                total_evals += bvp_n_it
+                # Remove transient shooting pinch warning if BVP converged cleanly
+                if bvp_ok:
+                    warnings = [w for w in warnings if "逼近热力学夹点极限" not in w and "逆流迭代求解未完全收敛" not in w]
+
+        # Update local axial pressure profile AND refined multi-pass / end-plate / maldistribution factors for Pass 1
+        if outer == 0 and segs:
+            P_h_prof = [max(20.0, P_h_ch_in - s.dP_hot_cum_kPa) for s in segs]
+            P_c_prof = [max(20.0, P_c_ch_in - s.dP_cold_cum_kPa) for s in segs]
+
+            U_bare_0 = sum(
+                1.0 / (1.0 / max(s.h_hot, 1.0) + R_fixed + 1.0 / max(s.h_cold, 1.0))
+                for s in segs
+            ) / max(len(segs), 1)
+            UA_0 = U_bare_0 * A_total
+            Q_0 = max(sum(s.Q_seg_W for s in segs), 1.0)
+            C_h_eff = Q_0 / max(st_h_in.T_C - st_h_out.T_C, 0.25) if (st_h_in.phase != "two_phase" and st_h_out.phase != "two_phase") else 1e9
+            C_c_eff = Q_0 / max(st_c_out.T_C - st_c_in.T_C, 0.25) if (st_c_in.phase != "two_phase" and st_c_out.phase != "two_phase") else 1e9
+            F_mp, th_nodes_norm, tc_nodes_norm = solve_multipass_network_F(mp_topo, UA_0, C_h_eff, C_c_eff)
+            ntu_0 = UA_0 / max(min(C_h_eff, C_c_eff), 10.0)
+            end_plate_fac = end_plate_correction_factor(asm.n_thermal_plates, ntu_0)
+            rho_h_0 = sum(s.rho_hot for s in segs) / max(len(segs), 1)
+            rho_c_0 = sum(s.rho_cold for s in segs) / max(len(segs), 1)
+            mal_h_0 = analyze_bassiouny_martin_maldistribution(
+                n_ch_h_pass, A_ch_h, plate.hot_channel.A_port_m2, dp_h_fric_Pa, G_h, rho_h_0,
+                nozzle_layout=passes.nozzle_layout, ntu_side=ntu_0,
+            )
+            mal_c_0 = analyze_bassiouny_martin_maldistribution(
+                n_ch_c_pass, A_ch_c, plate.cold_channel.A_port_m2, dp_c_fric_Pa, G_c, rho_c_0,
+                nozzle_layout=passes.nozzle_layout, ntu_side=ntu_0,
+            )
+            eta_maldist_active = min(mal_h_0.thermal_factor, mal_c_0.thermal_factor)
+            F_eff_active = F_mp * end_plate_fac * eta_maldist_active
+
+    # 3. Final KPIs, independent energy balance check, pressure drop breakdown, and 3-zone stats
+    Q_h = m_h * (st_h_in.h - st_h_out.h)
+    Q_c = m_c * (st_c_out.h - st_c_in.h)
+    Q_seg_sum = sum(s.Q_seg_W for s in segs)
+    if st_h_in.T_C <= st_c_in.T_C + 0.05 or abs(Q_seg_sum) < 1e-3:
+        Q_total = max(0.0, Q_seg_sum)
+        eb_err = 0.0
+    else:
+        Q_total = 0.5 * (Q_h + Q_c) if (Q_h > 0 and Q_c > 0) else Q_seg_sum
+        # Independent check comparing terminal enthalpy balance against integrated segment flux
+        eb_err = 100.0 * max(abs(Q_h - Q_c), abs(Q_h - Q_seg_sum), abs(Q_c - Q_seg_sum)) / max(abs(Q_total), 1e-3)
+    # Enforce strict convergence & 2nd-law thermodynamics audit (covers BOTH counter-flow and parallel-flow + internal min dT)
+    min_seg_dT = min((s.T_hot_C - s.T_cold_C for s in segs), default=0.0)
+    if st_h_in.T_C > st_c_in.T_C + 0.05:
+        if is_counter:
+            second_law_bad = (
+                st_c_out.T_C > st_h_in.T_C + 0.005
+                or st_h_out.T_C < st_c_in.T_C - 0.005
+                or min_seg_dT < -0.005
+            )
+        else:
+            second_law_bad = (
+                st_c_out.T_C > st_h_out.T_C + 0.005
+                or st_c_out.T_C > st_h_in.T_C + 0.005
+                or st_h_out.T_C < st_c_in.T_C - 0.005
+                or min_seg_dT < -0.005
+            )
+    else:
+        second_law_bad = False
+    if eb_err > 1.0 or second_law_bad:
+        converged = False
+
+    # Port, distributor, acceleration, gravity pressure drops
+    dp_h_port_Pa, v_port_h = port_pressure_drop_Pa(m_h, st_h_in.rho, st_h_out.rho, plate, n_pass_h_eff, side="hot", nozzle_layout=passes.nozzle_layout)
+    dp_c_port_Pa, v_port_c = port_pressure_drop_Pa(m_c, st_c_in.rho, st_c_out.rho, plate, n_pass_c_eff, side="cold", nozzle_layout=passes.nozzle_layout)
+
+    # Always compute momentum / acceleration dP = G^2 * (1/rho_out - 1/rho_in) (covers 2ph x_in->x_out & thermal expansion)
+    dp_h_acc_Pa = acceleration_pressure_drop_Pa(G_h, st_h_in.rho, st_h_out.rho)
+    dp_c_acc_Pa = acceleration_pressure_drop_Pa(G_c, st_c_in.rho, st_c_out.rho)
+
+    # Vertical static gravity head: ALWAYS computed for both single-phase and two-phase in vertical orientation
+    rho_h_mean = sum(s.rho_hot for s in segs) / max(len(segs), 1) if segs else 0.5 * (st_h_in.rho + st_h_out.rho)
+    rho_c_mean = sum(s.rho_cold for s in segs) / max(len(segs), 1) if segs else 0.5 * (st_c_in.rho + st_c_out.rho)
+    if asm.orientation == "horizontal":
+        dp_h_grav_Pa = 0.0
+        dp_c_grav_Pa = 0.0
+    else:
+        dp_h_grav_Pa = gravity_pressure_drop_Pa(rho_h_mean, L_eff_m, flow_upward=(asm.hot_flow_dir == "up"))
+        dp_c_grav_Pa = gravity_pressure_drop_Pa(rho_c_mean, L_eff_m, flow_upward=(asm.cold_flow_dir == "up"))
+
+    dp_hot = PressureDropBreakdown(
+        friction_kPa=dp_h_fric_Pa / 1000.0,
+        port_kPa=dp_h_port_Pa / 1000.0,
+        distributor_kPa=max(0.0, float(op.hot.dP_distributor_kPa)),
+        accel_kPa=dp_h_acc_Pa / 1000.0,
+        gravity_kPa=dp_h_grav_Pa / 1000.0,
+    )
+    dp_cold = PressureDropBreakdown(
+        friction_kPa=dp_c_fric_Pa / 1000.0,
+        port_kPa=dp_c_port_Pa / 1000.0,
+        distributor_kPa=max(0.0, float(op.cold.dP_distributor_kPa)),
+        accel_kPa=dp_c_acc_Pa / 1000.0,
+        gravity_kPa=dp_c_grav_Pa / 1000.0,
+    )
+
+    # Terminal LMTD (for reference; true segmented driving force uses local dT)
+    if is_counter:
+        dT1 = st_h_in.T_C - st_c_out.T_C
+        dT2 = st_h_out.T_C - st_c_in.T_C
+    else:
+        dT1 = st_h_in.T_C - st_c_in.T_C
+        dT2 = st_h_out.T_C - st_c_out.T_C
+    if dT1 > 1e-4 and dT2 > 1e-4:
+        if abs(dT1 - dT2) < 1e-3:
+            lmtd = 0.5 * (dT1 + dT2)
+        else:
+            lmtd = (dT1 - dT2) / math.log(dT1 / dT2)
+    else:
+        lmtd = max(0.01, sum(max(0.0, s.T_hot_C - s.T_cold_C) for s in segs) / max(len(segs), 1))
+
+    U_avg = sum(s.U for s in segs) / max(len(segs), 1)
+    # Clean U (without fouling resistance) & overdesign / fouling surface margin
+    U_clean = (
+        sum(F_eff_active / (1.0 / max(s.h_hot, 1.0) + R_wall + 1.0 / max(s.h_cold, 1.0)) for s in segs) / max(len(segs), 1)
+        if segs else U_avg
+    )
+    fouling_margin_pct = 100.0 * (U_clean / max(U_avg, 1.0) - 1.0)
+    A_clean_req = Q_total / max(U_clean * max(lmtd, 0.05), 1.0) if Q_total > 0 else 0.0
+    overdesign_clean_pct = 100.0 * (A_total / max(A_clean_req, 1e-6) - 1.0) if A_clean_req > 1e-6 else 0.0
+
+    # Per-side local wall surface temperatures & freeze-risk diagnostics
+    T_wall_hot_min = min((s.T_wall_hot_C for s in segs), default=st_h_in.T_C)
+    T_wall_cold_min = min((s.T_wall_cold_C for s in segs), default=st_c_in.T_C)
+    T_wall_min = min(T_wall_hot_min, T_wall_cold_min)
+    T_wall_max = max((max(s.T_wall_hot_C, s.T_wall_cold_C) for s in segs), default=max(st_h_in.T_C, st_c_in.T_C))
+    T_frz_h = eng.freezing_point_C(op.hot.fluid_id)
+    T_frz_c = eng.freezing_point_C(op.cold.fluid_id)
+    frz_m_h = (T_wall_hot_min - T_frz_h) if T_frz_h is not None else None
+    frz_m_c = (T_wall_cold_min - T_frz_c) if T_frz_c is not None else None
+
+    # Hold-up volumes (L), exact density-integrated fluid/refrigerant charge (kg), dry/wet weight (kg)
+    pack_m = asm.n_thermal_plates * asm.plate_pitch_mm(plate.b_mm, plate.delta, plate.b_cold_mm if plate.asymmetric else None) * 1e-3
+    vol_ch_h_m3 = asm.n_channels_hot * A_ch_h * L_eff_m
+    vol_ch_c_m3 = asm.n_channels_cold * A_ch_c * L_eff_m
+    vol_port_h_m3 = 2.0 * plate.hot_channel.A_port_m2 * pack_m * 0.5
+    vol_port_c_m3 = 2.0 * plate.cold_channel.A_port_m2 * pack_m * 0.5
+    vol_h_L = (vol_ch_h_m3 + vol_port_h_m3) * 1000.0
+    vol_c_L = (vol_ch_c_m3 + vol_port_c_m3) * 1000.0
+    charge_h_kg = (sum(s.rho_hot for s in segs) / max(len(segs), 1)) * vol_ch_h_m3 + 0.5 * (st_h_in.rho + st_h_out.rho) * vol_port_h_m3
+    charge_c_kg = (sum(s.rho_cold for s in segs) / max(len(segs), 1)) * vol_ch_c_m3 + 0.5 * (st_c_in.rho + st_c_out.rho) * vol_port_c_m3
+    wt_dry_kg = estimate_dry_weight_kg(plate, asm)
+    wt_wet_kg = wt_dry_kg + charge_h_kg + charge_c_kg
+
+    h_h_avg = sum(s.h_hot for s in segs) / max(len(segs), 1)
+    h_c_avg = sum(s.h_cold for s in segs) / max(len(segs), 1)
+    Re_h_avg = sum(s.Re_hot for s in segs) / max(len(segs), 1)
+    Re_c_avg = sum(s.Re_cold for s in segs) / max(len(segs), 1)
+
+    eff = max(0.0, min(1.0, Q_total / max(Q_max, 1.0)))
+    C_min_approx = Q_max / max(st_h_in.T_C - st_c_in.T_C, 0.1)
+    ntu = (U_avg * A_total) / max(C_min_approx, 1.0)
+
+    # Bassiouny-Martin (1984) full channel-by-channel flow maldistribution & thermal penalty
+    mal_h = analyze_bassiouny_martin_maldistribution(
+        n_ch_h_pass, A_ch_h, plate.hot_channel.A_port_m2, dp_h_fric_Pa, G_h, rho_h_mean,
+        nozzle_layout=passes.nozzle_layout, ntu_side=ntu,
+    )
+    mal_c = analyze_bassiouny_martin_maldistribution(
+        n_ch_c_pass, A_ch_c, plate.cold_channel.A_port_m2, dp_c_fric_Pa, G_c, rho_c_mean,
+        nozzle_layout=passes.nozzle_layout, ntu_side=ntu,
+    )
+    m2_h, fr_h = mal_h.m2, mal_h.flow_ratio_max_min
+    m2_c, fr_c = mal_c.m2, mal_c.flow_ratio_max_min
+    maldist_penalty_pct = max(mal_h.thermal_penalty_pct, mal_c.thermal_penalty_pct)
+
+    # Pass-by-pass intermediate temperature nodes (mapped from normalized network nodes to °C)
+    dT_span = st_h_in.T_C - st_c_in.T_C
+    pass_T_h = [st_c_in.T_C + dT_span * tn for tn in th_nodes_norm] if len(th_nodes_norm) > 2 else [st_h_in.T_C, st_h_out.T_C]
+    pass_T_c = [st_c_in.T_C + dT_span * tn for tn in tc_nodes_norm] if len(tc_nodes_norm) > 2 else [st_c_in.T_C, st_c_out.T_C]
+
+    # Thermal resistance breakdown, wall shear stress tau_w, port rho*v^2, and two-phase regime diagnostics
+    res_breakdown = compute_resistance_breakdown(h_h_avg, h_c_avg, R_wall, op.hot.R_fouling, op.cold.R_fouling)
+    mech_diag = compute_mechanical_hydraulics(
+        dp_h_fric_Pa, dp_c_fric_Pa,
+        plate.hot_channel.De_mm * 1e-3, plate.cold_channel.De_mm * 1e-3,
+        n_pass_h_eff * L_eff_m, n_pass_c_eff * L_eff_m,
+        0.5 * (st_h_in.rho + st_h_out.rho), v_port_h,
+        0.5 * (st_c_in.rho + st_c_out.rho), v_port_c,
+        st_h_in.phase, st_c_in.phase,
+    )
+
+    hot_tp_samples: list[tuple[float, float, float, Optional[SaturationState]]] = []
+    cold_tp_samples: list[tuple[float, float, float, Optional[SaturationState]]] = []
+    for s in segs:
+        if s.phase_hot == "two_phase":
+            sat_s = sat_cache.get((op.hot.fluid_id, round(s.P_hot_kPa, 1)))
+            hot_tp_samples.append((s.x_hot, s.q_flux_kW_m2 * 1000.0, s.Re_hot, sat_s))
+        if s.phase_cold == "two_phase":
+            sat_s = sat_cache.get((op.cold.fluid_id, round(s.P_cold_kPa, 1)))
+            cold_tp_samples.append((s.x_cold, s.q_flux_kW_m2 * 1000.0, s.Re_cold, sat_s))
+
+    is_evap_h = (op.hot.phase_mode == "evap")
+    is_evap_c = (op.cold.phase_mode != "cond")
+    regime_h = analyze_two_phase_regime(is_evap_h, plate.hot_channel.De_mm * 1e-3, G_h, hot_tp_samples)
+    regime_c = analyze_two_phase_regime(is_evap_c, plate.cold_channel.De_mm * 1e-3, G_c, cold_tp_samples)
+
+    def _summarize_zones(is_hot: bool) -> ZoneSummary:
+        zs = ZoneSummary()
+        if not segs:
+            return zs
+        n_sub = n_tp = n_sup = 0
+        for s in segs:
+            ph = s.phase_hot if is_hot else s.phase_cold
+            qk = s.Q_seg_W / 1000.0
+            if ph == "two_phase":
+                n_tp += 1
+                zs.two_phase_Q_kW += qk
+            elif ph in ("vapor", "supercritical"):
+                n_sup += 1
+                zs.superheated_Q_kW += qk
+            else:
+                n_sub += 1
+                zs.subcooled_Q_kW += qk
+        tot = float(len(segs))
+        zs.subcooled_area_pct = 100.0 * n_sub / tot
+        zs.two_phase_area_pct = 100.0 * n_tp / tot
+        zs.superheated_area_pct = 100.0 * n_sup / tot
+        return zs
+
+    # Surface any REFPROP -> CoolProp fallback warnings explicitly
+    warnings.extend(eng.consume_fallback_warnings())
+
+    # Design pressure / temperature & material / gasket / braze limit checks (check BOTH inlet & outlet pressures!)
+    p_h_out_kPa = max(10.0, op.hot.P_in_kPa - dp_hot.total_kPa)
+    p_c_out_kPa = max(10.0, op.cold.P_in_kPa - dp_cold.total_kPa)
+    p_max_MPa = max(op.hot.P_in_kPa, p_h_out_kPa, op.cold.P_in_kPa, p_c_out_kPa) / 1000.0
+    if p_max_MPa > asm.P_design_MPa:
+        warnings.append(f"运行压力 {p_max_MPa:.2f} MPa 超过整机设计压力 {asm.P_design_MPa:.2f} MPa")
+    t_max_op = max(st_h_in.T_C, st_c_in.T_C, st_h_out.T_C, st_c_out.T_C, T_wall_max)
+    if t_max_op > asm.T_design_C:
+        warnings.append(f"最高运行温度 {t_max_op:.1f}°C 超过整机设计温度 {asm.T_design_C:.1f}°C")
+    mat_tmax = PLATE_MATERIALS.get(plate.material, (16.3, 7980.0, 400.0))[2]
+    if t_max_op > mat_tmax:
+        warnings.append(f"运行温度 {t_max_op:.1f}°C 超过板片材料 {plate.material} 推荐上限 {mat_tmax:.0f}°C")
+    if asm.is_brazed:
+        brz_tmax = BRAZE_MAX_TEMP_C.get(asm.braze_filler, 225.0)
+        if t_max_op > brz_tmax:
+            warnings.append(f"运行温度 {t_max_op:.1f}°C 超过钎料 {asm.braze_filler} 推荐上限 {brz_tmax:.0f}°C")
+    else:
+        gsk_tmax = GASKET_MAX_TEMP_C.get(asm.gasket_material, 150.0)
+        if t_max_op > gsk_tmax:
+            warnings.append(f"运行温度 {t_max_op:.1f}°C 超过垫片 {asm.gasket_material} 推荐上限 {gsk_tmax:.0f}°C")
+
+    if second_law_bad:
+        warnings.append(
+            f"热力学第二定律校核异常（T_h_out={st_h_out.T_C:.2f}°C, T_c_out={st_c_out.T_C:.2f}°C, minΔT={min_seg_dT:.3f} K），求解未收敛，建议增加分段数 N 或核对流量"
+        )
+    elif not converged and solver_method == "bvp":
+        warnings.append(
+            f"联立边值求解器未达到目标残差（单元残差 {cell_res_pct:.2f}%），建议适当增大分段数 N（如 ≥20）后重新校核"
+        )
+    if eb_err > 1.0:
+        warnings.append(f"独立焓差与分段积分能量平衡偏差 {eb_err:.2f}% 偏大（已标记未收敛），建议增加轴向分段数 N")
+
+    # Engineering warnings (dP_allow is evaluated against core plate hydraulic dP: friction + port)
+    if dp_hot.hydraulic_kPa > op.hot.dP_allow_kPa:
+        warnings.append(f"热侧本体水力压降（摩擦+角孔）{dp_hot.hydraulic_kPa:.2f} kPa 超过允许值 {op.hot.dP_allow_kPa:.1f} kPa")
+    elif dp_hot.distributor_kPa > 0.0 and dp_hot.with_distributor_kPa > op.hot.dP_allow_kPa:
+        warnings.append(f"提示：热侧本体压降达标（{dp_hot.hydraulic_kPa:.2f} kPa），但含分液器压降 {dp_hot.with_distributor_kPa:.2f} kPa 超过允许参考值 {op.hot.dP_allow_kPa:.1f} kPa")
+    if dp_cold.hydraulic_kPa > op.cold.dP_allow_kPa:
+        warnings.append(f"冷侧本体水力压降（摩擦+角孔）{dp_cold.hydraulic_kPa:.2f} kPa 超过允许值 {op.cold.dP_allow_kPa:.1f} kPa")
+    elif dp_cold.distributor_kPa > 0.0 and dp_cold.with_distributor_kPa > op.cold.dP_allow_kPa:
+        warnings.append(f"提示：冷侧本体压降达标（{dp_cold.hydraulic_kPa:.2f} kPa），但含分液器压降 {dp_cold.with_distributor_kPa:.2f} kPa 超过允许参考值 {op.cold.dP_allow_kPa:.1f} kPa")
+    if v_port_h > 6.0 and st_h_in.phase == "liquid":
+        warnings.append(f"热侧角孔液相流速 {v_port_h:.2f} m/s 偏高（建议 < 5~6 m/s）")
+    if v_port_c > 6.0 and st_c_in.phase == "liquid":
+        warnings.append(f"冷侧角孔液相流速 {v_port_c:.2f} m/s 偏高（建议 < 5~6 m/s）")
+    if frz_m_h is not None and frz_m_h < 0.0:
+        warnings.append(f"严重结冰告警：热侧最低壁温 {T_wall_hot_min:.2f}°C 低于热侧冰点 {T_frz_h:.2f}°C（裕度 {frz_m_h:.2f} K）")
+    elif frz_m_h is not None and frz_m_h < 2.0:
+        warnings.append(f"热侧防冻预警：热侧最低壁温 {T_wall_hot_min:.2f}°C 接近冰点 {T_frz_h:.2f}°C（裕度仅 {frz_m_h:.2f} K）")
+    if frz_m_c is not None and frz_m_c < 0.0:
+        warnings.append(f"严重结冰告警：冷侧最低壁温 {T_wall_cold_min:.2f}°C 低于冷侧冰点 {T_frz_c:.2f}°C（裕度 {frz_m_c:.2f} K）")
+    elif frz_m_c is not None and frz_m_c < 2.0:
+        warnings.append(f"冷侧防冻预警：冷侧最低壁温 {T_wall_cold_min:.2f}°C 接近冰点 {T_frz_c:.2f}°C（裕度仅 {frz_m_c:.2f} K）")
+    # Maldistribution warning aligned with actual Bassiouny-Martin flow-ratio & thermal penalty
+    if fr_h >= 1.35 or mal_h.thermal_penalty_pct >= 1.0:
+        warnings.append(f"热侧流道偏流较显著 (m²={m2_h:.2f}，流速比 {fr_h:.2f}x，传热衰减 {mal_h.thermal_penalty_pct:.2f}%)，建议增大角孔或增加流程")
+    if fr_c >= 1.35 or mal_c.thermal_penalty_pct >= 1.0:
+        warnings.append(f"冷侧流道偏流较显著 (m²={m2_c:.2f}，流速比 {fr_c:.2f}x，传热衰减 {mal_c.thermal_penalty_pct:.2f}%)，建议增大角孔或增加流程")
+    # Wall shear stress anti-fouling & TEMA port rho*v^2 erosion checks
+    if st_h_in.phase == "liquid" and op.hot.R_fouling > 0 and mech_diag.wall_shear_hot_Pa < 10.0:
+        warnings.append(f"热侧壁面剪切应力 τ_w={mech_diag.wall_shear_hot_Pa:.1f} Pa 偏低（建议 ≥20 Pa 以抑制结垢）")
+    if st_c_in.phase == "liquid" and op.cold.R_fouling > 0 and mech_diag.wall_shear_cold_Pa < 10.0:
+        warnings.append(f"冷侧壁面剪切应力 τ_w={mech_diag.wall_shear_cold_Pa:.1f} Pa 偏低（建议 ≥20 Pa 以抑制结垢）")
+    lim_rv2_h = 15000.0 if st_h_in.phase == "two_phase" else 50000.0
+    lim_rv2_c = 15000.0 if st_c_in.phase == "two_phase" else 50000.0
+    if mech_diag.port_rho_v2_hot_Pa > lim_rv2_h:
+        warnings.append(f"热侧角孔动能 ρv²={mech_diag.port_rho_v2_hot_Pa/1000.0:.1f} kPa 超过 TEMA 防冲刷限值 ({lim_rv2_h/1000.0:.0f} kPa)")
+    if mech_diag.port_rho_v2_cold_Pa > lim_rv2_c:
+        warnings.append(f"冷侧角孔动能 ρv²={mech_diag.port_rho_v2_cold_Pa/1000.0:.1f} kPa 超过 TEMA 防冲刷限值 ({lim_rv2_c/1000.0:.0f} kPa)")
+    if regime_h.dryout_risk:
+        warnings.append(f"热侧{regime_h.dryout_note}")
+    if regime_c.dryout_risk:
+        warnings.append(f"冷侧{regime_c.dryout_note}")
+    zh_sum = _summarize_zones(True)
+    zc_sum = _summarize_zones(False)
+    is_tp_case = (zh_sum.two_phase_area_pct > 0.0) or (zc_sum.two_phase_area_pct > 0.0)
+    if op.duty_mode == "evaporator" and zc_sum.two_phase_area_pct <= 0.0:
+        warnings.append("当前工况类型为「蒸发器」，但冷侧未进入两相沸腾区，请核对冷侧工质、蒸发压力或进口状态")
+    if op.duty_mode == "condenser" and zh_sum.two_phase_area_pct <= 0.0:
+        warnings.append("当前工况类型为「冷凝器」，但热侧未进入两相冷凝区，请核对热侧工质、冷凝压力或进口温度")
+    # Warn when Han-Lee-Kim (2003) two-phase correlation is extrapolated below its experimental beta range [45°, 70°]
+    beta_h_eff = plate.effective_mixed_beta if plate.thermal_mixing else plate.hot_channel.beta
+    beta_c_eff = plate.effective_mixed_beta if plate.thermal_mixing else plate.cold_channel.beta
+    if settings.evap_corr == "HanLeeKim2003" and zc_sum.two_phase_area_pct > 0.0 and beta_c_eff < 45.0:
+        warnings.append(
+            f"提示：冷侧蒸发 Han-Lee-Kim (2003) 原实验波纹角范围为 β=45°~70°（主流轴基准），当前冷侧 β={beta_c_eff:.1f}° 处于软板外推区间，"
+            f"建议改用 Amalfi2016 或结合实测标定"
+        )
+    if settings.cond_corr == "HanLeeKimCond2003" and zh_sum.two_phase_area_pct > 0.0 and beta_h_eff < 45.0:
+        warnings.append(
+            f"提示：热侧冷凝 Han-Lee-Kim (2003) 原实验波纹角范围为 β=45°~70°（主流轴基准），当前热侧 β={beta_h_eff:.1f}° 处于软板外推区间，"
+            f"建议改用 LongoCond2015 或结合实测标定"
+        )
+
+    return SimulationResult(
+        project_name=project.name,
+        duty_mode=op.duty_mode,
+        converged=converged,
+        iterations=total_evals,
+        Q_total_W=Q_total,
+        U_avg=U_avg,
+        LMTD_K=lmtd,
+        F_multipass=F_mp,
+        effectiveness=eff,
+        NTU=ntu,
+        A_total_m2=A_total,
+        heat_flux_avg_kW_m2=(Q_total / max(A_total, 1e-6)) / 1000.0,
+        energy_balance_err_pct=eb_err,
+        T_hot_in_C=st_h_in.T_C,
+        T_hot_out_C=st_h_out.T_C,
+        P_hot_in_kPa=op.hot.P_in_kPa,
+        P_hot_out_kPa=max(10.0, op.hot.P_in_kPa - dp_hot.total_kPa),
+        x_hot_in=st_h_in.quality,
+        x_hot_out=st_h_out.quality,
+        phase_hot_in=st_h_in.phase,
+        phase_hot_out=st_h_out.phase,
+        m_dot_hot_kgs=m_h,
+        vol_hot_m3h=kgs_to_unit(m_h, "m³/h", st_h_in.rho),
+        vol_hot_Lmin=kgs_to_unit(m_h, "L/min", st_h_in.rho),
+        rho_hot_in=st_h_in.rho,
+        h_hot_avg=h_h_avg,
+        Re_hot_avg=Re_h_avg,
+        v_ch_hot=G_h / max(rho_h_mean, 0.1),
+        v_port_hot=v_port_h,
+        G_hot=G_h,
+        dp_hot=dp_hot,
+        backend_hot=st_h_in.backend_used,
+        zones_hot=_summarize_zones(True),
+        T_cold_in_C=st_c_in.T_C,
+        T_cold_out_C=st_c_out.T_C,
+        P_cold_in_kPa=op.cold.P_in_kPa,
+        P_cold_out_kPa=max(10.0, op.cold.P_in_kPa - dp_cold.total_kPa),
+        x_cold_in=st_c_in.quality,
+        x_cold_out=st_c_out.quality,
+        phase_cold_in=st_c_in.phase,
+        phase_cold_out=st_c_out.phase,
+        m_dot_cold_kgs=m_c,
+        vol_cold_m3h=kgs_to_unit(m_c, "m³/h", st_c_in.rho),
+        vol_cold_Lmin=kgs_to_unit(m_c, "L/min", st_c_in.rho),
+        rho_cold_in=st_c_in.rho,
+        h_cold_avg=h_c_avg,
+        Re_cold_avg=Re_c_avg,
+        v_ch_cold=G_c / max(rho_c_mean, 0.1),
+        v_port_cold=v_port_c,
+        G_cold=G_c,
+        dp_cold=dp_cold,
+        backend_cold=st_c_in.backend_used,
+        zones_cold=_summarize_zones(False),
+        segments=segs,
+        warnings=warnings,
+        U_clean=U_clean,
+        fouling_margin_pct=fouling_margin_pct,
+        T_wall_min_C=T_wall_min,
+        T_wall_max_C=T_wall_max,
+        T_wall_hot_min_C=T_wall_hot_min,
+        T_wall_cold_min_C=T_wall_cold_min,
+        is_two_phase_case=is_tp_case,
+        T_freeze_hot_C=T_frz_h,
+        T_freeze_cold_C=T_frz_c,
+        freeze_margin_hot_K=frz_m_h,
+        freeze_margin_cold_K=frz_m_c,
+        vol_internal_hot_L=vol_h_L,
+        vol_internal_cold_L=vol_c_L,
+        charge_hot_kg=charge_h_kg,
+        charge_cold_kg=charge_c_kg,
+        weight_dry_kg=wt_dry_kg,
+        weight_wet_kg=wt_wet_kg,
+        maldist_m2_hot=m2_h,
+        maldist_m2_cold=m2_c,
+        flow_ratio_hot=fr_h,
+        flow_ratio_cold=fr_c,
+        end_plate_factor=end_plate_fac,
+        maldist_penalty_pct=maldist_penalty_pct,
+        counterflow_area_pct=mp_topo.counterflow_area_pct,
+        pass_temps_hot_C=pass_T_h,
+        pass_temps_cold_C=pass_T_c,
+        resistance=res_breakdown,
+        mech_hydraulics=mech_diag,
+        regime_hot=regime_h,
+        regime_cold=regime_c,
+        A_clean_required_m2=A_clean_req,
+        overdesign_clean_pct=overdesign_clean_pct,
+        solver_method=solver_method,
+        cell_residual_pct=cell_res_pct,
+    )

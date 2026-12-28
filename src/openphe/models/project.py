@@ -1,0 +1,208 @@
+"""Project container and ready-to-run engineering duty templates."""
+
+from __future__ import annotations
+
+import json
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Any
+
+from .assembly import AssemblyConfig, PassConfig
+from .fluid_case import FluidStreamSpec, OperatingConditions
+from .plate import PlateGeometry
+
+
+@dataclass
+class SolverSettings:
+    """Numerical & correlation configuration."""
+
+    property_backend: str = "auto"       # "auto" (REFPROP优先+CoolProp溶液) | "refprop" | "coolprop"
+    refprop_path: str = ""               # Auto-detected from RPprefix if empty
+    n_segments: int = 40
+    max_iter: int = 80
+    tolerance: float = 1e-4
+    sp_corr_hot: str = "Martin1996"
+    sp_corr_cold: str = "Martin1996"
+    evap_corr: str = "Amalfi2016"
+    cond_corr: str = "LongoCond2015"
+    tp_dp_corr: str = "Friedel1979"
+    enable_wall_viscosity: bool = True   # True -> real (mu/mu_w) iteration using segment T_wall
+    # Optional calibration scaling multipliers (fitted from test bench data)
+    calib_ht_scale: float = 1.0
+    calib_dp_scale: float = 1.0
+    # Optional custom power-law overrides when sp_corr == "CustomPowerLaw"
+    custom_C: float = 0.30
+    custom_m: float = 0.68
+    custom_n: float = 0.333
+    custom_K1: float = 1.20
+    custom_n1: float = -0.25
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "SolverSettings":
+        valid = {f.name for f in cls.__dataclass_fields__.values()}
+        return cls(**{k: v for k, v in data.items() if k in valid})
+
+
+@dataclass
+class PHEProject:
+    """Complete serializable heat exchanger simulation project."""
+
+    name: str = "未命名板换项目"
+    notes: str = ""
+    plate: PlateGeometry = field(default_factory=PlateGeometry)
+    assembly: AssemblyConfig = field(default_factory=AssemblyConfig)
+    passes: PassConfig = field(default_factory=PassConfig)
+    operating: OperatingConditions = field(default_factory=OperatingConditions)
+    solver: SolverSettings = field(default_factory=SolverSettings)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "schema": "openphe.v1",
+            "name": self.name,
+            "notes": self.notes,
+            "plate": self.plate.to_dict(),
+            "assembly": self.assembly.to_dict(),
+            "passes": self.passes.to_dict(),
+            "operating": self.operating.to_dict(),
+            "solver": self.solver.to_dict(),
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "PHEProject":
+        return cls(
+            name=data.get("name", "未命名板换项目"),
+            notes=data.get("notes", ""),
+            plate=PlateGeometry.from_dict(data.get("plate", {})),
+            assembly=AssemblyConfig.from_dict(data.get("assembly", {})),
+            passes=PassConfig.from_dict(data.get("passes", {})),
+            operating=OperatingConditions.from_dict(data.get("operating", {})),
+            solver=SolverSettings.from_dict(data.get("solver", {})),
+        )
+
+    def save(self, path: str | Path) -> None:
+        Path(path).write_text(json.dumps(self.to_dict(), ensure_ascii=False, indent=2), encoding="utf-8")
+
+    @classmethod
+    def load(cls, path: str | Path) -> "PHEProject":
+        raw = json.loads(Path(path).read_text(encoding="utf-8"))
+        return cls.from_dict(raw)
+
+
+def make_template_project(template_key: str) -> PHEProject:
+    """Create a realistic engineering preset for each supported duty mode."""
+    if template_key == "glycol_chiller":
+        return PHEProject(
+            name="水-丙二醇 35% 钎焊换热器",
+            plate=PlateGeometry(
+                name="BPHE-526x246",
+                L_p=526.0, W_p=246.0, b_press=2.0, pitch=7.0,
+                beta=45.0, delta=0.45, D_port=54.0, w_edge=3.5, kb=0.90, material="SUS316L",
+            ),
+            assembly=AssemblyConfig(exchanger_type="brazed", n_total=50, braze_filler="Cu", t_cover_mm=4.0, P_design_MPa=3.0),
+            passes=PassConfig(n_pass_hot=1, n_pass_cold=1, arrangement="counter", nozzle_layout="U"),
+            operating=OperatingConditions(
+                duty_mode="liquid_liquid",
+                hot=FluidStreamSpec(fluid_id="Water", flow_value=12.0, flow_unit="m³/h", T_in_C=35.0, P_in_kPa=300.0),
+                cold=FluidStreamSpec(fluid_id="INCOMP::MPG-35%", concentration_pct=35.0, flow_value=12.0, flow_unit="m³/h", T_in_C=5.0, P_in_kPa=300.0),
+            ),
+        )
+
+    if template_key == "evaporator":
+        return PHEProject(
+            name="R410A-丙二醇 30% 钎焊蒸发器",
+            plate=PlateGeometry(
+                name="BPHE-Evap-526x246",
+                L_p=526.0, W_p=246.0, b_press=2.0, pitch=7.0,
+                beta=60.0, delta=0.45, D_port=48.0, w_edge=3.5, kb=0.90, material="SUS316L",
+            ),
+            assembly=AssemblyConfig(exchanger_type="brazed", n_total=46, braze_filler="Cu", t_cover_mm=4.0, P_design_MPa=4.5),
+            passes=PassConfig(n_pass_hot=1, n_pass_cold=1, arrangement="counter", nozzle_layout="U"),
+            operating=OperatingConditions(
+                duty_mode="evaporator",
+                hot=FluidStreamSpec(
+                    fluid_id="INCOMP::MPG-30%", concentration_pct=30.0, phase_mode="single_phase",
+                    flow_value=10.0, flow_unit="m³/h", T_in_C=12.0, P_in_kPa=350.0,
+                ),
+                cold=FluidStreamSpec(
+                    fluid_id="R410A", phase_mode="evap",
+                    flow_value=0.25, flow_unit="kg/s", T_in_C=2.0, P_in_kPa=853.0,
+                    use_inlet_quality=True, x_in=0.22,
+                ),
+            ),
+        )
+
+    if template_key == "condenser":
+        return PHEProject(
+            name="R410A-水 钎焊冷凝器",
+            plate=PlateGeometry(
+                name="BPHE-Cond-526x246",
+                L_p=526.0, W_p=246.0, b_press=2.0, pitch=7.0,
+                beta=60.0, delta=0.45, D_port=48.0, w_edge=3.5, kb=0.90, material="SUS316L",
+            ),
+            assembly=AssemblyConfig(exchanger_type="brazed", n_total=46, braze_filler="Cu", t_cover_mm=4.0, P_design_MPa=4.5),
+            passes=PassConfig(n_pass_hot=1, n_pass_cold=1, arrangement="counter", nozzle_layout="U"),
+            operating=OperatingConditions(
+                duty_mode="condenser",
+                hot=FluidStreamSpec(
+                    fluid_id="R410A", phase_mode="cond",
+                    flow_value=0.35, flow_unit="kg/s", T_in_C=72.0, P_in_kPa=2730.0,
+                    use_inlet_quality=False, x_in=1.0,
+                ),
+                cold=FluidStreamSpec(
+                    fluid_id="Water", phase_mode="single_phase",
+                    flow_value=12.0, flow_unit="m³/h", T_in_C=30.0, P_in_kPa=350.0,
+                ),
+            ),
+        )
+
+    if template_key == "asym_evaporator":
+        return PHEProject(
+            name="R410A-丙二醇 非对称宽窄通道蒸发器",
+            plate=PlateGeometry(
+                name="Open-BPHE-Asy526",
+                L_p=526.0, W_p=246.0, b_press=2.60, pitch=7.50,
+                beta=45.0, delta=0.45, D_port=54.0, w_edge=3.5, kb=0.92, material="SUS316L",
+                asymmetric=True, b_press_cold=1.45, pitch_cold=6.50, beta_cold=60.0, kb_cold=0.88, D_port_cold=36.0,
+            ),
+            assembly=AssemblyConfig(exchanger_type="brazed", n_total=46, braze_filler="Cu", t_cover_mm=4.0, P_design_MPa=4.5),
+            passes=PassConfig(n_pass_hot=1, n_pass_cold=1, arrangement="counter", nozzle_layout="U"),
+            operating=OperatingConditions(
+                duty_mode="evaporator",
+                hot=FluidStreamSpec(
+                    fluid_id="INCOMP::MPG-30%", concentration_pct=30.0, phase_mode="single_phase",
+                    flow_value=12.0, flow_unit="m³/h", T_in_C=12.0, P_in_kPa=350.0,
+                ),
+                cold=FluidStreamSpec(
+                    fluid_id="R410A", phase_mode="evap",
+                    flow_value=0.25, flow_unit="kg/s", T_in_C=2.0, P_in_kPa=853.0,
+                    use_inlet_quality=True, x_in=0.22,
+                ),
+            ),
+        )
+
+    if template_key == "gasketed_water":
+        return PHEProject(
+            name="水-水 可拆卸垫片式板换",
+            plate=PlateGeometry(
+                name="GPHE-860x300",
+                L_p=860.0, W_p=300.0, b_press=3.0, pitch=10.0,
+                beta=45.0, delta=0.50, D_port=65.0, w_edge=4.0, kb=0.95, material="SUS304",
+            ),
+            assembly=AssemblyConfig(
+                exchanger_type="gasketed", n_total=61,
+                gasket_material="EPDM", t_gasket_mm=3.0, t_frame_fixed_mm=30.0, t_frame_movable_mm=25.0,
+                P_design_MPa=1.6, T_design_C=130.0,
+            ),
+            passes=PassConfig(n_pass_hot=1, n_pass_cold=1, arrangement="counter", nozzle_layout="U"),
+            operating=OperatingConditions(
+                duty_mode="liquid_liquid",
+                hot=FluidStreamSpec(fluid_id="Water", flow_value=8.0, flow_unit="kg/s", T_in_C=80.0, P_in_kPa=400.0),
+                cold=FluidStreamSpec(fluid_id="Water", flow_value=8.0, flow_unit="kg/s", T_in_C=35.0, P_in_kPa=400.0),
+            ),
+        )
+
+    # Default: liquid_liquid water-water BPHE
+    return make_template_project("glycol_chiller")

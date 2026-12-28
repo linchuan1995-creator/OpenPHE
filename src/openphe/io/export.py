@@ -1,0 +1,214 @@
+"""Export OpenPHE engineering datasheet & segmented axial profiles to Excel / CSV."""
+
+from __future__ import annotations
+
+import csv
+from pathlib import Path
+
+from openpyxl import Workbook
+from openpyxl.styles import Alignment, Font, PatternFill
+
+from ..models.project import PHEProject
+from ..properties.catalog import friendly_fluid_label
+from ..solver.segmented import SimulationResult
+
+
+def export_result_excel(project: PHEProject, result: SimulationResult, filepath: str | Path) -> Path:
+    """Write a multi-sheet engineering calculation report (.xlsx)."""
+    out = Path(filepath)
+    wb = Workbook()
+
+    # Sheet 1: Engineering Datasheet Summary
+    ws = wb.active
+    ws.title = "设计计算书"
+    title_font = Font(name="Microsoft YaHei", size=14, bold=True, color="FFFFFF")
+    sec_font = Font(name="Microsoft YaHei", size=11, bold=True, color="1E3A5F")
+    hdr_font = Font(name="Microsoft YaHei", size=10, bold=True)
+    body_font = Font(name="Microsoft YaHei", size=10)
+    title_fill = PatternFill("solid", fgColor="0F766E")
+    sec_fill = PatternFill("solid", fgColor="E2F1EF")
+
+    ws.merge_cells("A1:E1")
+    ws["A1"] = f"OpenPHE 板式换热器热力与水力计算书 — {project.name}"
+    ws["A1"].font = title_font
+    ws["A1"].fill = title_fill
+    ws["A1"].alignment = Alignment(horizontal="left", vertical="center")
+    ws.row_dimensions[1].height = 28
+
+    p = project.plate
+    a = project.assembly
+    ps = project.passes
+    op = project.operating
+
+    ch_h = p.hot_channel
+    ch_c = p.cold_channel
+    geom_mode = f"非对称通道 (A_h/A_c = {p.channel_area_ratio:.2f})" if p.asymmetric else "对称通道"
+    if p.thermal_mixing:
+        fh, fm, fl = p.normalized_mixing_fractions()
+        geom_mode += f" | H/M/L 混装 ({fh*100:.0f}%/{fm*100:.0f}%/{fl*100:.0f}%)"
+    orient_str = "立式" if a.orientation == "vertical" else "卧式"
+    flow_dir_str = f"热{'向下' if a.hot_flow_dir == 'down' else '向上'} / 冷{'向上' if a.cold_flow_dir == 'up' else '向下'}"
+    frz_h_txt = (
+        f"冰点 {result.T_freeze_hot_C:.1f}°C | 壁温min {result.T_wall_hot_min_C:.2f}°C (裕度 {result.freeze_margin_hot_K:+.1f} K)"
+        if result.T_freeze_hot_C is not None and result.freeze_margin_hot_K is not None
+        else f"壁温min {result.T_wall_hot_min_C:.2f}°C (不适用)"
+    )
+    frz_c_txt = (
+        f"冰点 {result.T_freeze_cold_C:.1f}°C | 壁温min {result.T_wall_cold_min_C:.2f}°C (裕度 {result.freeze_margin_cold_K:+.1f} K)"
+        if result.T_freeze_cold_C is not None and result.freeze_margin_cold_K is not None
+        else f"壁温min {result.T_wall_cold_min_C:.2f}°C (不适用)"
+    )
+    eff_ntu_txt = (
+        f"{result.effectiveness:.4f} (相变工况 NTU 不适用)"
+        if result.is_two_phase_case
+        else f"{result.effectiveness:.4f} / {result.NTU:.3f}"
+    )
+    rb = result.resistance
+    mh = result.mech_hydraulics
+    rgh = result.regime_hot
+    rgc = result.regime_cold
+    reg_h_txt = f"{rgh.dominant_regime} ({rgh.secondary_metric_label})" if rgh.active else "单相流"
+    reg_c_txt = f"{rgc.dominant_regime} ({rgc.secondary_metric_label})" if rgc.active else "单相流"
+    sv = project.solver
+    oil_h_txt = "无油系统 (0%)" if op.hot.oil_free or op.hot.oil_conc_pct <= 0 else f"含油 {op.hot.oil_conc_pct:.1f}%"
+    oil_c_txt = "无油系统 (0%)" if op.cold.oil_free or op.cold.oil_conc_pct <= 0 else f"含油 {op.cold.oil_conc_pct:.1f}%"
+
+    rows: list[tuple[str, ...]] = [
+        ("一、结构与几何参数",),
+        ("结构类型", "钎焊式 (BPHE)" if a.is_brazed else "可拆卸垫片式 (GPHE)", "板片型号", p.name, geom_mode),
+        ("板长 L_p (mm)", f"{p.L_p:.1f}", "板宽 W_p (mm)", f"{p.W_p:.1f}", f"孔距 Lv/Lh: {p.L_v_port:.0f}/{p.L_h_port:.0f} mm" if p.L_v_port > 0 else "角孔距: 自动"),
+        ("波纹全深 b_press (mm)", f"热 {ch_h.b_press:.2f} / 冷 {ch_c.b_press:.2f}" if p.asymmetric else f"{ch_h.b_press:.2f}", "波纹节距 pitch (mm)", f"热 {ch_h.pitch:.2f} / 冷 {ch_c.pitch:.2f}" if p.asymmetric else f"{ch_h.pitch:.2f}", ""),
+        ("波纹角 β (°)", f"热 {ch_h.beta:.1f} / 冷 {ch_c.beta:.1f}" if p.asymmetric else f"{ch_h.beta:.1f}", "板厚 δ (mm)", f"{p.delta:.2f}", ""),
+        ("角孔直径 D_port (mm)", f"热 {ch_h.D_port:.1f} / 冷 {ch_c.D_port:.1f}" if p.asymmetric else f"{ch_h.D_port:.1f}", "间隙系数 kb", f"热 {ch_h.kb:.3f} / 冷 {ch_c.kb:.3f}" if p.asymmetric else f"{ch_h.kb:.3f}", ""),
+        ("平均流道间隙 b (mm)", f"热 {ch_h.b_mm:.2f} / 冷 {ch_c.b_mm:.2f}" if p.asymmetric else f"{ch_h.b_mm:.2f}", "波纹展开系数 Φ", f"{p.Phi:.4f}", ""),
+        ("当量直径 De (mm)", f"热 {ch_h.De_mm:.2f} / 冷 {ch_c.De_mm:.2f}" if p.asymmetric else f"{ch_h.De_mm:.2f}", "单片有效面积 A_plate (m²)", f"{p.A_plate_m2:.4f}", ""),
+        ("总板片数 N_total", f"{a.n_total}", "有效传热板数 N_e", f"{a.n_thermal_plates}", f"总面积 {result.A_total_m2:.3f} m²"),
+        ("流道配置 / 安装姿态", f"{ps.label} ({orient_str})", "流型 / 流向", f"{'逆流' if ps.arrangement != 'parallel' else '并流'} ({flow_dir_str})", f"整机厚度 {a.bundle_length_mm(ch_h.b_mm, p.delta, ch_c.b_mm if p.asymmetric else None):.1f} mm"),
+        ("整机估算干重 (kg)", f"{result.weight_dry_kg:.2f}", "运行满液湿重 (kg)", f"{result.weight_wet_kg:.2f}", f"内部容积 热{result.vol_internal_hot_L:.2f}L / 冷{result.vol_internal_cold_L:.2f}L"),
+        (
+            "钎料 / 端板" if a.is_brazed else "垫片材料 / 厚度",
+            f"{a.braze_filler} / 端板 {a.t_cover_mm:.1f} mm" if a.is_brazed else f"{a.gasket_material} / {a.t_gasket_mm:.2f} mm",
+            "板片材料",
+            p.material,
+            f"设计压力 {a.P_design_MPa:.2f} MPa",
+        ),
+        ("",),
+        ("二、热力、洁净污垢与防冻安全汇总",),
+        ("总换热量 Q (kW)", f"{result.Q_total_kW:.3f}", "污垢/洁净 U (W/(m²·K))", f"{result.U_avg:.1f} / {result.U_clean:.1f}", f"洁净需求 {result.A_clean_required_m2:.3f} m² | 过余 {result.overdesign_clean_pct:+.1f}% | 污垢裕度 {result.fouling_margin_pct:.1f}%"),
+        ("分项热阻占比 (%)", f"热膜 {rb.R_hot_pct:.1f}% / 冷膜 {rb.R_cold_pct:.1f}% / 板壁 {rb.R_wall_pct:.1f}%", "污垢热阻占比 (热/冷)", f"{rb.R_foul_hot_pct:.1f}% / {rb.R_foul_cold_pct:.1f}%", rb.controlling_mechanism),
+        ("多流程与端板/偏流修正", f"F_mp={result.F_multipass:.3f} (逆流区 {result.counterflow_area_pct:.0f}%)", "端板因子 / 偏流衰减", f"{result.end_plate_factor:.3f} / {result.maldist_penalty_pct:.1f}%", f"热程 {'→'.join(f'{t:.1f}' for t in result.pass_temps_hot_C)}°C"),
+        ("对数平均温差 LMTD (K)", f"{result.LMTD_K:.2f}", "平均热流密度 q (kW/m²)", f"{result.heat_flux_avg_kW_m2:.2f}", f"壁温黏度修正: {'启用' if project.solver.enable_wall_viscosity else '关闭'}"),
+        (
+            "传热效能 ε / NTU",
+            eff_ntu_txt,
+            "分侧最低壁温 热/冷 (°C)",
+            f"{result.T_wall_hot_min_C:.2f} / {result.T_wall_cold_min_C:.2f}",
+            (
+                f"联立 BVP 单元残差 {result.cell_residual_pct:.3f}%"
+                if result.solver_method == "bvp"
+                else (
+                    f"未收敛(第二定律/夹点 minΔT={min((s.T_hot_C - s.T_cold_C for s in result.segments), default=0.0):.3f}K)"
+                    if (not result.converged and result.energy_balance_err_pct < 0.5)
+                    else f"独立焓差平衡误差 {result.energy_balance_err_pct:.4f}%"
+                )
+            ),
+        ),
+        ("",),
+        ("三、冷热两侧详细工况对比",),
+        ("参数项目", "热侧 (Hot)", "冷侧 (Cold)", "单位", "备注"),
+        ("介质名称", friendly_fluid_label(op.hot.fluid_id), friendly_fluid_label(op.cold.fluid_id), "-", f"后端: {result.backend_hot} / {result.backend_cold}"),
+        ("润滑油 / 无油系统", oil_h_txt, oil_c_txt, "-", "无油压缩机=0%无油衰减"),
+        ("质量流量", f"{result.m_dot_hot_kgs:.5f}", f"{result.m_dot_cold_kgs:.5f}", "kg/s", ""),
+        ("小时质量流量", f"{result.m_dot_hot_kgs * 3600.0:.1f}", f"{result.m_dot_cold_kgs * 3600.0:.1f}", "kg/h", ""),
+        ("体积流量", f"{result.vol_hot_m3h:.3f}", f"{result.vol_cold_m3h:.3f}", "m³/h", f"{result.vol_hot_Lmin:.1f} / {result.vol_cold_Lmin:.1f} L/min"),
+        ("进口温度", f"{result.T_hot_in_C:.2f}", f"{result.T_cold_in_C:.2f}", "°C", ""),
+        ("出口温度", f"{result.T_hot_out_C:.2f}", f"{result.T_cold_out_C:.2f}", "°C", ""),
+        ("进口压力", f"{result.P_hot_in_kPa:.2f}", f"{result.P_cold_in_kPa:.2f}", "kPa", f"分液器ΔP {result.dp_hot.distributor_kPa:.1f}/{result.dp_cold.distributor_kPa:.1f} kPa"),
+        ("进出口相态", f"{result.phase_hot_in} → {result.phase_hot_out}", f"{result.phase_cold_in} → {result.phase_cold_out}", "-", ""),
+        ("冰点与最低壁温防冻裕度", frz_h_txt, frz_c_txt, "°C / K", "壁温 < 冰点+2K 自动预警"),
+        ("内部容积 / 介质充注量", f"{result.vol_internal_hot_L:.2f} L / {result.charge_hot_kg:.3f} kg", f"{result.vol_internal_cold_L:.2f} L / {result.charge_cold_kg:.3f} kg", "L / kg", "按沿程密度积分估算"),
+        ("平均对流传热系数 h", f"{result.h_hot_avg:.1f}", f"{result.h_cold_avg:.1f}", "W/(m²·K)", ""),
+        ("平均雷诺数 Re", f"{result.Re_hot_avg:.0f}", f"{result.Re_cold_avg:.0f}", "-", ""),
+        ("流道流速 / 角孔流速", f"{result.v_ch_hot:.2f} / {result.v_port_hot:.2f}", f"{result.v_ch_cold:.2f} / {result.v_port_cold:.2f}", "m/s", ""),
+        ("壁面剪切应力 τ_w (防结垢)", mh.fouling_shear_status_hot, mh.fouling_shear_status_cold, "Pa", "液相建议 ≥20 Pa 抑制结垢"),
+        ("角孔动能 ρv² (TEMA 防冲刷)", mh.erosion_status_hot, mh.erosion_status_cold, "kPa", "液相≤50 kPa / 两相≤15 kPa"),
+        ("两相流型与干涸 (Dryout) 诊断", reg_h_txt, reg_c_txt, "-", (f"热侧: {rgh.dryout_note} | 冷侧: {rgc.dryout_note}" if (rgh.active and rgc.active) else (rgc.dryout_note if rgc.active else (rgh.dryout_note if rgh.active else "单相工况")))),
+        ("流道偏流度 m² (最大/最小流速比)", f"{result.maldist_m2_hot:.3f} ({result.flow_ratio_hot:.2f}x)", f"{result.maldist_m2_cold:.3f} ({result.flow_ratio_cold:.2f}x)", "-", "m² < 0.35 分布良好"),
+        ("本体水力压降 (摩擦+角孔)", f"{result.dp_hot.hydraulic_kPa:.2f} ({result.dp_hot.friction_kPa:.2f}+{result.dp_hot.port_kPa:.2f})", f"{result.dp_cold.hydraulic_kPa:.2f} ({result.dp_cold.friction_kPa:.2f}+{result.dp_cold.port_kPa:.2f})", "kPa", f"考核上限 {op.hot.dP_allow_kPa:.1f} / {op.cold.dP_allow_kPa:.1f} kPa（不含分液器）"),
+        ("含分液器 / 有符号净总压降", f"{result.dp_hot.with_distributor_kPa:.2f} / {result.dp_hot.total_kPa:+.2f}", f"{result.dp_cold.with_distributor_kPa:.2f} / {result.dp_cold.total_kPa:+.2f}", "kPa", f"分液器 {result.dp_hot.distributor_kPa:.1f}/{result.dp_cold.distributor_kPa:.1f} + 加速 {result.dp_hot.accel_kPa:+.2f}/{result.dp_cold.accel_kPa:+.2f} + 静压 {result.dp_hot.gravity_kPa:+.2f}/{result.dp_cold.gravity_kPa:+.2f} kPa"),
+        ("",),
+        ("四、采用文献关联式、物性引擎与工程校核审计信息",),
+        ("单相关联式 (热/冷)", f"{sv.sp_corr_hot} / {sv.sp_corr_cold}", "蒸发 / 冷凝关联式", f"{sv.evap_corr} / {sv.cond_corr}", f"两相压降: {sv.tp_dp_corr}"),
+        ("物性模式 / 实际后端", f"{sv.property_backend} ({result.backend_hot} + {result.backend_cold})", "分段数 / 收敛状态", f"N={sv.n_segments}, {'已收敛' if result.converged else '未收敛'} [{result.solver_method}] ({result.iterations} iter)", f"标定倍率 ht={sv.calib_ht_scale:.4f}, dp={sv.calib_dp_scale:.4f}"),
+        ("承压与设计限值", f"P_des={a.P_design_MPa:.2f} MPa, T_des={a.T_design_C:.1f}°C", "接管布置", f"{ps.nozzle_layout} 型 ({ps.label})", f"壁面黏度修正: {'启用' if sv.enable_wall_viscosity else '关闭'}"),
+        ("工程适用边界说明", "本计算书基于公开文献通用关联式，用于热力/水力校核与方案初筛；正式报价建议结合实测板型标定，且不替代 ASME / GB 150 承压强度机械设计。", "", "", ""),
+    ]
+    if result.warnings:
+        for idx_w, w_txt in enumerate(result.warnings, start=1):
+            rows.append((f"校核预警 #{idx_w}", w_txt, "", "", ""))
+    else:
+        rows.append(("工程校核结论", "无预警：热力收敛、设计压力/温度、防冻裕度及本体水力压降均在设定限值内。", "", "", ""))
+
+    r_idx = 3
+    for row in rows:
+        if len(row) == 1 and row[0]:
+            ws.merge_cells(start_row=r_idx, start_column=1, end_row=r_idx, end_column=5)
+            cell = ws.cell(row=r_idx, column=1, value=row[0])
+            cell.font = sec_font
+            cell.fill = sec_fill
+        elif len(row) > 1:
+            for c_idx, val in enumerate(row, start=1):
+                cell = ws.cell(row=r_idx, column=c_idx, value=val)
+                cell.font = hdr_font if row[0] == "参数项目" else body_font
+        r_idx += 1
+
+    for col_letter, width in (("A", 26), ("B", 24), ("C", 24), ("D", 18), ("E", 34)):
+        ws.column_dimensions[col_letter].width = width
+
+    # Sheet 2: Axial Segment Profile
+    ws2 = wb.create_sheet("沿程分段分布")
+    headers = [
+        "段号", "位置 z (mm)", "T_hot (°C)", "T_cold (°C)", "T_wall (°C)",
+        "热侧相态", "冷侧相态", "热侧干度 x", "冷侧干度 x",
+        "h_hot (W/m²K)", "h_cold (W/m²K)", "U (W/m²K)", "热流密度 (kW/m²)",
+        "段换热量 (W)", "热侧累计ΔP (kPa)", "冷侧累计ΔP (kPa)", "Re_hot", "Re_cold",
+    ]
+    ws2.append(headers)
+    for c in ws2[1]:
+        c.font = hdr_font
+        c.fill = sec_fill
+    for s in result.segments:
+        ws2.append([
+            s.index + 1, round(s.z_mm, 1), round(s.T_hot_C, 3), round(s.T_cold_C, 3), round(s.T_wall_C, 3),
+            s.phase_hot, s.phase_cold,
+            round(s.x_hot, 4) if 0.0 <= s.x_hot <= 1.0 else "-",
+            round(s.x_cold, 4) if 0.0 <= s.x_cold <= 1.0 else "-",
+            round(s.h_hot, 1), round(s.h_cold, 1), round(s.U, 1), round(s.q_flux_kW_m2, 2),
+            round(s.Q_seg_W, 1), round(s.dP_hot_cum_kPa, 4), round(s.dP_cold_cum_kPa, 4),
+            round(s.Re_hot, 1), round(s.Re_cold, 1),
+        ])
+
+    wb.save(out)
+    return out
+
+
+def export_result_csv(result: SimulationResult, filepath: str | Path) -> Path:
+    """Export axial segment profile to UTF-8 BOM CSV (Excel-friendly)."""
+    out = Path(filepath)
+    with out.open("w", newline="", encoding="utf-8-sig") as f:
+        w = csv.writer(f)
+        w.writerow([
+            "seg", "z_mm", "T_hot_C", "T_cold_C", "T_wall_C",
+            "phase_hot", "phase_cold", "x_hot", "x_cold",
+            "h_hot_Wm2K", "h_cold_Wm2K", "U_Wm2K", "q_flux_kWm2",
+            "Q_seg_W", "dP_hot_cum_kPa", "dP_cold_cum_kPa", "Re_hot", "Re_cold",
+        ])
+        for s in result.segments:
+            w.writerow([
+                s.index + 1, f"{s.z_mm:.2f}", f"{s.T_hot_C:.3f}", f"{s.T_cold_C:.3f}", f"{s.T_wall_C:.3f}",
+                s.phase_hot, s.phase_cold, f"{s.x_hot:.4f}", f"{s.x_cold:.4f}",
+                f"{s.h_hot:.1f}", f"{s.h_cold:.1f}", f"{s.U:.1f}", f"{s.q_flux_kW_m2:.3f}",
+                f"{s.Q_seg_W:.2f}", f"{s.dP_hot_cum_kPa:.4f}", f"{s.dP_cold_cum_kPa:.4f}",
+                f"{s.Re_hot:.1f}", f"{s.Re_cold:.1f}",
+            ])
+    return out

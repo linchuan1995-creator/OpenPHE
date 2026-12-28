@@ -1,0 +1,343 @@
+"""Corrugated plate geometry model supporting both symmetric and asymmetric channels.
+
+Conventions (consistent with Holger Martin 1996 / VDI Heat Atlas / Shah & Sekulić):
+- ``b_press``: Full corrugation pressing depth (peak-to-valley) in mm.
+  The sinusoidal half-amplitude is ``a = b_press / 2``.
+- ``pitch``: Corrugation wavelength (Lambda) perpendicular to ridges in mm.
+- ``beta``: Chevron angle measured from the main flow direction in degrees
+  (30 deg = low-theta / soft plate; 60 deg = high-theta / hard plate).
+- ``kb``: Channel spacing factor (compression / brazing nesting factor).
+  Mean channel gap ``b = b_press * kb``.
+- Dimensionless corrugation parameter: ``X = 2 * pi * a / pitch = pi * b_press / pitch``.
+- Surface enlargement factor (Martin 1996 3-point Simpson):
+  ``Phi = (1 + sqrt(1 + X^2) + 4 * sqrt(1 + X^2 / 2)) / 6``.
+- Hydraulic diameter: ``De = 2 * b / Phi``.
+
+Asymmetric channel support (e.g. wide-water / narrow-refrigerant BPHE or H+L mixed GPHE):
+- Set ``asymmetric = True`` and specify independent cold-channel geometry
+  (``b_press_cold``, ``pitch_cold``, ``beta_cold``, ``kb_cold``, ``D_port_cold``).
+- Hot channel uses ``(b_press, pitch, beta, kb, D_port)``; cold channel uses the
+  ``*_cold`` overrides (falling back to the hot value when set to 0).
+- ``plate.side_geometry("hot" | "cold")`` returns exact per-side hydraulic parameters.
+"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import asdict, dataclass
+from typing import Any
+
+# Material name -> (thermal conductivity W/(m·K), density kg/m³, max temp °C)
+PLATE_MATERIALS: dict[str, tuple[float, float, float]] = {
+    "SUS316L": (16.3, 7980.0, 450.0),
+    "SUS304": (16.2, 7930.0, 400.0),
+    "TA1 钛": (17.0, 4510.0, 300.0),
+    "3003 铝合金": (160.0, 2730.0, 200.0),
+    "C276 哈氏合金": (10.2, 8890.0, 400.0),
+    "紫铜": (390.0, 8960.0, 250.0),
+}
+
+
+@dataclass(frozen=True)
+class ChannelGeometry:
+    """Resolved geometric & hydraulic dimensions for one side (hot or cold channel)."""
+
+    side: str
+    b_press: float
+    pitch: float
+    beta: float                 # Always normalized to main vertical flow axis (30=soft, 60=hard)
+    kb: float
+    D_port: float
+    W_eff_mm: float
+    L_eff_mm: float
+    comp_pitch_mm: float = 0.0  # Optional catalog compressed plate pitch p = b + delta (mm)
+    delta_mm: float = 0.45
+    phi_override: float = 0.0   # Optional surface enlargement factor inferred from catalog A_plate
+
+    @property
+    def amplitude_mm(self) -> float:
+        return 0.5 * self.b_press
+
+    @property
+    def b_mm(self) -> float:
+        if self.comp_pitch_mm > self.delta_mm + 0.1:
+            return max(0.2, self.comp_pitch_mm - self.delta_mm)
+        return max(0.2, self.b_press * self.kb)
+
+    @property
+    def X(self) -> float:
+        if self.pitch <= 0:
+            return 0.0
+        if self.comp_pitch_mm > self.delta_mm + 0.1:
+            # Recover effective pressing depth b_press = b / kb consistent with X = pi * b_press / pitch
+            b_eff = self.b_mm / max(self.kb, 0.5)
+        else:
+            b_eff = self.b_press
+        return math.pi * b_eff / self.pitch
+
+    @property
+    def Phi(self) -> float:
+        if self.phi_override > 1.0:
+            return max(1.02, min(1.55, self.phi_override))
+        x = self.X
+        return (1.0 + math.sqrt(1.0 + x * x) + 4.0 * math.sqrt(1.0 + 0.5 * x * x)) / 6.0
+
+    @property
+    def De_mm(self) -> float:
+        return 2.0 * self.b_mm / max(self.Phi, 1e-6)
+
+    @property
+    def A_channel_m2(self) -> float:
+        return (self.b_mm * self.W_eff_mm) * 1e-6
+
+    @property
+    def A_port_m2(self) -> float:
+        d_m = self.D_port * 1e-3
+        return 0.25 * math.pi * d_m * d_m
+
+
+@dataclass
+class PlateGeometry:
+    """Single chevron plate geometric parameters (mm / deg), supporting asymmetric channels."""
+
+    name: str = "BPHE-520x240"
+    L_p: float = 526.0          # Total plate length (mm)
+    W_p: float = 246.0          # Total plate width (mm)
+    b_press: float = 2.20       # Peak-to-valley corrugation depth (hot side if asymmetric) (mm)
+    pitch: float = 7.50         # Corrugation wavelength / pitch (hot side if asymmetric) (mm)
+    beta: float = 45.0          # Chevron angle from main flow axis (hot side if asymmetric) (deg)
+    delta: float = 0.45         # Plate wall thickness (mm)
+    D_port: float = 54.0        # Port diameter (hot side if asymmetric) (mm)
+    w_edge: float = 3.5         # Perimeter sealing rim / gasket groove width (mm)
+    kb: float = 0.92            # Channel gap nesting/compression factor (hot side if asymmetric)
+    material: str = "SUS316L"
+    # Optional overrides from manufacturer datasheet (0 = auto-compute)
+    A_plate_override: float = 0.0
+    L_eff_override: float = 0.0
+    # Optional Catalog Direct Mode (compressed plate pitch p = b + delta, avoids guessing pitch/kb)
+    comp_pitch_mm: float = 0.0
+    # Chevron angle reference axis:
+    #   "flow_axis"  = relative to vertical main flow axis (VDI/Martin default: 30=soft, 60=hard)
+    #   "horizontal" = relative to horizontal axis (UniSim/APV/Alfa Laval style: 30=hard, 60=soft -> auto 90-beta)
+    angle_convention: str = "flow_axis"
+    # Optional port center-to-center distances from catalog datasheet (0 = auto)
+    L_v_port: float = 0.0       # Vertical port center distance (mm)
+    L_h_port: float = 0.0       # Horizontal port center distance (mm)
+    # Asymmetric channel parameters (active when asymmetric=True; 0 = inherit hot-side value)
+    asymmetric: bool = False
+    b_press_cold: float = 0.0   # Cold channel pressing depth (mm)
+    pitch_cold: float = 0.0     # Cold channel pitch (mm)
+    beta_cold: float = 0.0      # Cold channel chevron angle (deg)
+    kb_cold: float = 0.0        # Cold channel gap factor
+    D_port_cold: float = 0.0    # Cold side port diameter (mm)
+    # Thermal Mixing (H / M / L mixed plate channels in one unit)
+    thermal_mixing: bool = False
+    beta_H: float = 60.0        # High-theta (hard) channel chevron angle (deg)
+    beta_L: float = 30.0        # Low-theta (soft) channel chevron angle (deg)
+    frac_H: float = 0.50        # Fraction of H-channels (0..1)
+    frac_M: float = 0.00        # Fraction of M-channels (0..1)
+    frac_L: float = 0.50        # Fraction of L-channels (0..1)
+
+    def _normalize_beta_flow(self, raw_beta: float) -> float:
+        """Convert stored angle to main-flow-axis convention (30=soft, 60=hard)."""
+        if (self.angle_convention or "flow_axis").strip().lower() == "horizontal":
+            return 90.0 - float(raw_beta)
+        return float(raw_beta)
+
+    def side_geometry(self, side: str = "hot") -> ChannelGeometry:
+        """Return resolved ChannelGeometry for 'hot' or 'cold' side."""
+        s = (side or "hot").lower()
+        if s == "cold" and self.asymmetric:
+            bp = float(self.b_press_cold) if self.b_press_cold > 0 else float(self.b_press)
+            pt = float(self.pitch_cold) if self.pitch_cold > 0 else float(self.pitch)
+            bt = self._normalize_beta_flow(self.beta_cold if self.beta_cold > 0 else self.beta)
+            kb = float(self.kb_cold) if self.kb_cold > 0 else float(self.kb)
+            dp = float(self.D_port_cold) if self.D_port_cold > 0 else float(self.D_port)
+            cp_mm = 0.0  # asymmetric cold side uses explicit b_press_cold * kb_cold
+        else:
+            bp = float(self.b_press)
+            pt = float(self.pitch)
+            bt = self._normalize_beta_flow(self.beta)
+            kb = float(self.kb)
+            dp = float(self.D_port)
+            cp_mm = float(self.comp_pitch_mm)
+
+        # In Catalog Direct Mode (comp_pitch_mm > 0 and A_plate_override > 0), infer exact Phi = A_plate / A_proj
+        phi_ovr = 0.0
+        if cp_mm > self.delta + 0.1 and self.A_plate_override > 0.0 and self.A_proj_m2 > 1e-6:
+            ratio = self.A_plate_override / self.A_proj_m2
+            if 1.02 <= ratio <= 1.55:
+                phi_ovr = ratio
+
+        return ChannelGeometry(
+            side="cold" if s == "cold" else "hot",
+            b_press=bp, pitch=pt, beta=bt, kb=kb, D_port=dp,
+            W_eff_mm=self.W_eff_mm, L_eff_mm=self.L_eff_mm,
+            comp_pitch_mm=cp_mm, delta_mm=float(self.delta), phi_override=phi_ovr,
+        )
+
+    @property
+    def hot_channel(self) -> ChannelGeometry:
+        return self.side_geometry("hot")
+
+    @property
+    def cold_channel(self) -> ChannelGeometry:
+        return self.side_geometry("cold")
+
+    @property
+    def amplitude_mm(self) -> float:
+        return self.hot_channel.amplitude_mm
+
+    @property
+    def b_mm(self) -> float:
+        """Hot-side (or symmetric) mean channel spacing (mm)."""
+        return self.hot_channel.b_mm
+
+    @property
+    def b_cold_mm(self) -> float:
+        """Cold-side mean channel spacing (mm)."""
+        return self.cold_channel.b_mm
+
+    @property
+    def b_mean_mm(self) -> float:
+        """Average channel spacing across a hot+cold channel pair (mm)."""
+        return 0.5 * (self.b_mm + self.b_cold_mm)
+
+    @property
+    def X(self) -> float:
+        return self.hot_channel.X
+
+    @property
+    def Phi(self) -> float:
+        """Effective plate surface area enlargement factor (mean of both sides if asymmetric)."""
+        if self.asymmetric:
+            return 0.5 * (self.hot_channel.Phi + self.cold_channel.Phi)
+        return self.hot_channel.Phi
+
+    @property
+    def De_mm(self) -> float:
+        """Hot-side (or symmetric) hydraulic diameter De = 2*b / Phi (mm)."""
+        return self.hot_channel.De_mm
+
+    @property
+    def De_cold_mm(self) -> float:
+        """Cold-side hydraulic diameter (mm)."""
+        return self.cold_channel.De_mm
+
+    @property
+    def W_eff_mm(self) -> float:
+        return max(float(self.W_p) - 2.0 * float(self.w_edge), 0.5 * float(self.W_p))
+
+    @property
+    def L_eff_mm(self) -> float:
+        if self.L_eff_override > 0:
+            return float(self.L_eff_override)
+        d_max = max(float(self.D_port), float(self.D_port_cold) if self.asymmetric else 0.0)
+        if self.L_v_port > d_max + 20.0:
+            return max(float(self.L_v_port) - d_max, 0.50 * float(self.L_p))
+        return max(float(self.L_p) - 1.8 * d_max, 0.55 * float(self.L_p))
+
+    def normalized_mixing_fractions(self) -> tuple[float, float, float]:
+        """Return normalized (f_H, f_M, f_L) summing to 1.0."""
+        fh = max(0.0, float(self.frac_H))
+        fm = max(0.0, float(self.frac_M))
+        fl = max(0.0, float(self.frac_L))
+        tot = fh + fm + fl
+        if tot <= 1e-6:
+            return (0.5, 0.0, 0.5)
+        return (fh / tot, fm / tot, fl / tot)
+
+    @property
+    def effective_mixed_beta(self) -> float:
+        if not self.thermal_mixing:
+            return self.hot_channel.beta
+        fh, fm, fl = self.normalized_mixing_fractions()
+        bH = self._normalize_beta_flow(self.beta_H)
+        bL = self._normalize_beta_flow(self.beta_L)
+        if bH < bL:
+            bH, bL = bL, bH
+        bm = 0.5 * (bH + bL)
+        return fh * bH + fm * bm + fl * bL
+
+    @property
+    def A_proj_m2(self) -> float:
+        return (self.L_eff_mm * self.W_eff_mm) * 1e-6
+
+    @property
+    def A_plate_m2(self) -> float:
+        if self.A_plate_override > 0:
+            return float(self.A_plate_override)
+        return self.Phi * self.A_proj_m2
+
+    @property
+    def A_channel_m2(self) -> float:
+        return self.hot_channel.A_channel_m2
+
+    @property
+    def A_channel_cold_m2(self) -> float:
+        return self.cold_channel.A_channel_m2
+
+    @property
+    def A_port_m2(self) -> float:
+        return self.hot_channel.A_port_m2
+
+    @property
+    def k_wall(self) -> float:
+        return PLATE_MATERIALS.get(self.material, (16.3, 7980.0, 450.0))[0]
+
+    @property
+    def rho_wall(self) -> float:
+        return PLATE_MATERIALS.get(self.material, (16.3, 7980.0, 450.0))[1]
+
+    @property
+    def channel_area_ratio(self) -> float:
+        """Ratio A_channel_hot / A_channel_cold (>1 means wider hot channel)."""
+        return self.A_channel_m2 / max(self.A_channel_cold_m2, 1e-9)
+
+    def validate(self) -> list[str]:
+        warns: list[str] = []
+        if self.comp_pitch_mm > 0 and self.comp_pitch_mm <= self.delta + 0.2:
+            warns.append(f"压紧板间距 p_comp={self.comp_pitch_mm:.2f} mm 未大于板厚 δ={self.delta:.2f} mm，无法形成有效流道")
+        sides = [("热侧", self.hot_channel), ("冷侧", self.cold_channel)] if self.asymmetric else [("", self.hot_channel)]
+        for prefix, cg in sides:
+            if cg.beta < 15.0 or cg.beta > 75.0:
+                warns.append(f"{prefix}波纹角 β={cg.beta:.1f}°（主流轴基准）超出人字板有效范围 (15°~75°)，请检查是否误输 0° 搓板角或混淆水平/主流基准")
+            if not (0.5 <= cg.b_mm <= 12.0):
+                warns.append(f"{prefix}平均流道间隙 b={cg.b_mm:.2f} mm 超出常见工程范围 (0.5~12.0 mm)")
+            if self.L_h_port > 0 and cg.D_port >= self.L_h_port:
+                warns.append(f"严重几何干涉：{prefix}角孔直径 D_port={cg.D_port:.1f} mm ≥ 水平孔距 L_h={self.L_h_port:.1f} mm，左右角孔相撞！")
+            elif cg.D_port >= 0.48 * self.W_p:
+                warns.append(f"{prefix}角孔直径 {cg.D_port:.1f} mm 相对板宽 {self.W_p:.1f} mm 过大")
+            if self.L_h_port > 0 and (self.L_h_port + cg.D_port) > self.W_p * 1.02:
+                warns.append(f"{prefix}水平孔距+角孔直径 ({self.L_h_port + cg.D_port:.1f} mm) 超过板宽 W_p ({self.W_p:.1f} mm)")
+            if self.L_v_port > 0 and (self.L_v_port + cg.D_port) > self.L_p * 1.02:
+                warns.append(f"{prefix}垂直孔距+角孔直径 ({self.L_v_port + cg.D_port:.1f} mm) 超过板长 L_p ({self.L_p:.1f} mm)")
+            if cg.Phi > 1.60:
+                warns.append(f"{prefix}波纹展开系数 Φ={cg.Phi:.3f} 偏高，请核对波深与波纹节距")
+        if self.A_plate_override > 0 and self.A_proj_m2 > 1e-6:
+            a_ratio = self.A_plate_override / self.A_proj_m2
+            if a_ratio < 0.65 or a_ratio > 1.55:
+                warns.append(
+                    f"单片面积覆盖值 {self.A_plate_override:.4f} m² 与投影面积 {self.A_proj_m2:.4f} m² 比值异常 ({a_ratio:.2f}x)，"
+                    f"请核对是否误输整机总面积或英制单位 (ft²/in)"
+                )
+        if self.thermal_mixing:
+            bH = self._normalize_beta_flow(self.beta_H)
+            bL = self._normalize_beta_flow(self.beta_L)
+            if bH <= bL:
+                if self.angle_convention == "horizontal":
+                    warns.append(
+                        f"热混合板片在水平轴基准下，硬板输入角 β_H={self.beta_H:.1f}°（折合主流轴 {bH:.1f}°）"
+                        f"应小于软板输入角 β_L={self.beta_L:.1f}°（折合主流轴 {bL:.1f}°），系统已按主流轴大角为硬板自动排序"
+                    )
+                else:
+                    warns.append(f"热混合板片高角 β_H ({bH:.1f}°) 应大于低角 β_L ({bL:.1f}°)")
+        return warns
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "PlateGeometry":
+        valid = {f.name for f in cls.__dataclass_fields__.values()}
+        return cls(**{k: v for k, v in data.items() if k in valid})

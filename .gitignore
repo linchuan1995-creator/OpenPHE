@@ -1,0 +1,21 @@
+# Python & virtual environments
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+*.egg-info/
+.pytest_cache/
+
+# PyInstaller build artifacts (publish binaries via GitHub Releases, not Git tree)
+build/
+dist/
+
+# Local IDE / OS artifacts
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+*.corrupt.*.json
+*.log

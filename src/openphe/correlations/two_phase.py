@@ -1,0 +1,372 @@
+"""Two-phase flow boiling, condensation, and two-phase pressure drop correlations.
+
+Implemented purely from open heat-transfer literature:
+- Evaporation:
+  * Amalfi, Vakili-Farahani & Thome (2016) — Int. J. Refrigeration 61, 166-203
+  * Han, Lee & Kim (2003) — Appl. Therm. Eng. 23, 1209-1225
+  * Longo, Mancin, Righetti & Zilio (2015) — Int. J. Heat Mass Transfer 91, 144-149
+  * Huang, Sheen & Wang (2012) — Int. J. Heat Mass Transfer 55, 5819-5830
+- Condensation:
+  * Longo, Righetti & Zilio (2015) — Int. J. Heat Mass Transfer 82, 530-536
+  * Han, Lee & Kim (2003) — Int. J. Refrigeration 26, 738-746
+  * Shah (1979 / 2016) adapted for chevron plate channels
+  * Yan, Lio & Lin (1999) — Int. J. Heat Mass Transfer 42, 993-1006
+- Two-phase frictional pressure drop:
+  * Amalfi, Vakili-Farahani & Thome (2016, Part 2) — Int. J. Refrigeration 61, 185-203
+  * Friedel (1979) — European Two-Phase Flow Group Meeting
+  * Lockhart-Martinelli (Chisholm C=8 for PHE)
+  * Homogeneous model
+"""
+
+from __future__ import annotations
+
+import math
+
+from ..models.plate import PlateGeometry
+from ..models.project import SolverSettings
+from ..properties.backend import FluidState, SaturationState
+from .single_phase import eval_single_phase
+
+EVAPORATION_CORRELATIONS: tuple[tuple[str, str], ...] = (
+    ("Amalfi2016", "Amalfi, Vakili-Farahani & Thome (2016)（1903组数据通用推荐）"),
+    ("HanLeeKim2003", "Han, Lee & Kim (2003)（钎焊板换蒸发经典）"),
+    ("Longo2015", "Longo et al. (2015)（核态+对流复合沸腾）"),
+    ("Huang2012", "Huang, Sheen & Wang (2012)（R134a/R507A 板换核态沸腾）"),
+)
+
+CONDENSATION_CORRELATIONS: tuple[tuple[str, str], ...] = (
+    ("LongoCond2015", "Longo, Righetti & Zilio (2015)（重力/剪切分区冷凝）"),
+    ("HanLeeKimCond2003", "Han, Lee & Kim (2003)（人字板换冷凝经典）"),
+    ("Shah2016", "Shah (1979/2016 修正膜状冷凝)"),
+    ("YanLioLin1999", "Yan, Lio & Lin (1999)（人字板换冷凝）"),
+)
+
+TWO_PHASE_DP_CORRELATIONS: tuple[tuple[str, str], ...] = (
+    ("Amalfi2016DP", "Amalfi et al. (2016 Part 2)（板换专用 1513 组两相压降）"),
+    ("MSH1986", "Müller-Steinhagen & Heck (1986)（宽干度平滑两相摩擦压降）"),
+    ("Friedel1979", "Friedel (1979) 两相摩擦倍增子"),
+    ("LockhartMartinelli", "Lockhart-Martinelli (Chisholm C=8)"),
+    ("Homogeneous", "均相两相模型 (Homogeneous)"),
+)
+
+
+def _liquid_only_state(sat: SaturationState) -> FluidState:
+    return FluidState(
+        T_C=sat.T_bub_C, P_kPa=sat.P_kPa, rho=sat.rho_l, h=sat.h_l,
+        cp=sat.cp_l, k=sat.k_l, mu=sat.mu_l, Pr=sat.Pr_l,
+        phase="liquid", quality=0.0, backend_used=sat.backend_used,
+    )
+
+
+def _vapor_only_state(sat: SaturationState) -> FluidState:
+    return FluidState(
+        T_C=sat.T_dew_C, P_kPa=sat.P_kPa, rho=sat.rho_g, h=sat.h_g,
+        cp=sat.cp_g, k=sat.k_g, mu=sat.mu_g, Pr=sat.Pr_g,
+        phase="vapor", quality=1.0, backend_used=sat.backend_used,
+    )
+
+
+def oil_correction_factors(
+    oil_free: bool,
+    oil_conc_pct: float,
+    is_evap: bool,
+    x: float,
+) -> tuple[float, float]:
+    """Return ``(htc_mult, dp_mult)`` for refrigerant-lubricant oil mixtures.
+
+    - Oil-free compressors (magnetic-bearing / oil-free centrifugal / oil-free scroll):
+      ``oil_free=True`` or ``oil_conc_pct <= 0`` -> exact ``(1.0, 1.0)`` (zero oil penalty).
+    - Oil-lubricated compressors (0.5% ~ 5.0% POE/PAG oil):
+      Applies engineering empirical trends (Shen & Groll 2005 / Longo 2012):
+      * Evaporation: high-quality oil-rich liquid film degrades boiling HTC & raises dP.
+      * Condensation: oil film thermal resistance moderately reduces condensing HTC & raises dP.
+    """
+    if oil_free or oil_conc_pct <= 1e-4:
+        return 1.0, 1.0
+    w = max(0.0, min(8.0, float(oil_conc_pct)))
+    xc = max(0.0, min(1.0, float(x)))
+    if is_evap:
+        # Slight nucleate foaming at low oil & low quality, then viscosity-driven degradation at high quality
+        foam = 0.03 * min(w, 1.0) * (1.0 - xc)
+        degrad = 0.035 * w * (0.45 + 1.35 * (xc ** 1.5))
+        htc_mult = max(0.55, min(1.06, 1.0 + foam - degrad))
+        dp_mult = min(1.85, 1.0 + 0.065 * w * (0.7 + 1.4 * xc))
+        return htc_mult, dp_mult
+    # Condensation: thin oil film reduces HTC slightly and raises viscosity/dP
+    htc_mult = max(0.68, 1.0 - 0.035 * w)
+    dp_mult = min(1.50, 1.0 + 0.045 * w)
+    return htc_mult, dp_mult
+
+
+# Gorenflo (1993) / VDI Heat Atlas Section H2 reference nucleate-boiling HTC h_0 (W/(m²·K))
+# at p*_0 = 0.1, q_0 = 20,000 W/m², Ra_0 = 0.4 µm — used by Longo et al. (2015) BPHE boiling model.
+_GORENFLO_H0_W_M2K: dict[str, float] = {
+    "water": 5600.0,
+    "r134a": 4500.0,
+    "r410a": 5400.0,
+    "r32": 6000.0,
+    "r290": 4000.0,
+    "r600": 3600.0,
+    "r600a": 3400.0,
+    "ammonia": 7000.0,
+    "r717": 7000.0,
+    "co2": 15000.0,
+    "r744": 15000.0,
+    "r1234yf": 4100.0,
+    "r1234zee": 4200.0,
+    "r1233zde": 3900.0,
+    "r1336mzzz": 3500.0,
+    "r152a": 4600.0,
+    "r125": 4900.0,
+    "r22": 3930.0,
+    "r245fa": 3600.0,
+    "r1270": 4200.0,
+    "r407c": 4400.0,
+    "r404a": 4700.0,
+    "r507a": 4800.0,
+    "r448a": 4600.0,
+    "r449a": 4600.0,
+    "r452a": 4500.0,
+    "r452b": 5100.0,
+    "r454a": 4600.0,
+    "r454b": 5200.0,
+    "r454c": 4400.0,
+    "r513a": 4300.0,
+}
+
+
+def _equiv_mass_flux(G: float, x: float, sat: SaturationState) -> float:
+    xc = max(0.01, min(0.99, float(x)))
+    return max(G * ((1.0 - xc) + xc * math.sqrt(max(sat.rho_l / max(sat.rho_g, 1e-4), 1.0))), 1e-3)
+
+
+def eval_evaporation(
+    corr_name: str,
+    plate: PlateGeometry,
+    sat: SaturationState,
+    G_kg_m2s: float,
+    x: float,
+    q_flux_W_m2: float,
+    settings: SolverSettings,
+    side: str = "cold",
+    fluid_id: str = "",
+) -> float:
+    """Evaluate local flow-boiling heat transfer coefficient h_evap (W/(m²·K))."""
+    cg = plate.side_geometry(side)
+    beta_eff = plate.effective_mixed_beta if plate.thermal_mixing else cg.beta
+    De_m = cg.De_mm * 1e-3
+    xc = max(0.01, min(0.98, float(x)))
+    q_eff = max(abs(q_flux_W_m2), 500.0)
+    G_eq = _equiv_mass_flux(G_kg_m2s, xc, sat)
+    Re_eq = max(G_eq * De_m / max(sat.mu_l, 1e-7), 50.0)
+    Bo_eq = max(q_eff / max(G_eq * sat.h_fg, 1.0), 1e-6)
+
+    name = (corr_name or "Amalfi2016").strip()
+    if name == "Amalfi2016":
+        # Amalfi, Vakili-Farahani & Thome (2016), Int. J. Refrigeration 61, 166-203
+        beta_star = max(0.30, min(1.05, beta_eff / 70.0))
+        rho_star = max(sat.rho_l / max(sat.rho_g, 1e-4), 1.1)
+        rho_m = 1.0 / (xc / max(sat.rho_g, 1e-4) + (1.0 - xc) / max(sat.rho_l, 1e-4))
+        Bd = max((sat.rho_l - sat.rho_g) * 9.81 * De_m * De_m / max(sat.sigma, 1e-4), 1e-3)
+        Bo = max(q_eff / max(G_kg_m2s * sat.h_fg, 1.0), 1e-6)
+        if Bd < 4.0:
+            We_m = max((G_kg_m2s * G_kg_m2s * De_m) / max(rho_m * sat.sigma, 1e-6), 1e-3)
+            Nu = 982.0 * (beta_star ** 1.101) * (We_m ** 0.315) * (Bo ** 0.320) * (rho_star ** (-0.224))
+        else:
+            Re_lo = max(G_kg_m2s * De_m / max(sat.mu_l, 1e-7), 10.0)
+            Re_v = max(G_kg_m2s * xc * De_m / max(sat.mu_g, 1e-8), 10.0)
+            Nu = (
+                18.495
+                * (beta_star ** 0.248)
+                * (Re_v ** 0.135)
+                * (Re_lo ** 0.351)
+                * (Bd ** 0.235)
+                * (Bo ** 0.198)
+                * (rho_star ** (-0.223))
+            )
+        h_tp = Nu * sat.k_l / max(De_m, 1e-5)
+    elif name == "Longo2015":
+        # Longo, Mancin, Righetti & Zilio (2015), Int. J. Heat Mass Transfer 91, 144-149
+        h_cb = 0.122 * cg.Phi * (sat.k_l / De_m) * (Re_eq ** 0.8) * (sat.Pr_l ** (1.0 / 3.0))
+        p_r = max(0.01, min(0.92, sat.P_kPa / max(sat.P_crit_kPa, 100.0)))
+        fid_key = str(fluid_id or "").strip().lower().replace("(", "").replace(")", "")
+        h0 = _GORENFLO_H0_W_M2K.get(fid_key)
+        if h0 is not None:
+            # Exact Longo (2015) Gorenflo nucleate boiling form:
+            # h_nb = 0.58 * Phi * h_0 * (Ra/Ra_0)^(2/15) * F(p*) * (q/q_0)^0.467
+            # Stainless-steel BPHE typical arithmetic roughness Ra = 0.4 µm -> C_Ra = 1.0
+            f_pr = 1.2 * (p_r ** 0.27) + (2.5 + 1.0 / max(1.0 - p_r, 0.05)) * p_r
+            h_nb = 0.58 * cg.Phi * h0 * f_pr * ((q_eff / 20000.0) ** 0.467)
+        else:
+            # Fallback to Cooper (1984) pool boiling scaled by surface enlargement Phi
+            log_pr = max(-math.log10(p_r), 0.05)
+            molar_m = max(2.0, float(sat.molar_mass_g_mol))
+            h_nb = cg.Phi * 55.0 * (p_r ** 0.12) * (log_pr ** (-0.55)) * (molar_m ** (-0.5)) * (q_eff ** 0.67)
+        h_tp = max(h_cb, h_nb)
+    elif name == "Huang2012":
+        # Huang, Sheen & Wang (2012), Int. J. Heat Mass Transfer 55, 5819-5830
+        d_b = 0.0146 * 35.0 * math.sqrt(max(2.0 * sat.sigma / max(9.81 * (sat.rho_l - sat.rho_g), 1.0), 1e-9))
+        beta_fac = (max(25.0, min(70.0, beta_eff)) / 45.0) ** 0.25
+        alpha_l = max(sat.k_l / max(sat.rho_l * sat.cp_l, 1.0), 1e-10)
+        h_tp = (
+            1.87e-3
+            * beta_fac
+            * (sat.k_l / max(d_b, 1e-5))
+            * ((q_eff * d_b / max(sat.k_l * (sat.T_bub_C + 273.15), 1e-3)) ** 0.56)
+            * ((sat.h_fg * d_b * d_b / (alpha_l * alpha_l)) ** 0.31)
+            * (sat.Pr_l ** 0.33)
+        )
+    else:
+        # Han, Lee & Kim (2003), Appl. Therm. Eng. 23, 1209-1225
+        # Experimental matrix covers beta_flow in [45, 70] deg (theta = 90 - beta_flow in [20, 45] deg).
+        # Outside beta_flow < 45 deg, clamp theta at 45 deg and apply monotonic soft-plate roll-off.
+        beta_clamped = max(45.0, min(70.0, beta_eff))
+        theta_rad = math.radians(90.0 - beta_clamped)
+        p_over_dh = max(cg.pitch / max(cg.De_mm, 0.5), 0.5)
+        Ge1 = 2.81 * (p_over_dh ** (-0.041)) * (theta_rad ** (-2.83))
+        Ge2 = 0.746 * (p_over_dh ** (-0.082)) * (theta_rad ** 0.61)
+        Nu = Ge1 * (Re_eq ** Ge2) * (Bo_eq ** 0.3) * (sat.Pr_l ** 0.4)
+        if beta_eff < 45.0:
+            Nu *= (max(20.0, beta_eff) / 45.0) ** 0.35
+        h_tp = Nu * sat.k_l / max(De_m, 1e-5)
+
+    # Smooth dryout attenuation near x -> 1 toward unscaled pure vapor convection (avoids double calib scaling!)
+    if x > 0.88:
+        st_g = _vapor_only_state(sat)
+        h_g = eval_single_phase("Martin1996", plate, st_g, G_kg_m2s, settings, side=side, apply_calib=False).h
+        w = min(1.0, max(0.0, (x - 0.88) / 0.12))
+        h_tp = (1.0 - w) * h_tp + w * h_g
+
+    h_tp *= max(0.2, min(5.0, float(settings.calib_ht_scale)))
+    return max(300.0, min(65000.0, h_tp))
+
+
+def eval_condensation(
+    corr_name: str,
+    plate: PlateGeometry,
+    sat: SaturationState,
+    G_kg_m2s: float,
+    x: float,
+    settings: SolverSettings,
+    side: str = "hot",
+    dT_film_K: float = 5.0,
+) -> float:
+    """Evaluate local two-phase condensation heat transfer coefficient h_cond (W/(m²·K))."""
+    cg = plate.side_geometry(side)
+    beta_eff = plate.effective_mixed_beta if plate.thermal_mixing else cg.beta
+    De_m = cg.De_mm * 1e-3
+    xc = max(0.01, min(0.99, float(x)))
+    p_r = max(0.01, min(0.92, sat.P_kPa / max(sat.P_crit_kPa, 100.0)))
+    st_l = _liquid_only_state(sat)
+    # Unscaled all-liquid h_lo so calib_ht_scale is applied EXACTLY ONCE at the end!
+    h_lo = eval_single_phase("Martin1996", plate, st_l, G_kg_m2s, settings, side=side, apply_calib=False).h
+
+    name = (corr_name or "LongoCond2015").strip()
+    g = 9.81
+    L_m = max(plate.L_eff_mm * 1e-3, 0.1)
+    dT_eff = max(0.5, min(40.0, abs(float(dT_film_K))))
+    h_nusselt = 0.943 * (
+        (sat.rho_l * max(sat.rho_l - sat.rho_g, 1.0) * g * sat.h_fg * (sat.k_l ** 3))
+        / max(sat.mu_l * L_m * dT_eff, 1e-9)
+    ) ** 0.25
+
+    if name == "LongoCond2015":
+        # Longo, Righetti & Zilio (2015), Int. J. Heat Mass Transfer 82, 530-536
+        G_eq = _equiv_mass_flux(G_kg_m2s, xc, sat)
+        Re_eq = max(G_eq * De_m / max(sat.mu_l, 1e-7), 20.0)
+        if Re_eq < 1600.0:
+            h_tp = cg.Phi * h_nusselt
+        else:
+            h_fc = 1.875 * cg.Phi * (sat.k_l / max(De_m, 1e-5)) * (Re_eq ** 0.445) * (sat.Pr_l ** (1.0 / 3.0))
+            h_tp = max(h_fc, cg.Phi * h_nusselt)
+    elif name == "HanLeeKimCond2003":
+        # Han, Lee & Kim (2003), J. Korean Phys. Soc. 43(1), 66-73 (BPHE condensation, beta in [45, 70] deg)
+        G_eq = _equiv_mass_flux(G_kg_m2s, xc, sat)
+        Re_eq = max(G_eq * De_m / max(sat.mu_l, 1e-7), 50.0)
+        beta_clamped = max(45.0, min(70.0, beta_eff))
+        theta_rad = math.radians(90.0 - beta_clamped)
+        p_over_dh = max(cg.pitch / max(cg.De_mm, 0.5), 0.5)
+        Ge1 = 11.22 * (p_over_dh ** (-2.83)) * (theta_rad ** (-4.5))
+        Ge2 = 0.35 * (p_over_dh ** 0.23) * (theta_rad ** 1.48)
+        Nu = Ge1 * (Re_eq ** Ge2) * (sat.Pr_l ** (1.0 / 3.0))
+        if beta_eff < 45.0:
+            Nu *= (max(20.0, beta_eff) / 45.0) ** 0.35
+        h_tp = max(Nu * sat.k_l / max(De_m, 1e-5), h_lo)
+    elif name == "YanLioLin1999":
+        G_eq = _equiv_mass_flux(G_kg_m2s, xc, sat)
+        Re_eq = max(G_eq * De_m / max(sat.mu_l, 1e-7), 50.0)
+        beta_factor = (max(30.0, min(70.0, beta_eff)) / 60.0) ** 0.35
+        Nu = 4.118 * beta_factor * (Re_eq ** 0.4) * (sat.Pr_l ** (1.0 / 3.0))
+        h_tp = max(Nu * sat.k_l / max(De_m, 1e-5), h_lo)
+    else:
+        # Shah (1979/2016) film condensation multiplier applied to unscaled all-liquid plate h_lo
+        mult = ((1.0 - xc) ** 0.8) + (3.8 * (xc ** 0.76) * ((1.0 - xc) ** 0.04)) / (p_r ** 0.38)
+        h_tp = h_lo * max(mult, 0.2)
+
+    h_tp = max(h_tp, h_nusselt)
+    h_tp *= max(0.2, min(5.0, float(settings.calib_ht_scale)))
+    return max(400.0, min(65000.0, h_tp))
+
+
+def eval_two_phase_dp_multiplier(
+    corr_name: str,
+    plate: PlateGeometry,
+    sat: SaturationState,
+    G_kg_m2s: float,
+    x: float,
+    settings: SolverSettings,
+    side: str = "hot",
+) -> tuple[float, float]:
+    """Return ``(phi_lo2, f_lo_darcy)`` so ``dP_fric_tp = phi_lo2 * f_lo * (dz/De) * G^2/(2*rho_l)``."""
+    cg = plate.side_geometry(side)
+    beta_eff = plate.effective_mixed_beta if plate.thermal_mixing else cg.beta
+    De_m = cg.De_mm * 1e-3
+    xc = max(0.005, min(0.995, float(x)))
+    st_l = _liquid_only_state(sat)
+    st_g = _vapor_only_state(sat)
+    f_lo = eval_single_phase("Martin1996", plate, st_l, G_kg_m2s, settings, side=side, apply_calib=True).f_darcy
+    f_go = eval_single_phase("Martin1996", plate, st_g, G_kg_m2s, settings, side=side, apply_calib=True).f_darcy
+
+    rho_ratio = sat.rho_l / max(sat.rho_g, 1e-4)
+    mu_ratio = sat.mu_g / max(sat.mu_l, 1e-8)
+    rho_h = 1.0 / (xc / max(sat.rho_g, 1e-4) + (1.0 - xc) / max(sat.rho_l, 1e-4))
+
+    name = (corr_name or "Amalfi2016DP").strip()
+    if name == "Amalfi2016DP":
+        # Amalfi, Vakili-Farahani & Thome (2016, Part 2), Int. J. Refrigeration 61, 185-203
+        # f_tp = 15.698 * C * We_m^(-0.475) * Bd^0.255 * (rho_l/rho_g)^(-0.571)
+        # where dP_fric = f_tp * (dz / De) * (G^2 / rho_h)  =>  f_Darcy = 2.0 * f_tp
+        beta_star = max(0.30, min(1.05, beta_eff / 70.0))
+        We_m = max((G_kg_m2s * G_kg_m2s * De_m) / max(rho_h * sat.sigma, 1e-6), 1e-3)
+        Bd = max((sat.rho_l - sat.rho_g) * 9.81 * De_m * De_m / max(sat.sigma, 1e-4), 1e-3)
+        C_tp = 2.125 * (beta_star ** 9.993) + 0.955
+        f_tp = 15.698 * C_tp * (We_m ** (-0.475)) * (Bd ** 0.255) * (rho_ratio ** (-0.571))
+        f_tp_darcy = max(0.04, min(200.0, 2.0 * f_tp)) * max(0.2, min(5.0, float(settings.calib_dp_scale)))
+        # Convert f_tp_darcy * G^2/(2*rho_h) into equivalent phi_lo2 * f_lo * G^2/(2*rho_l)
+        phi_lo2 = (f_tp_darcy / max(f_lo, 1e-4)) * (sat.rho_l / max(rho_h, 1e-4))
+        return max(1.0, min(phi_lo2, 500.0)), f_lo
+    if name == "MSH1986":
+        # Müller-Steinhagen & Heck (1986), Chem. Eng. Process. 20, 297-308
+        # Smooth interpolation between all-liquid (A) and all-vapor (B) frictional gradients:
+        # (dP/dz)_tp / A = [1 + 2 * (B/A - 1) * x] * (1 - x)^(1/3) + (B/A) * x^3
+        r_ba = max(1.0, (f_go / max(f_lo, 1e-5)) * rho_ratio)
+        phi_lo2 = (1.0 + 2.0 * (r_ba - 1.0) * xc) * ((1.0 - xc) ** (1.0 / 3.0)) + r_ba * (xc ** 3)
+        return max(1.0, min(phi_lo2, 500.0)), f_lo
+    if name == "Homogeneous":
+        mu_h = 1.0 / (xc / max(sat.mu_g, 1e-8) + (1.0 - xc) / max(sat.mu_l, 1e-8))
+        phi_lo2 = (sat.rho_l / max(rho_h, 1e-4)) * ((mu_h / max(sat.mu_l, 1e-8)) ** 0.25)
+    elif name == "LockhartMartinelli":
+        # Chisholm C=8 (well-established for chevron BPHE two-phase channels)
+        X_tt = (((1.0 - xc) / xc) ** 0.9) * ((sat.rho_g / max(sat.rho_l, 1e-4)) ** 0.5) * ((sat.mu_l / max(sat.mu_g, 1e-8)) ** 0.1)
+        phi_l2 = 1.0 + 8.0 / max(X_tt, 1e-4) + 1.0 / max(X_tt * X_tt, 1e-6)
+        phi_lo2 = phi_l2 * ((1.0 - xc) ** 1.75)
+    else:
+        # Friedel (1979)
+        E = ((1.0 - xc) ** 2) + (xc * xc) * rho_ratio * (f_go / max(f_lo, 1e-5))
+        F = (xc ** 0.78) * ((1.0 - xc) ** 0.224)
+        H = (rho_ratio ** 0.91) * (mu_ratio ** 0.19) * ((1.0 - mu_ratio) ** 0.7)
+        Fr_h = (G_kg_m2s * G_kg_m2s) / max(9.81 * De_m * rho_h * rho_h, 1e-6)
+        We_l = (G_kg_m2s * G_kg_m2s * De_m) / max(sat.sigma * rho_h, 1e-6)
+        phi_lo2 = E + (3.24 * F * H) / max((Fr_h ** 0.045) * (We_l ** 0.035), 1e-4)
+
+    return max(1.0, min(phi_lo2, 500.0)), f_lo

@@ -1,2 +1,69 @@
-# OpenPHE
-Open-source Plate Heat Exchanger (BPHE/GPHE) Thermal-Hydraulic Design &amp; Simulation Studio with NIST REFPROP &amp; CoolProp (PySide6, MIT)
+# OpenPHE — 开源板式换热器热力与水力仿真软件 (MIT)
+
+**OpenPHE** 是一款完全净室独立开发的开源桌面级板式换热器（BPHE 钎焊式 / GPHE 垫片式）热力-水力设计与校核软件，基于 **PySide6** 构建，原生整合 **NIST REFPROP 10** 与 **CoolProp** 双物性引擎。
+
+## 核心特性
+
+1. **双物性引擎协同（NIST REFPROP 10 + CoolProp 8.1）**
+   - 自动检测本机合法安装的 **NIST REFPROP 10**（`REFPRP64.DLL` / `RPprefix`，进程单例驱动，支持自定义目录），优先用于水、纯制冷剂（R32 / R134a / R290 / R600a / R1234yf / R1234ze(E) / NH₃ / 跨临界 CO₂ 等）及 `.MIX` 混合制冷剂（R410A / R407C / R404A / R448A / R449A / R452A / R454B / R513A 等）。
+   - 未安装 REFPROP 时自动无缝回退至开源 **CoolProp**（含非共沸滑移混合物两相闪蒸支持）；不可压缩载冷剂水溶液与导热油自动路由至 **CoolProp INCOMP**，支持任意自定义浓度与 `wt% ↔ vol%` 物理浓度等值换算（丙二醇 MPG、乙二醇 MEG、氯化钠 MNA、氯化钙 MCA、甲醇 MMA、乙醇 MEA、甘油 MGL、甲酸钾 MKF、碳酸钾 MKC、溴化锂 LiBr、导热油 T66/TVP1/S800 等）。
+2. **原生区分钎焊式 (BPHE) 与可拆卸垫片式 (GPHE)，支持非对称流道与热混合**
+   - **BPHE 模式**：采用钎料类型（Cu / Ni / SS / Al）、前后端板厚、钎焊封边宽与钎焊层余量，3D 预览呈现全钎焊紧凑整块。
+   - **GPHE 模式**：采用垫片材料（EPDM / NBR / FKM / HNBR / PTFE）、压紧垫片厚、垫片槽宽与夹紧压紧板厚，3D 预览呈现框架拉杆结构。
+   - 支持**非对称流道**（冷热侧独立波深、节距、波纹角、间隙系数与角孔直径）、**H/M/L 热混合拼装**、**样本压紧板间距直录模式**以及**主流轴 / 水平轴角度基准**自动转换。
+3. **高鲁棒性 1D 焓域分段与联立线性 $\varepsilon$-NTU 边值求解器**
+   - 覆盖单相液-液、蒸发器（沸腾三区追踪）、冷凝器（冷凝三区追踪）、经济器 / 双侧两相及跨临界 CO₂ 工况。
+   - 支持逆流、并流及多流程（`N_h / N_c`），集成 Bassiouny–Martin 偏流分析、端板修正、热阻分解、壁面剪切应力 $\tau_w$ 防结垢、TEMA 角孔冲刷动能 $\rho v^2$、两相流型与干涸 (Dryout) 诊断、分侧壁温防冻裕度与垂直上下流有符号静压头。
+   - 针对刚性微流量、多流程夹点与并流焦耳-汤姆逊温降工况，内置**全耦合联立线性 $\varepsilon$-NTU 边值求解器（BVP）**与严格热力学第二定律审计。
+4. **全模块多单位流量、开放板片库、选型反算与试验台标定**
+   - 支持 `kg/s`、`kg/h`、`t/h`、`m³/h`、`L/min` 实时按进口密度换算。
+   - **开放板片模板库**：内置 11 种开源通用参考板型，支持 JSON 原子持久化（损坏自动备份）及完整标定字段 CSV 导入导出。
+   - **选型反算寻优**：支持目标换热量或冷/热出口温度反算、安全余量与本体压降双约束、未收敛结果严格拦截，以及一键跨全板片库筛选。
+   - **试验台批量标定**：支持多单位 CSV / Excel 导入、双倍率与自定义幂律 $(C, m, K_1, n_1)$ 拟合、45° Parity 图及单板型专属标定固化。
+   - **工程交付输出**：支持 2D/3D 板片与整机预览、参数敏感性扫描、四工况部分负荷矩阵与带完整审计信息的 Excel 工程计算书导出。
+
+## 采用的公开工程文献关联式
+
+- **单相传热与压降**：Martin (1996) / VDI Heat Atlas N6、Dović, Palm & Švaić (2009)、Wanniarachchi et al. (1995)、Muley & Manglik (1999)、Kumar (1984)、Chisholm & Wanniarachchi (1992)、自定义幂律（可选壁面黏度修正）。
+- **蒸发沸腾**：Amalfi, Vakili-Farahani & Thome (2016)、Longo, Mancin & Righetti (2015)、Han, Lee & Kim (2003)。
+- **冷凝相变**：Longo, Righetti & Zilio (2015)、Shah (1979 / 2016)、Yan, Lio & Lin (1999)、Han, Lee & Kim (2003)。
+- **两相压降**：Friedel (1979)、Müller-Steinhagen & Heck (1986)、Amalfi et al. (2016)、Lockhart–Martinelli (Chisholm $C=8$)、均相模型。
+
+## 快速开始
+
+### 从源码运行（推荐 Python 3.12 + uv）
+
+```powershell
+uv sync
+uv run python -m openphe.main
+```
+
+或使用现有虚拟环境：
+
+```powershell
+.venv\Scripts\python.exe -m openphe.main
+```
+
+### 运行全量自动化测试（26 项单元测试与回归基准）
+
+```powershell
+.venv\Scripts\python.exe -m unittest discover -s tests -v
+```
+
+### 打包 Windows 独立可执行程序
+
+```powershell
+.\build_exe.bat
+```
+
+## 关于 NIST REFPROP 的许可说明
+
+本项目代码采用 **MIT License** 开源，**不包含也不分发任何 NIST REFPROP 商业库文件（DLL 或流体文件）**。如果您的计算机上已合法安装 NIST REFPROP，OpenPHE 会自动识别并调用；若未安装，软件将自动使用开源 **CoolProp** 后端运行。
+
+## 工程免责说明
+
+本软件基于公开工程文献的通用传热与压降关联式，适用于热力/水力校核、教学研究与方案初筛；用于正式商业报价时建议结合真实板型台架实测数据完成标定，且本工具不替代 ASME / GB 150 等承压设备机械强度设计。
+
+## 开源协议
+
+本项目基于 [MIT License](LICENSE) 开源。
