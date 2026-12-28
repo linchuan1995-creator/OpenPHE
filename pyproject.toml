@@ -13,10 +13,14 @@ dependencies = [
     "CoolProp>=6.6.0",
     "ctREFPROP>=0.10.2",
     "openpyxl>=3.1.2",
+    "fastapi>=0.169.1",
+    "uvicorn>=0.58.0",
+    "httpx>=0.29.0",
 ]
 
 [project.scripts]
 openphe = "openphe.main:main"
+openphe-web = "openphe.web.__main__:main"
 
 [build-system]
 requires = ["hatchling"]

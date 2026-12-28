@@ -31,7 +31,21 @@
 
 ## 快速开始
 
-### 从源码运行（推荐 Python 3.12 + uv）
+### 从源码运行（桌面端 + 浏览器端双模式，推荐 Python 3.12 + uv）
+
+**1. 浏览器可视化工程工作台（OpenPHE Web Studio，推荐）**：
+- 零外部 CDN 依赖离线加载，100% 复用本地 FastAPI + NIST REFPROP / CoolProp 引擎、交互式 3D/2D 板片与整机视图、悬停沿程图表、全库选型反算、文献实验验证 45° Parity 图、参数扫描与 Excel 计算书导出：
+
+```powershell
+# 一键启动并在浏览器自动打开 http://127.0.0.1:8765
+.\run_openphe_web.bat
+
+# 或通过命令行启动
+uv run openphe-web
+# .venv\Scripts\python.exe -m openphe.web --port 8765
+```
+
+**2. PySide6 本地桌面端**：
 
 ```powershell
 uv sync
