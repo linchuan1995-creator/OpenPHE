@@ -698,7 +698,7 @@ class PlatePreviewWidget(QWidget):
         self.fig.subplots_adjust(left=0.01, right=0.98, top=0.98, bottom=0.04)
 
     # ------------------------------------------------------------------
-    # View 2: Multi-Pass Flow Topology Schematic
+    # View 2: Authentic PHE Alternating-Channel Multi-Pass Flow Topology
     # ------------------------------------------------------------------
     def _draw_flow_pass_diagram(self) -> None:
         assert self._project is not None
@@ -714,151 +714,213 @@ class PlatePreviewWidget(QWidget):
         is_par = ps.arrangement == "parallel"
         is_z = ps.nozzle_layout == "Z"
 
-        # Symmetric centered horizontal span [x_left, x_right]
-        x_left, x_right = 1.45, 10.15
-        total_span = x_right - x_left
-        gap = 0.42 if max(len(ch_h), len(ch_c)) > 1 else 0.0
+        # Build representative visual alternating channel sequence (H, C, H, C, ...)
+        # Ensure each hot/cold pass has enough visual channels to show flow direction clearly
+        n_groups = max(n_ph, n_pc)
+        pairs_per_group = 3 if n_groups <= 2 else (2 if n_groups <= 4 else 1)
+        n_pairs = n_groups * pairs_per_group
+        total_vis_ch = n_pairs * 2  # H, C alternating
 
-        def _pass_boxes(n_pass: int) -> list[tuple[float, float]]:
-            w = (total_span - gap * max(0, n_pass - 1)) / max(1, n_pass)
-            return [(x_left + i * (w + gap), w) for i in range(n_pass)]
+        # Layout coordinates
+        x_frame_l = 1.65
+        x_frame_r = 10.35
+        frame_w = 0.28
+        x_stack_l = x_frame_l + frame_w
+        x_stack_r = x_frame_r - frame_w
+        stack_w = x_stack_r - x_stack_l
+        dx = stack_w / total_vis_ch
 
-        hot_boxes = _pass_boxes(len(ch_h))
-        cold_boxes = _pass_boxes(len(ch_c))
+        y_bot = 2.05
+        y_top = 6.55
+        plate_h = y_top - y_bot
 
-        # --- Hot-side pass blocks (top row, y = 5.65..7.95) ---
-        for i, n_ch in enumerate(ch_h):
-            x0, w = hot_boxes[i]
-            ax.add_patch(mpatches.FancyBboxPatch(
-                (x0, 5.65), w, 2.30, boxstyle="round,pad=0.06,rounding_size=0.22",
-                facecolor="#fee2e2", edgecolor="#dc2626", linewidth=1.8,
+        # Left fixed cover & right back/movable cover
+        cover_fc = "#475569" if a.is_brazed else "#334155"
+        ax.add_patch(mpatches.FancyBboxPatch(
+            (x_frame_l, y_bot - 0.35), frame_w, plate_h + 0.70,
+            boxstyle="round,pad=0.02,rounding_size=0.06",
+            facecolor=cover_fc, edgecolor="#0f172a", linewidth=1.4, zorder=4,
+        ))
+        ax.add_patch(mpatches.FancyBboxPatch(
+            (x_stack_r, y_bot - 0.35), frame_w, plate_h + 0.70,
+            boxstyle="round,pad=0.02,rounding_size=0.06",
+            facecolor=cover_fc, edgecolor="#0f172a", linewidth=1.4, zorder=4,
+        ))
+        ax.text(x_frame_l + frame_w * 0.5, y_bot - 0.65, "前端固定板\n(接管侧)", ha="center", va="top", fontsize=7.8, color="#475569", fontweight="bold")
+        ax.text(x_stack_r + frame_w * 0.5, y_bot - 0.65, "后端压紧板", ha="center", va="top", fontsize=7.8, color="#475569", fontweight="bold")
+
+        # Draw alternating vertical channels & corrugated thermal plates
+        # Hot pass index & Cold pass index for each channel index
+        hot_pass_bounds: dict[int, list[float]] = {i: [1e9, -1e9] for i in range(n_ph)}
+        cold_pass_bounds: dict[int, list[float]] = {j: [1e9, -1e9] for j in range(n_pc)}
+
+        hot_ch_idx = 0
+        cold_ch_idx = 0
+        for c in range(total_vis_ch):
+            x0 = x_stack_l + c * dx
+            xc = x0 + dx * 0.5
+            is_hot = (c % 2 == 0)
+
+            if is_hot:
+                p_idx = min(n_ph - 1, int(hot_ch_idx * n_ph / max(1, n_pairs)))
+                hot_ch_idx += 1
+                hot_pass_bounds[p_idx][0] = min(hot_pass_bounds[p_idx][0], x0)
+                hot_pass_bounds[p_idx][1] = max(hot_pass_bounds[p_idx][1], x0 + dx)
+                dir_down = (p_idx % 2 == 0)
+                fc, ac = "#fee2e2", "#dc2626"
+                lbl = f"H{p_idx + 1}"
+            else:
+                # For counter-flow, cold enters at the far end (or flows upward against hot pass 1)
+                c_pos = min(n_pc - 1, int(cold_ch_idx * n_pc / max(1, n_pairs)))
+                p_idx = c_pos if is_par else (n_pc - 1 - c_pos)
+                cold_ch_idx += 1
+                cold_pass_bounds[p_idx][0] = min(cold_pass_bounds[p_idx][0], x0)
+                cold_pass_bounds[p_idx][1] = max(cold_pass_bounds[p_idx][1], x0 + dx)
+                dir_down = (p_idx % 2 == 0) if is_par else (p_idx % 2 == 1)
+                fc, ac = "#dbeafe", "#2563eb"
+                lbl = f"C{p_idx + 1}"
+
+            # Channel fill
+            ax.add_patch(mpatches.Rectangle(
+                (x0 + 0.02, y_bot), dx - 0.04, plate_h,
+                facecolor=fc, edgecolor="none", alpha=0.88, zorder=1,
             ))
-            dir_down = (i % 2 == 0)
-            dir_arrow = "↓" if dir_down else "↑"
-            ax.text(
-                x0 + w * 0.5, 6.80,
-                f"热侧第 {i+1} 流程 {dir_arrow}\n{n_ch} 条流道",
-                ha="center", va="center", fontsize=9.8, fontweight="bold", color="#991b1b",
+
+            # Vertical flow arrow inside channel
+            y_s, y_e = (y_top - 0.42, y_bot + 0.42) if dir_down else (y_bot + 0.42, y_top - 0.42)
+            ax.annotate(
+                "", xy=(xc, y_e), xytext=(xc, y_s),
+                arrowprops=dict(arrowstyle="-|>", color=ac, lw=1.7, mutation_scale=11),
+                zorder=3,
             )
-            for fx in (0.18, 0.82):
-                ax_x = x0 + w * fx
-                y_s, y_e = (7.60, 6.00) if dir_down else (6.00, 7.60)
-                ax.annotate("", xy=(ax_x, y_e), xytext=(ax_x, y_s),
-                            arrowprops=dict(arrowstyle="->", color="#ef4444", lw=1.4, alpha=0.55))
-            if i + 1 < len(ch_h):
-                nx0, nw = hot_boxes[i + 1]
-                y_turn = 5.45 if dir_down else 8.15
-                ax.annotate(
-                    "", xy=(nx0 + nw * 0.25, y_turn), xytext=(x0 + w * 0.75, y_turn),
-                    arrowprops=dict(arrowstyle="->", color="#dc2626", lw=2.0, connectionstyle="arc3,rad=0.10" if dir_down else "arc3,rad=-0.10"),
-                )
-
-        # Hot inlet / outlet port badges (all symmetrically placed outside boxes)
-        hx_in = hot_boxes[0][0]
-        hx_out = hot_boxes[-1][0] + hot_boxes[-1][1]
-        ax.text(0.45, 7.45, "热进 H1", ha="center", va="center", fontsize=8.5, fontweight="bold", color="#ffffff",
-                bbox=dict(boxstyle="round,pad=0.30", fc="#dc2626", ec="#991b1b", lw=1.0))
-        ax.annotate("", xy=(hx_in - 0.04, 7.45), xytext=(0.94, 7.45),
-                    arrowprops=dict(arrowstyle="->", color="#dc2626", lw=2.2))
-
-        h_out_y = 6.15 if (len(ch_h) % 2 == 1) else 7.45
-        ax.text(11.15, h_out_y, "热出 H2", ha="center", va="center", fontsize=8.5, fontweight="bold", color="#ffffff",
-                bbox=dict(boxstyle="round,pad=0.30", fc="#ea580c", ec="#9a3412", lw=1.0))
-        ax.annotate("", xy=(10.66, h_out_y), xytext=(hx_out + 0.04, h_out_y),
-                    arrowprops=dict(arrowstyle="->", color="#ea580c", lw=2.2))
-
-        # --- Cold-side pass blocks (bottom row, y = 1.45..3.75) ---
-        for j, n_ch in enumerate(ch_c):
-            idx_pos = j if is_par else (len(ch_c) - 1 - j)
-            x0, w = cold_boxes[idx_pos]
-            ax.add_patch(mpatches.FancyBboxPatch(
-                (x0, 1.45), w, 2.30, boxstyle="round,pad=0.06,rounding_size=0.22",
-                facecolor="#dbeafe", edgecolor="#2563eb", linewidth=1.8,
-            ))
-            dir_down = (j % 2 == 0) if is_par else (j % 2 == 1)
-            dir_arrow = "↓" if dir_down else "↑"
             ax.text(
-                x0 + w * 0.5, 2.60,
-                f"冷侧第 {j+1} 流程 {dir_arrow}\n{n_ch} 条流道",
-                ha="center", va="center", fontsize=9.8, fontweight="bold", color="#1e40af",
+                xc, 0.5 * (y_bot + y_top), lbl,
+                ha="center", va="center", fontsize=7.6, fontweight="bold", color=ac,
+                bbox=dict(boxstyle="round,pad=0.14", fc="#ffffff", ec=ac, lw=0.7, alpha=0.92),
+                zorder=4,
             )
-            for fx in (0.18, 0.82):
-                ax_x = x0 + w * fx
-                y_s, y_e = (3.40, 1.80) if dir_down else (1.80, 3.40)
-                ax.annotate("", xy=(ax_x, y_e), xytext=(ax_x, y_s),
-                            arrowprops=dict(arrowstyle="->", color="#3b82f6", lw=1.4, alpha=0.55))
-            if j + 1 < len(ch_c):
-                next_pos = (j + 1) if is_par else (len(ch_c) - 2 - j)
-                nx0, nw = cold_boxes[next_pos]
-                y_turn = 1.25 if dir_down else 3.95
-                ax.annotate(
-                    "", xy=(nx0 + nw * 0.5, y_turn), xytext=(x0 + w * 0.5, y_turn),
-                    arrowprops=dict(arrowstyle="->", color="#2563eb", lw=2.0),
-                )
 
-        # Cold inlet / outlet port badges (all symmetrically outside boxes)
-        if is_par:
-            ax.text(0.45, 3.25, "冷进 C1", ha="center", va="center", fontsize=8.5, fontweight="bold", color="#ffffff",
-                    bbox=dict(boxstyle="round,pad=0.30", fc="#2563eb", ec="#1e40af", lw=1.0))
-            ax.annotate("", xy=(cold_boxes[0][0] - 0.04, 3.25), xytext=(0.94, 3.25),
-                        arrowprops=dict(arrowstyle="->", color="#2563eb", lw=2.2))
-            c_out_y = 1.95 if (len(ch_c) % 2 == 1) else 3.25
-            ax.text(11.15, c_out_y, "冷出 C2", ha="center", va="center", fontsize=8.5, fontweight="bold", color="#ffffff",
-                    bbox=dict(boxstyle="round,pad=0.30", fc="#0284c7", ec="#075985", lw=1.0))
-            ax.annotate("", xy=(10.66, c_out_y), xytext=(cold_boxes[-1][0] + cold_boxes[-1][1] + 0.04, c_out_y),
-                        arrowprops=dict(arrowstyle="->", color="#0284c7", lw=2.2))
+        # Draw vertical corrugated thermal plates between channels
+        for k in range(1, total_vis_ch):
+            xp = x_stack_l + k * dx
+            ys_w = np.linspace(y_bot + 0.08, y_top - 0.08, 36)
+            xs_w = xp + 0.022 * np.sin(np.linspace(0, 14 * np.pi, 36))
+            ax.plot(xs_w, ys_w, color="#475569", linewidth=1.25, zorder=2)
+
+        # --- Top & Bottom Horizontal Manifold Headers (Hot: outer y, Cold: inner y) ---
+        y_h_top, y_h_bot = y_top + 0.20, y_bot - 0.20
+        y_c_top, y_c_bot = y_top - 0.16, y_bot + 0.16
+
+        ax.plot([x_stack_l, x_stack_r], [y_h_top, y_h_top], color="#dc2626", lw=2.6, alpha=0.75, zorder=3)
+        ax.plot([x_stack_l, x_stack_r], [y_h_bot, y_h_bot], color="#dc2626", lw=2.6, alpha=0.75, zorder=3)
+        ax.plot([x_stack_l, x_stack_r], [y_c_top, y_c_top], color="#2563eb", lw=2.2, ls="--", alpha=0.75, zorder=3)
+        ax.plot([x_stack_l, x_stack_r], [y_c_bot, y_c_bot], color="#2563eb", lw=2.2, ls="--", alpha=0.75, zorder=3)
+
+        # Draw pass-turnaround blind plates (盲板/换向隔板) on multi-pass manifolds
+        for i in range(n_ph - 1):
+            xb = 0.5 * (hot_pass_bounds[i][1] + hot_pass_bounds[i + 1][0])
+            y_blind = y_h_top if (i % 2 == 0) else y_h_bot
+            ax.plot([xb, xb], [y_blind - 0.18, y_blind + 0.18], color="#991b1b", lw=4.2, zorder=6)
+            ax.plot([xb, xb], [y_bot, y_top], color="#991b1b", lw=1.1, ls=":", alpha=0.55, zorder=2)
+            ax.text(xb, y_blind + (0.24 if i % 2 == 0 else -0.26), "换向盲板", ha="center",
+                    va="bottom" if i % 2 == 0 else "top", fontsize=7.3, fontweight="bold", color="#991b1b")
+        for j in range(n_pc - 1):
+            b0, b1 = sorted([cold_pass_bounds[j], cold_pass_bounds[j + 1]], key=lambda t: t[0])
+            xb = 0.5 * (b0[1] + b1[0])
+            y_blind = y_c_top if ((j % 2 == 0) == is_par) else y_c_bot
+            ax.plot([xb, xb], [y_blind - 0.15, y_blind + 0.15], color="#1e3a8a", lw=4.2, zorder=6)
+
+        # --- Pass Brackets & Labels (Top: Hot passes, Bottom: Cold passes) ---
+        for i in range(n_ph):
+            xl, xr = hot_pass_bounds[i]
+            xm = 0.5 * (xl + xr)
+            arr = "↓" if i % 2 == 0 else "↑"
+            ax.plot([xl + 0.08, xr - 0.08], [y_top + 0.68, y_top + 0.68], color="#dc2626", lw=1.5)
+            ax.text(xm, y_top + 0.80, f"热第 {i+1} 程 {arr} ({ch_h[i]} 道)", ha="center", va="bottom",
+                    fontsize=8.6, fontweight="bold", color="#991b1b")
+
+        for j in range(n_pc):
+            xl, xr = cold_pass_bounds[j]
+            xm = 0.5 * (xl + xr)
+            arr = ("↓" if j % 2 == 0 else "↑") if is_par else ("↑" if j % 2 == 0 else "↓")
+            ax.plot([xl + 0.08, xr - 0.08], [y_bot - 0.56, y_bot - 0.56], color="#2563eb", lw=1.5)
+            ax.text(xm, y_bot - 0.70, f"冷第 {j+1} 程 {arr} ({ch_c[j]} 道)", ha="center", va="top",
+                    fontsize=8.6, fontweight="bold", color="#1e40af")
+
+        # --- External Nozzle Ports (Physically consistent with pass count & turnaround blinds) ---
+        # Hot inlet: top-left fixed cover
+        ax.text(0.62, y_h_top, "热进 H1", ha="center", va="center", fontsize=8.4, fontweight="bold", color="#fff",
+                bbox=dict(boxstyle="round,pad=0.28", fc="#dc2626", ec="#991b1b", lw=1.0), zorder=6)
+        ax.annotate("", xy=(x_frame_l, y_h_top), xytext=(1.16, y_h_top),
+                    arrowprops=dict(arrowstyle="-|>", color="#dc2626", lw=2.3, mutation_scale=13), zorder=6)
+
+        # Hot outlet: even passes exit top-right (past top blind); odd passes exit bottom (left for U, right for Z or n_ph>=3)
+        h_out_y = y_h_bot if (n_ph % 2 == 1) else y_h_top
+        h_out_right = (n_ph % 2 == 0) or is_z or (n_ph >= 3)
+        if h_out_right:
+            ax.text(11.38, h_out_y, "热出 H2", ha="center", va="center", fontsize=8.4, fontweight="bold", color="#fff",
+                    bbox=dict(boxstyle="round,pad=0.28", fc="#ea580c", ec="#9a3412", lw=1.0), zorder=6)
+            ax.annotate("", xy=(10.84, h_out_y), xytext=(x_frame_r, h_out_y),
+                        arrowprops=dict(arrowstyle="-|>", color="#ea580c", lw=2.3, mutation_scale=13), zorder=6)
         else:
-            ax.text(11.15, 1.95, "冷进 C1", ha="center", va="center", fontsize=8.5, fontweight="bold", color="#ffffff",
-                    bbox=dict(boxstyle="round,pad=0.30", fc="#2563eb", ec="#1e40af", lw=1.0))
-            ax.annotate("", xy=(cold_boxes[-1][0] + cold_boxes[-1][1] + 0.04, 1.95), xytext=(10.66, 1.95),
-                        arrowprops=dict(arrowstyle="->", color="#2563eb", lw=2.2))
-            c_out_y = 3.25 if (len(ch_c) % 2 == 1) else 1.95
-            ax.text(0.45, c_out_y, "冷出 C2", ha="center", va="center", fontsize=8.5, fontweight="bold", color="#ffffff",
-                    bbox=dict(boxstyle="round,pad=0.30", fc="#0284c7", ec="#075985", lw=1.0))
-            ax.annotate("", xy=(0.94, c_out_y), xytext=(cold_boxes[0][0] - 0.04, c_out_y),
-                        arrowprops=dict(arrowstyle="->", color="#0284c7", lw=2.2))
+            ax.text(0.62, h_out_y, "热出 H2", ha="center", va="center", fontsize=8.4, fontweight="bold", color="#fff",
+                    bbox=dict(boxstyle="round,pad=0.28", fc="#ea580c", ec="#9a3412", lw=1.0), zorder=6)
+            ax.annotate("", xy=(1.16, h_out_y), xytext=(x_frame_l, h_out_y),
+                        arrowprops=dict(arrowstyle="-|>", color="#ea580c", lw=2.3, mutation_scale=13), zorder=6)
 
-        # --- Heat-transfer arrows strictly aligned inside [x_left, x_right] ---
-        n_arrows = max(4, max(len(ch_h), len(ch_c)) * 2 + 1)
-        x_mid = 0.5 * (x_left + x_right)
-        for xk in np.linspace(x_left + 0.70, x_right - 0.70, n_arrows):
-            ax.annotate("", xy=(xk, 3.98), xytext=(xk, 5.15),
-                        arrowprops=dict(arrowstyle="->", color="#0f766e", lw=1.6, ls="--", alpha=0.85))
-        q_lbl = (
-            f"通过 {a.n_thermal_plates} 片传热板片导热传热  Q = {self._result.Q_total_kW:.2f} kW  (F_mp = {self._result.F_multipass:.3f})"
-            if self._result is not None
-            else f"通过 {a.n_thermal_plates} 片传热板片导热传热 Q"
-        )
-        ax.text(
-            x_mid, 4.56, q_lbl, ha="center", va="center", fontsize=9.2,
-            fontweight="bold", color="#0f766e",
-            bbox=dict(boxstyle="round,pad=0.30", fc="#f0fdfa", ec="#0f766e", lw=1.0),
-            zorder=5,
-        )
+        # Cold inlet & outlet (offset slightly if colliding with hot outlet on right)
+        c_in_y = y_c_top if is_par else y_c_bot
+        c_out_y = (y_c_bot if n_pc % 2 == 1 else y_c_top) if is_par else (y_c_top if n_pc % 2 == 1 else y_c_bot)
+        if h_out_right and abs(c_out_y - h_out_y) < 0.45:
+            c_out_y = y_c_top - 0.34 if c_out_y > 4.0 else y_c_bot + 0.34
+        if is_z:
+            # Z-type: cold enters right back cover, exits left fixed cover (for odd pass)
+            ax.text(11.38, c_in_y, "冷进 C1", ha="center", va="center", fontsize=8.4, fontweight="bold", color="#fff",
+                    bbox=dict(boxstyle="round,pad=0.28", fc="#2563eb", ec="#1e40af", lw=1.0), zorder=6)
+            ax.annotate("", xy=(x_frame_r, c_in_y), xytext=(10.84, c_in_y),
+                        arrowprops=dict(arrowstyle="-|>", color="#2563eb", lw=2.3, mutation_scale=13), zorder=6)
+            c_out_x_lbl, c_out_arr_xy, c_out_arr_txt = (0.62, (1.16, c_out_y), (x_frame_l, c_out_y)) if (n_pc % 2 == 1) else (11.38, (10.84, c_out_y), (x_frame_r, c_out_y))
+            ax.text(c_out_x_lbl, c_out_y, "冷出 C2", ha="center", va="center", fontsize=8.4, fontweight="bold", color="#fff",
+                    bbox=dict(boxstyle="round,pad=0.28", fc="#0284c7", ec="#075985", lw=1.0), zorder=6)
+            ax.annotate("", xy=c_out_arr_xy, xytext=c_out_arr_txt,
+                        arrowprops=dict(arrowstyle="-|>", color="#0284c7", lw=2.3, mutation_scale=13), zorder=6)
+        else:
+            # U-type: all 4 nozzles on fixed front frame (drawn right-side for C1/C2 clarity if needed -> place C1/C2 on right cover ONLY as schematic, OR clearly on front cover; here draw C1/C2 on right side with U-manifold note or left with offset)
+            # Standard engineering PHE U-diagram shows H ports on left, C ports on right (front-view side projection) with U-type same-side callout
+            ax.text(11.38, c_in_y, "冷进 C1", ha="center", va="center", fontsize=8.4, fontweight="bold", color="#fff",
+                    bbox=dict(boxstyle="round,pad=0.28", fc="#2563eb", ec="#1e40af", lw=1.0), zorder=6)
+            ax.annotate("", xy=(x_frame_r, c_in_y), xytext=(10.84, c_in_y),
+                        arrowprops=dict(arrowstyle="-|>", color="#2563eb", lw=2.3, mutation_scale=13), zorder=6)
+            ax.text(11.38, c_out_y, "冷出 C2", ha="center", va="center", fontsize=8.4, fontweight="bold", color="#fff",
+                    bbox=dict(boxstyle="round,pad=0.28", fc="#0284c7", ec="#075985", lw=1.0), zorder=6)
+            ax.annotate("", xy=(10.84, c_out_y), xytext=(x_frame_r, c_out_y),
+                        arrowprops=dict(arrowstyle="-|>", color="#0284c7", lw=2.3, mutation_scale=13), zorder=6)
 
-        # Top & bottom telemetry bars
+        # Top & Bottom Telemetry Summary Bars
+        x_mid = 0.5 * (x_frame_l + x_frame_r)
         if self._result is not None:
             r = self._result
             ax.text(
-                x_mid, 8.75,
-                f"热侧：{r.T_hot_in_C:.1f}°C → {r.T_hot_out_C:.1f}°C  |  水力ΔP = {r.dp_hot.hydraulic_kPa:.2f} kPa  |  角孔流速 {r.v_port_hot:.2f} m/s  |  接管 {ps.nozzle_layout} 型({'异侧' if is_z else '同侧'})",
-                ha="center", va="center", fontsize=9.3, fontweight="bold", color="#dc2626",
+                x_mid, 8.38,
+                f"热侧：{r.T_hot_in_C:.1f}°C → {r.T_hot_out_C:.1f}°C  |  水力ΔP = {r.dp_hot.hydraulic_kPa:.2f} kPa  |  角孔流速 {r.v_port_hot:.2f} m/s  |  Q = {r.Q_total_kW:.2f} kW",
+                ha="center", va="center", fontsize=9.2, fontweight="bold", color="#dc2626",
             )
             ax.text(
-                x_mid, 0.58,
-                f"冷侧：{r.T_cold_in_C:.1f}°C → {r.T_cold_out_C:.1f}°C  |  水力ΔP = {r.dp_cold.hydraulic_kPa:.2f} kPa  |  角孔流速 {r.v_port_cold:.2f} m/s  |  端板因子 {r.end_plate_factor:.3f}",
-                ha="center", va="center", fontsize=9.3, fontweight="bold", color="#2563eb",
+                x_mid, 0.52,
+                f"冷侧：{r.T_cold_in_C:.1f}°C → {r.T_cold_out_C:.1f}°C  |  水力ΔP = {r.dp_cold.hydraulic_kPa:.2f} kPa  |  逆流区 {r.counterflow_area_pct:.0f}%  |  F_mp = {r.F_multipass:.3f}  |  端板因子 {r.end_plate_factor:.3f}",
+                ha="center", va="center", fontsize=9.1, fontweight="bold", color="#2563eb",
             )
         else:
-            ax.text(x_mid, 8.75, "运行校核计算后，此处将自动标注进出口温度、水力压降、角孔流速与多流程修正因子。",
-                    ha="center", va="center", fontsize=9, color="#64748b")
+            ax.text(x_mid, 8.38, "注：波浪竖线表示传热板片，红/蓝流道交替相邻换热；运行计算后显示温度、压降与逆流区占比。",
+                    ha="center", va="center", fontsize=8.8, color="#64748b")
 
-        ax.set_xlim(0.0, 11.6)
-        ax.set_ylim(0.0, 9.4)
+        ax.set_xlim(0.0, 12.0)
+        ax.set_ylim(0.1, 9.0)
         ax.axis("off")
         arr_lbl = "并流 (Parallel)" if is_par else "逆流 (Counter-flow)"
+        noz_lbl = "Z型异侧接管" if is_z else "U型同侧接管(侧视展开)"
         ax.set_title(
-            f"流路配置拓扑图 — {ps.label} | {arr_lbl} | 总板片 N={a.n_total} (热 {a.n_channels_hot} / 冷 {a.n_channels_cold} 流道)",
-            fontsize=11, fontweight="bold", color="#0f172a", pad=8,
+            f"板片流道交替拓扑图 — {ps.label} | {arr_lbl} | {noz_lbl} | 总板片 N={a.n_total} (热 {a.n_channels_hot} / 冷 {a.n_channels_cold} 道)",
+            fontsize=10.8, fontweight="bold", color="#0f172a", pad=6,
         )
         self.fig.tight_layout()
