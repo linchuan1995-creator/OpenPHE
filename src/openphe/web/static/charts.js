@@ -158,7 +158,7 @@ export function drawTempQualityChart(canvas, result) {
     ctx.setLineDash(dashed ? [5, 3] : []);
     ctx.beginPath();
     segs.forEach((s, i) => {
-      const px = xMap(s.z_norm);
+      const px = xMap(s.z_frac);
       const py = getter(s);
       if (i === 0) ctx.moveTo(px, py);
       else ctx.lineTo(px, py);
@@ -172,7 +172,7 @@ export function drawTempQualityChart(canvas, result) {
   plotLine((s) => yMap(s.T_wall_C), '#64748b', 1.6, true);
   if (hasTP) {
     const useColdQ = segs.some((s) => s.phase_cold === 'two_phase');
-    plotLine((s) => pad.t + ph * (1 - Math.max(0, Math.min(1, useColdQ ? s.q_cold : s.q_hot))), '#0f766e', 1.8, true);
+    plotLine((s) => pad.t + ph * (1 - Math.max(0, Math.min(1, useColdQ ? s.x_cold : s.x_hot))), '#0f766e', 1.8, true);
   }
 
   const legend = [
@@ -192,11 +192,11 @@ export function drawTempQualityChart(canvas, result) {
     const s = segs[idx];
     showTooltip(
       e,
-      `<div><b>段 #${s.index + 1} (z/L=${s.z_norm.toFixed(2)})</b></div>` +
+      `<div><b>段 #${s.index + 1} (z/L=${s.z_frac.toFixed(2)})</b></div>` +
       `<div style="color:#fca5a5">T_hot : ${s.T_hot_C.toFixed(2)} °C (${s.phase_hot})</div>` +
       `<div style="color:#93c5fd">T_cold: ${s.T_cold_C.toFixed(2)} °C (${s.phase_cold})</div>` +
       `<div>T_wall: ${s.T_wall_C.toFixed(2)} °C | ΔT=${(s.T_hot_C - s.T_cold_C).toFixed(2)} K</div>` +
-      (hasTP ? `<div style="color:#5eead4">x_hot=${s.q_hot.toFixed(3)} | x_cold=${s.q_cold.toFixed(3)}</div>` : '')
+      (hasTP ? `<div style="color:#5eead4">x_hot=${s.x_hot.toFixed(3)} | x_cold=${s.x_cold.toFixed(3)}</div>` : '')
     );
   });
 }
@@ -207,10 +207,10 @@ export function drawHtcFluxChart(canvas, result) {
   if (!segs.length) return;
 
   const pad = { l: 54, r: 48, t: 26, b: 34 };
-  const hs = segs.flatMap((s) => [s.h_hot, s.h_cold, s.U_local]);
+  const hs = segs.flatMap((s) => [s.h_hot, s.h_cold, s.U]);
   const yMin = 0;
   const yMax = Math.max(500, Math.max(...hs) * 1.12);
-  const qMax = Math.max(1, Math.max(...segs.map((s) => s.q_flux_W_m2 / 1000)) * 1.15);
+  const qMax = Math.max(1, Math.max(...segs.map((s) => s.q_flux_kW_m2)) * 1.15);
 
   const { pw, ph } = drawGridAndAxes(ctx, pad, w, h, yMin, yMax, '传热系数 (W/m²·K)');
   const xMap = (z) => pad.l + z * pw;
@@ -235,7 +235,7 @@ export function drawHtcFluxChart(canvas, result) {
     ctx.setLineDash(dashed ? [5, 3] : []);
     ctx.beginPath();
     segs.forEach((s, i) => {
-      const px = xMap(s.z_norm);
+      const px = xMap(s.z_frac);
       const py = getter(s);
       if (i === 0) ctx.moveTo(px, py);
       else ctx.lineTo(px, py);
@@ -246,8 +246,8 @@ export function drawHtcFluxChart(canvas, result) {
 
   plotLine((s) => yMap(s.h_hot), '#ef4444', 2.0);
   plotLine((s) => yMap(s.h_cold), '#2563eb', 2.0);
-  plotLine((s) => yMap(s.U_local), '#0f766e', 2.5);
-  plotLine((s) => yQ(s.q_flux_W_m2 / 1000), '#d97706', 1.8, true);
+  plotLine((s) => yMap(s.U), '#0f766e', 2.5);
+  plotLine((s) => yQ(s.q_flux_kW_m2), '#d97706', 1.8, true);
 
   drawLegend(ctx, [
     { label: 'h_热', color: '#ef4444' },
@@ -263,11 +263,11 @@ export function drawHtcFluxChart(canvas, result) {
     const s = segs[Math.min(segs.length - 1, Math.max(0, Math.floor(z * segs.length)))];
     showTooltip(
       e,
-      `<div><b>段 #${s.index + 1} (z/L=${s.z_norm.toFixed(2)})</b></div>` +
+      `<div><b>段 #${s.index + 1} (z/L=${s.z_frac.toFixed(2)})</b></div>` +
       `<div style="color:#fca5a5">h_hot : ${s.h_hot.toFixed(0)} W/m²·K (Re=${s.Re_hot.toFixed(0)})</div>` +
       `<div style="color:#93c5fd">h_cold: ${s.h_cold.toFixed(0)} W/m²·K (Re=${s.Re_cold.toFixed(0)})</div>` +
-      `<div style="color:#5eead4">U_loc : ${s.U_local.toFixed(0)} W/m²·K</div>` +
-      `<div style="color:#fcd34d">q_flux: ${(s.q_flux_W_m2 / 1000).toFixed(2)} kW/m²</div>`
+      `<div style="color:#5eead4">U_loc : ${s.U.toFixed(0)} W/m²·K</div>` +
+      `<div style="color:#fcd34d">q_flux: ${s.q_flux_kW_m2.toFixed(2)} kW/m²</div>`
     );
   });
 }
@@ -278,16 +278,11 @@ export function drawPressureChart(canvas, result) {
   if (!segs.length) return;
 
   const pad = { l: 48, r: 18, t: 26, b: 34 };
-  let cumH = 0, cumC = 0;
-  const ptsH = [];
-  const ptsC = [];
-  segs.forEach((s) => {
-    cumH += s.dP_hot_Pa / 1000;
-    cumC += s.dP_cold_Pa / 1000;
-    ptsH.push({ z: s.z_norm, v: cumH });
-    ptsC.push({ z: s.z_norm, v: cumC });
-  });
-  const yMax = Math.max(1.0, Math.max(cumH, cumC) * 1.15);
+  const ptsH = segs.map((s) => ({ z: s.z_frac, v: s.dP_hot_cum_kPa }));
+  const ptsC = segs.map((s) => ({ z: s.z_frac, v: s.dP_cold_cum_kPa }));
+  const maxH = Math.max(...ptsH.map((p) => p.v), 0);
+  const maxC = Math.max(...ptsC.map((p) => p.v), 0);
+  const yMax = Math.max(1.0, Math.max(maxH, maxC) * 1.15);
   const { pw, ph } = drawGridAndAxes(ctx, pad, w, h, 0, yMax, '累计摩擦压降 (kPa)');
 
   const plot = (arr, color, fill) => {
@@ -324,7 +319,7 @@ export function drawPressureChart(canvas, result) {
     const idx = Math.min(segs.length - 1, Math.max(0, Math.floor(z * segs.length)));
     showTooltip(
       e,
-      `<div><b>z/L = ${segs[idx].z_norm.toFixed(2)}</b></div>` +
+      `<div><b>z/L = ${segs[idx].z_frac.toFixed(2)}</b></div>` +
       `<div style="color:#fca5a5">热侧累计摩擦: ${ptsH[idx].v.toFixed(3)} kPa</div>` +
       `<div style="color:#93c5fd">冷侧累计摩擦: ${ptsC[idx].v.toFixed(3)} kPa</div>` +
       `<div>本体(摩擦+角孔): 热 ${result.dp_hot.hydraulic_kPa.toFixed(2)} / 冷 ${result.dp_cold.hydraulic_kPa.toFixed(2)} kPa</div>`
@@ -337,11 +332,11 @@ export function drawResistanceChart(canvas, result) {
   if (!result || !result.resistance) return;
   const r = result.resistance;
   const bars = [
-    { label: '热侧对流热阻', pct: r.pct_hot, color: '#ef4444' },
-    { label: '冷侧对流热阻', pct: r.pct_cold, color: '#2563eb' },
-    { label: '板壁导热热阻', pct: r.pct_wall, color: '#64748b' },
-    { label: '热侧污垢热阻', pct: r.pct_foul_hot, color: '#d97706' },
-    { label: '冷侧污垢热阻', pct: r.pct_foul_cold, color: '#0d9488' },
+    { label: '热侧对流热阻', pct: r.R_hot_pct ?? 0, color: '#ef4444' },
+    { label: '冷侧对流热阻', pct: r.R_cold_pct ?? 0, color: '#2563eb' },
+    { label: '板壁导热热阻', pct: r.R_wall_pct ?? 0, color: '#64748b' },
+    { label: '热侧污垢热阻', pct: r.R_foul_hot_pct ?? 0, color: '#d97706' },
+    { label: '冷侧污垢热阻', pct: r.R_foul_cold_pct ?? 0, color: '#0d9488' },
   ];
 
   const padL = 104, padR = 54, padT = 18, padB = 34;
@@ -375,11 +370,12 @@ export function drawResistanceChart(canvas, result) {
     ctx.fillText(`${b.pct.toFixed(1)}%`, padL + pw + 8, y + bh / 2);
   });
 
+  const od = result.overdesign_clean_pct ?? 0;
   ctx.fillStyle = '#475569';
   ctx.font = '600 11.5px "Segoe UI", sans-serif';
   ctx.textAlign = 'left';
   ctx.fillText(
-    `主导热阻：${r.dominant_side} | 洁净 U=${result.U_clean.toFixed(0)} → 污垢 U=${result.U_avg.toFixed(0)} W/m²·K | 过余面积 ${result.over_surface_pct >= 0 ? '+' : ''}${result.over_surface_pct.toFixed(1)}%`,
+    `主导热阻：${r.controlling_mechanism || '-'} | 洁净 U=${result.U_clean.toFixed(0)} → 污垢 U=${result.U_avg.toFixed(0)} W/m²·K | 过余面积 ${od >= 0 ? '+' : ''}${od.toFixed(1)}%`,
     12, h - 10
   );
   canvas.onmousemove = null;

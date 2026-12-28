@@ -84,6 +84,20 @@ class TestOpenPHEWebAPI(unittest.TestCase):
             self.assertGreater(res["Q_total_kW"], 10.0)
             self.assertIn("validation_audit", res)
             self.assertGreater(len(res["segments"]), 10)
+            # Contract check: every field consumed by browser app.js / charts.js / viewer3d.js
+            for fld in (
+                "heat_flux_avg_kW_m2", "U_clean", "overdesign_clean_pct",
+                "energy_balance_err_pct", "cell_residual_pct", "m_dot_hot_kgs",
+                "m_dot_cold_kgs", "vol_hot_m3h", "vol_cold_m3h", "v_ch_hot",
+                "v_ch_cold", "vol_internal_hot_L", "weight_dry_kg", "resistance",
+                "mech_hydraulics", "zones_hot", "zones_cold",
+            ):
+                self.assertIn(fld, res, msg=f"Missing frontend-required field {fld}")
+            seg0 = res["segments"][0]
+            for sfld in ("z_frac", "T_hot_C", "T_cold_C", "T_wall_C", "x_hot", "x_cold", "U", "q_flux_kW_m2", "dP_hot_cum_kPa", "dP_cold_cum_kPa"):
+                self.assertIn(sfld, seg0, msg=f"Missing segment field {sfld}")
+            for rfld in ("R_hot_pct", "R_cold_pct", "R_wall_pct", "R_foul_hot_pct", "R_foul_cold_pct", "controlling_mechanism"):
+                self.assertIn(rfld, res["resistance"], msg=f"Missing resistance field {rfld}")
 
     def test_sizing_sweep_partload_validation_and_exports(self) -> None:
         proj = self.client.get("/api/template/glycol_chiller").json()["project"]

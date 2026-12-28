@@ -102,7 +102,7 @@ function projectToForm(proj) {
   $('a-type').value = a.exchanger_type || 'brazed';
   $('p-Lp').value = p.L_p;
   $('p-Wp').value = p.W_p;
-  $('p-h').value = p.h_mm;
+  $('p-h').value = p.b_press;
   $('p-pitch').value = p.pitch;
   $('p-beta').value = p.beta;
   $('p-delta').value = p.delta;
@@ -113,7 +113,7 @@ function projectToForm(proj) {
 
   $('p-asym').checked = !!p.asymmetric;
   $('asym-box').style.display = p.asymmetric ? '' : 'none';
-  $('p-h-c').value = p.h_cold_mm || p.h_mm;
+  $('p-h-c').value = p.b_press_cold || p.b_press;
   $('p-pitch-c').value = p.pitch_cold || p.pitch;
   $('p-beta-c').value = p.beta_cold || p.beta;
   $('p-kb-c').value = p.kb_cold || p.kb;
@@ -136,7 +136,7 @@ function projectToForm(proj) {
   $('a-tdes').value = a.T_design_C;
   updateTypeVisibility();
 
-  $('op-mode').value = op.mode || 'single_phase';
+  $('op-mode').value = op.duty_mode || 'liquid_liquid';
   loadSideToForm('h', op.hot);
   loadSideToForm('c', op.cold);
 
@@ -150,7 +150,7 @@ function projectToForm(proj) {
   $('s-tol').value = sv.tolerance || 1e-4;
   $('s-htscale').value = sv.calib_ht_scale ?? 1.0;
   $('s-dpscale').value = sv.calib_dp_scale ?? 1.0;
-  $('s-wallvisc').checked = sv.wall_viscosity_correction !== false;
+  $('s-wallvisc').checked = sv.enable_wall_viscosity !== false;
   $('s-cC').value = sv.custom_C ?? 0.30;
   $('s-cm').value = sv.custom_m ?? 0.68;
   $('s-cn').value = sv.custom_n ?? 0.333;
@@ -178,12 +178,12 @@ function loadSideToForm(side, stream) {
   $(`${side}-unit`).value = stream.flow_unit || 'm³/h';
   $(`${side}-Tin`).value = stream.T_in_C;
   $(`${side}-Pin`).value = stream.P_in_kPa;
-  $(`${side}-spec`).value = stream.inlet_spec === 'PQ' ? 'PQ' : 'TP';
-  $(`${side}-qin`).value = stream.q_in ?? 0.2;
-  $(`${side}-oil`).value = stream.oil_mass_frac_pct ?? 0;
-  $(`${side}-dpmax`).value = stream.dp_allow_kPa ?? 50;
-  $(`${side}-foul`).value = ((stream.fouling_m2K_W ?? 0) * 1e5).toFixed(2);
-  $(`${side}-dist`).value = stream.distributor_dp_kPa ?? 0;
+  $(`${side}-spec`).value = stream.use_inlet_quality ? 'PQ' : 'TP';
+  $(`${side}-qin`).value = stream.x_in ?? 0.2;
+  $(`${side}-oil`).value = stream.oil_free ? 0 : (stream.oil_conc_pct ?? 0);
+  $(`${side}-dpmax`).value = stream.dP_allow_kPa ?? 50;
+  $(`${side}-foul`).value = ((stream.R_fouling ?? 0) * 1e5).toFixed(2);
+  $(`${side}-dist`).value = stream.dP_distributor_kPa ?? 0;
   updateSpecVisibility(side);
   refreshFluidPreview(side);
 }
@@ -199,7 +199,7 @@ function formToProject() {
   p.name = $('p-name').value.trim() || 'OpenPHE-Plate';
   p.L_p = parseFloat($('p-Lp').value) || 500;
   p.W_p = parseFloat($('p-Wp').value) || 200;
-  p.h_mm = parseFloat($('p-h').value) || 2.0;
+  p.b_press = parseFloat($('p-h').value) || 2.0;
   p.pitch = parseFloat($('p-pitch').value) || 8.0;
   p.beta = parseFloat($('p-beta').value) || 45;
   p.delta = parseFloat($('p-delta').value) || 0.4;
@@ -209,7 +209,7 @@ function formToProject() {
   p.material = $('p-material').value;
 
   p.asymmetric = $('p-asym').checked;
-  p.h_cold_mm = parseFloat($('p-h-c').value) || p.h_mm;
+  p.b_press_cold = parseFloat($('p-h-c').value) || p.b_press;
   p.pitch_cold = parseFloat($('p-pitch-c').value) || p.pitch;
   p.beta_cold = parseFloat($('p-beta-c').value) || p.beta;
   p.kb_cold = parseFloat($('p-kb-c').value) || p.kb;
@@ -234,7 +234,7 @@ function formToProject() {
   ps.n_pass_hot = Math.max(1, parseInt($('ps-nh').value, 10) || 1);
   ps.n_pass_cold = Math.max(1, parseInt($('ps-nc').value, 10) || 1);
 
-  op.mode = $('op-mode').value;
+  op.duty_mode = $('op-mode').value;
   readSideFromForm('h', op.hot);
   readSideFromForm('c', op.cold);
 
@@ -248,7 +248,7 @@ function formToProject() {
   sv.tolerance = parseFloat($('s-tol').value) || 1e-4;
   sv.calib_ht_scale = parseFloat($('s-htscale').value) || 1.0;
   sv.calib_dp_scale = parseFloat($('s-dpscale').value) || 1.0;
-  sv.wall_viscosity_correction = $('s-wallvisc').checked;
+  sv.enable_wall_viscosity = $('s-wallvisc').checked;
   sv.custom_C = parseFloat($('s-cC').value) || 0.30;
   sv.custom_m = parseFloat($('s-cm').value) || 0.68;
   sv.custom_n = parseFloat($('s-cn').value) || 0.333;
@@ -272,12 +272,14 @@ function readSideFromForm(side, stream) {
   stream.flow_unit = $(`${side}-unit`).value;
   stream.T_in_C = parseFloat($(`${side}-Tin`).value);
   stream.P_in_kPa = parseFloat($(`${side}-Pin`).value) || 300;
-  stream.inlet_spec = $(`${side}-spec`).value;
-  stream.q_in = parseFloat($(`${side}-qin`).value) || 0.2;
-  stream.oil_mass_frac_pct = parseFloat($(`${side}-oil`).value) || 0;
-  stream.dp_allow_kPa = parseFloat($(`${side}-dpmax`).value) || 50;
-  stream.fouling_m2K_W = (parseFloat($(`${side}-foul`).value) || 0) * 1e-5;
-  stream.distributor_dp_kPa = parseFloat($(`${side}-dist`).value) || 0;
+  stream.use_inlet_quality = $(`${side}-spec`).value === 'PQ';
+  stream.x_in = parseFloat($(`${side}-qin`).value) || 0.2;
+  const oilVal = parseFloat($(`${side}-oil`).value) || 0;
+  stream.oil_conc_pct = oilVal;
+  stream.oil_free = oilVal <= 0;
+  stream.dP_allow_kPa = parseFloat($(`${side}-dpmax`).value) || 50;
+  stream.R_fouling = (parseFloat($(`${side}-foul`).value) || 0) * 1e-5;
+  stream.dP_distributor_kPa = parseFloat($(`${side}-dist`).value) || 0;
 }
 
 async function refreshFluidPreview(side, targetBasis = null) {
@@ -331,20 +333,28 @@ function renderResults(res) {
   state.result = res;
   if (res.derived_geometry) renderDerivedGeometry(res.derived_geometry);
 
+  const qFlux = res.heat_flux_avg_kW_m2 ?? (res.Q_total_kW / Math.max(res.A_total_m2, 1e-6));
+  const overPct = res.overdesign_clean_pct ?? 0;
+  const ebPct = res.energy_balance_err_pct ?? 0;
+  const cellPct = res.cell_residual_pct ?? 0;
+  const minPinch = (res.segments && res.segments.length)
+    ? Math.min(...res.segments.map((s) => s.T_hot_C - s.T_cold_C))
+    : 0;
+
   $('kpi-Q').textContent = `${res.Q_total_kW.toFixed(2)} kW`;
-  $('kpi-Q-sub').textContent = `平均热流 ${(res.q_avg_W_m2 / 1000).toFixed(1)} kW/m² · 面积 ${res.A_total_m2.toFixed(2)} m²`;
+  $('kpi-Q-sub').textContent = `平均热流 ${qFlux.toFixed(1)} kW/m² · 面积 ${res.A_total_m2.toFixed(2)} m²`;
 
   $('kpi-U').textContent = `${res.U_avg.toFixed(0)} W/m²K`;
-  $('kpi-U-sub').textContent = `洁净 ${res.U_clean.toFixed(0)} · 过余 ${res.over_surface_pct >= 0 ? '+' : ''}${res.over_surface_pct.toFixed(1)}%`;
+  $('kpi-U-sub').textContent = `洁净 ${(res.U_clean ?? 0).toFixed(0)} · 过余 ${overPct >= 0 ? '+' : ''}${overPct.toFixed(1)}%`;
 
   $('kpi-LMTD').textContent = `${res.LMTD_K.toFixed(2)} K`;
   const mTag = res.solver_method === 'bvp'
-    ? `BVP 残差 ${res.bvp_cell_residual_pct.toFixed(3)}%`
-    : `焓平衡误差 ${res.energy_balance_error_pct.toFixed(3)}%`;
+    ? `BVP 残差 ${cellPct.toFixed(3)}%`
+    : `焓平衡误差 ${ebPct.toFixed(3)}%`;
   $('kpi-LMTD-sub').textContent = `${res.converged ? '✓ 已收敛' : '⚠ 未收敛'} · ε=${(res.effectiveness * 100).toFixed(1)}% · ${mTag}`;
 
-  const dphAllow = state.project.operating.hot.dp_allow_kPa;
-  const dpcAllow = state.project.operating.cold.dp_allow_kPa;
+  const dphAllow = state.project.operating.hot.dP_allow_kPa ?? 50;
+  const dpcAllow = state.project.operating.cold.dP_allow_kPa ?? 50;
   $('kpi-dPh').textContent = `${res.dp_hot.hydraulic_kPa.toFixed(2)} / ${res.dp_hot.total_kPa.toFixed(2)} kPa`;
   $('kpi-dPh-sub').textContent = res.dp_hot.hydraulic_kPa <= dphAllow ? `✓ 本体 ≤ ${dphAllow} kPa 达标` : `⚠ 超出允许压降 ${dphAllow} kPa`;
 
@@ -372,23 +382,26 @@ function renderResults(res) {
 
   // Summary Table
   const va = res.validation_audit || {};
+  const zh = res.zones_hot || {};
+  const zc = res.zones_cold || {};
+  const mh = res.mech_hydraulics || {};
   const auditParts = [];
   if (va.sp_hot) auditParts.push(`热单相 ${va.sp_hot.corr} (MAPE ${va.sp_hot.mape}%, Bias ${va.sp_hot.bias >= 0 ? '+' : ''}${va.sp_hot.bias}%)`);
-  if (res.cold_two_phase_frac > 0.01 && va.evap) auditParts.push(`蒸发 ${va.evap.corr} (MAPE ${va.evap.mape}%)`);
-  if (res.hot_two_phase_frac > 0.01 && va.cond) auditParts.push(`冷凝 ${va.cond.corr} (MAPE ${va.cond.mape}%)`);
-  if ((res.cold_two_phase_frac > 0.01 || res.hot_two_phase_frac > 0.01) && va.tp_dp) auditParts.push(`两相ΔP ${va.tp_dp.corr} (MAPE ${va.tp_dp.mape}%)`);
+  if ((zc.two_phase_area_pct ?? 0) > 1 && va.evap) auditParts.push(`蒸发 ${va.evap.corr} (MAPE ${va.evap.mape}%)`);
+  if ((zh.two_phase_area_pct ?? 0) > 1 && va.cond) auditParts.push(`冷凝 ${va.cond.corr} (MAPE ${va.cond.mape}%)`);
+  if (((zc.two_phase_area_pct ?? 0) > 1 || (zh.two_phase_area_pct ?? 0) > 1) && va.tp_dp) auditParts.push(`两相ΔP ${va.tp_dp.corr} (MAPE ${va.tp_dp.mape}%)`);
 
   const rows = [
     ['介质与物性后端', `${res.hot_fluid_label} [${res.backend_hot}]`, `${res.cold_fluid_label} [${res.backend_cold}]`, 'NIST REFPROP / CoolProp'],
-    ['质量 / 体积流量', `${res.m_dot_hot.toFixed(4)} kg/s (${(res.m_dot_hot * 3600).toFixed(0)} kg/h)`, `${res.m_dot_cold.toFixed(4)} kg/s (${(res.m_dot_cold * 3600).toFixed(0)} kg/h)`, '进口密度换算'],
-    ['进出口温度', `${res.T_hot_in_C.toFixed(2)} → ${res.T_hot_out_C.toFixed(2)} °C`, `${res.T_cold_in_C.toFixed(2)} → ${res.T_cold_out_C.toFixed(2)} °C`, `最小夹点 ΔT = ${res.min_pinch_dT_K.toFixed(2)} K`],
-    ['进出口相态', `${res.phase_hot_in} → ${res.phase_hot_out}`, `${res.phase_cold_in} → ${res.phase_cold_out}`, `三区占比 (冷): ${(res.cold_subcooled_frac*100).toFixed(0)}% / ${(res.cold_two_phase_frac*100).toFixed(0)}% / ${(res.cold_superheated_frac*100).toFixed(0)}%`],
-    ['对流传热系数 h / Re', `${res.h_hot_avg.toFixed(0)} W/m²K (Re=${res.Re_hot_avg.toFixed(0)})`, `${res.h_cold_avg.toFixed(0)} W/m²K (Re=${res.Re_cold_avg.toFixed(0)})`, `总 U = ${res.U_avg.toFixed(0)} W/m²K (洁净 ${res.U_clean.toFixed(0)})`],
-    ['流速 / 质量流速 G', `${res.v_hot_avg.toFixed(2)} m/s (${res.G_hot.toFixed(1)} kg/m²s)`, `${res.v_cold_avg.toFixed(2)} m/s (${res.G_cold.toFixed(1)} kg/m²s)`, `角孔流速: ${res.v_port_hot.toFixed(2)} / ${res.v_port_cold.toFixed(2)} m/s`],
+    ['质量 / 体积流量', `${res.m_dot_hot_kgs.toFixed(4)} kg/s (${res.vol_hot_m3h.toFixed(2)} m³/h)`, `${res.m_dot_cold_kgs.toFixed(4)} kg/s (${res.vol_cold_m3h.toFixed(2)} m³/h)`, '进口密度换算'],
+    ['进出口温度', `${res.T_hot_in_C.toFixed(2)} → ${res.T_hot_out_C.toFixed(2)} °C`, `${res.T_cold_in_C.toFixed(2)} → ${res.T_cold_out_C.toFixed(2)} °C`, `最小夹点 ΔT = ${minPinch.toFixed(2)} K`],
+    ['进出口相态', `${res.phase_hot_in} → ${res.phase_hot_out}`, `${res.phase_cold_in} → ${res.phase_cold_out}`, `三区占比 (冷): ${(zc.subcooled_area_pct ?? 0).toFixed(0)}% / ${(zc.two_phase_area_pct ?? 0).toFixed(0)}% / ${(zc.superheated_area_pct ?? 0).toFixed(0)}%`],
+    ['对流传热系数 h / Re', `${res.h_hot_avg.toFixed(0)} W/m²K (Re=${res.Re_hot_avg.toFixed(0)})`, `${res.h_cold_avg.toFixed(0)} W/m²K (Re=${res.Re_cold_avg.toFixed(0)})`, `总 U = ${res.U_avg.toFixed(0)} W/m²K (洁净 ${(res.U_clean ?? 0).toFixed(0)})`],
+    ['流速 / 质量流速 G', `${res.v_ch_hot.toFixed(2)} m/s (${res.G_hot.toFixed(1)} kg/m²s)`, `${res.v_ch_cold.toFixed(2)} m/s (${res.G_cold.toFixed(1)} kg/m²s)`, `角孔流速: ${res.v_port_hot.toFixed(2)} / ${res.v_port_cold.toFixed(2)} m/s`],
     ['本体水力压降 (摩擦+角孔)', `${res.dp_hot.hydraulic_kPa.toFixed(2)} (${res.dp_hot.friction_kPa.toFixed(2)}+${res.dp_hot.port_kPa.toFixed(2)}) kPa`, `${res.dp_cold.hydraulic_kPa.toFixed(2)} (${res.dp_cold.friction_kPa.toFixed(2)}+${res.dp_cold.port_kPa.toFixed(2)}) kPa`, '用于校核允许压降'],
     ['含分液器与静压总压降', `${res.dp_hot.total_kPa.toFixed(2)} kPa (静压 ${res.dp_hot.gravity_kPa.toFixed(2)})`, `${res.dp_cold.total_kPa.toFixed(2)} kPa (分液 ${res.dp_cold.distributor_kPa.toFixed(1)}, 静压 ${res.dp_cold.gravity_kPa.toFixed(2)})`, '选泵 / 系统阻力口径'],
-    ['壁面剪切 / 偏流 m²', `${res.wall_shear_hot_Pa.toFixed(1)} Pa · m²=${res.maldist_m2_hot.toFixed(3)}`, `${res.wall_shear_cold_Pa.toFixed(1)} Pa · m²=${res.maldist_m2_cold.toFixed(3)}`, `多流程 F_mp=${res.F_multipass.toFixed(3)} · 端板=${res.end_plate_factor.toFixed(3)}`],
-    ['内部容积 / 充注量', `${res.volume_hot_L.toFixed(2)} L / ${res.charge_hot_kg.toFixed(3)} kg`, `${res.volume_cold_L.toFixed(2)} L / ${res.charge_cold_kg.toFixed(3)} kg`, `干重 ${res.dry_mass_kg.toFixed(1)} kg / 湿重 ${res.wet_mass_kg.toFixed(1)} kg`],
+    ['壁面剪切 / 偏流 m²', `${(mh.wall_shear_hot_Pa ?? 0).toFixed(1)} Pa · m²=${res.maldist_m2_hot.toFixed(3)}`, `${(mh.wall_shear_cold_Pa ?? 0).toFixed(1)} Pa · m²=${res.maldist_m2_cold.toFixed(3)}`, `多流程 F_mp=${res.F_multipass.toFixed(3)} · 端板=${res.end_plate_factor.toFixed(3)}`],
+    ['内部容积 / 充注量', `${res.vol_internal_hot_L.toFixed(2)} L / ${res.charge_hot_kg.toFixed(3)} kg`, `${res.vol_internal_cold_L.toFixed(2)} L / ${res.charge_cold_kg.toFixed(3)} kg`, `干重 ${res.weight_dry_kg.toFixed(1)} kg / 湿重 ${res.weight_wet_kg.toFixed(1)} kg`],
     ['公开文献实测精度基准', auditParts.slice(0, 2).join(' ; ') || '-', auditParts.slice(2).join(' ; ') || '可前往「文献实验验证」查看 Parity 图', '实测 (h, ΔP) 基准自动核算'],
   ];
 
@@ -445,7 +458,7 @@ async function loadPlates() {
       <td><b>${p.plate.name}</b></td>
       <td>${p.exchanger_type === 'brazed' ? '钎焊 BPHE' : '可拆 GPHE'}</td>
       <td class="mono">${p.plate.L_p}×${p.plate.W_p}</td>
-      <td class="mono">${p.plate.h_mm} / ${p.plate.pitch} / ${p.plate.beta}°</td>
+      <td class="mono">${p.plate.b_press} / ${p.plate.pitch} / ${p.plate.beta}°</td>
       <td class="mono">${p.De_mm}</td>
       <td class="mono">${p.A_plate_m2} m²</td>
       <td><span class="badge ${p.is_calibrated ? 'badge-teal' : 'badge-slate'}">${p.calibration_badge}</span></td>

@@ -170,9 +170,9 @@ export class PHEViewer {
       return this._colorRamp(u, 'cold');
     }
     if (this.colorMode === 'heat_flux') {
-      const qMin = Math.min(...segs.map((s) => s.q_flux_W_m2));
-      const qMax = Math.max(...segs.map((s) => s.q_flux_W_m2));
-      const u = (seg.q_flux_W_m2 - qMin) / Math.max(1e-6, qMax - qMin);
+      const qMin = Math.min(...segs.map((s) => s.q_flux_kW_m2 ?? 0));
+      const qMax = Math.max(...segs.map((s) => s.q_flux_kW_m2 ?? 0));
+      const u = ((seg.q_flux_kW_m2 ?? 0) - qMin) / Math.max(1e-6, qMax - qMin);
       return this._colorRamp(u, 'flux');
     }
     return null;
@@ -267,7 +267,7 @@ export class PHEViewer {
     const aspect = Math.max(0.28, Math.min(0.85, p.W_p / Math.max(50, p.L_p)));
     const H = 1.95;
     const W = H * aspect;
-    const baseDepth = Math.min(1.55, Math.max(0.32, (a.n_total * (p.h_mm * 1.4 + p.delta)) / Math.max(180, p.L_p) * 1.7));
+    const baseDepth = Math.min(1.55, Math.max(0.32, (a.n_total * ((p.b_press || 2.0) * 1.4 + p.delta)) / Math.max(180, p.L_p) * 1.7));
     const depth = baseDepth * (1 + this.explode * 1.45);
     const scale = Math.min(this.w, this.h) * 0.31 * this.zoom;
     const cx = this.w * 0.5;
@@ -453,8 +453,8 @@ export class PHEViewer {
       unit = '°C (冷)';
       pal = 'cold';
     } else {
-      vmin = Math.min(...segs.map((s) => s.q_flux_W_m2)) / 1000;
-      vmax = Math.max(...segs.map((s) => s.q_flux_W_m2)) / 1000;
+      vmin = Math.min(...segs.map((s) => s.q_flux_kW_m2 ?? 0));
+      vmax = Math.max(...segs.map((s) => s.q_flux_kW_m2 ?? 0));
       unit = 'kW/m²';
       pal = 'flux';
     }
@@ -485,7 +485,7 @@ export class PHEViewer {
     const nx = 18;
     const ny = 34;
     const betaRad = ((p.beta || 45) * Math.PI) / 180;
-    const amp = 0.048 * Math.min(1.6, (p.h_mm || 2.0) / 2.0);
+    const amp = 0.048 * Math.min(1.6, (p.b_press || 2.0) / 2.0);
     const freq = 14.0;
     const quads = [];
 
@@ -540,7 +540,7 @@ export class PHEViewer {
     });
 
     if (this.hudEl) {
-      this.hudEl.textContent = `单片 3D 波纹浮雕 | β=${p.beta}° | h=${p.h_mm} mm | P=${p.pitch} mm | 拖拽旋转 · 滚轮缩放`;
+      this.hudEl.textContent = `单片 3D 波纹浮雕 | β=${p.beta}° | h=${p.b_press} mm | P=${p.pitch} mm | 拖拽旋转 · 滚轮缩放`;
     }
   }
 
@@ -673,7 +673,7 @@ export class PHEViewer {
       ['有效流道 L_eff × W_eff', `${d.L_eff_mm || '-'} × ${d.W_eff_mm || '-'} mm`],
       ['角孔直径 D_port', `${p.D_port} mm`],
       ['人字波纹角 β', p.asymmetric ? `热 ${p.beta}° / 冷 ${p.beta_cold}°` : `${p.beta}°`],
-      ['波高 h / 节距 P / 板厚 δ', `${p.h_mm} / ${p.pitch} / ${p.delta} mm`],
+      ['波高 h / 节距 P / 板厚 δ', `${p.b_press} / ${p.pitch} / ${p.delta} mm`],
       ['净通道间隙 b', p.asymmetric ? `热 ${d.b_hot_mm} / 冷 ${d.b_cold_mm} mm` : `${d.b_hot_mm || '-'} mm`],
       ['当量直径 De', p.asymmetric ? `热 ${d.De_hot_mm} / 冷 ${d.De_cold_mm} mm` : `${d.De_hot_mm || '-'} mm`],
       ['面积扩展系数 Φ', `${d.Phi_hot || '-'}`],
