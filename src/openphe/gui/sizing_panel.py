@@ -58,7 +58,12 @@ class _SizingWorker(QThread):
         try:
             if self._mode == "single":
                 self.progress.emit(0, 0, "正在对当前板型进行双约束板片数寻优...")
-                cand = size_single_plate(self._project, self._req, self._engine)
+                cand = size_single_plate(
+                    self._project,
+                    self._req,
+                    self._engine,
+                    cancel_check=self.isInterruptionRequested,
+                )
                 self.finishedOk.emit([cand], self.isInterruptionRequested())
             else:
                 cands = screen_plate_library(
@@ -71,6 +76,8 @@ class _SizingWorker(QThread):
                     cancel_check=self.isInterruptionRequested,
                 )
                 self.finishedOk.emit(cands, self.isInterruptionRequested())
+        except InterruptedError:
+            self.finishedOk.emit([], True)
         except Exception as exc:
             self.failed.emit(str(exc))
 
@@ -256,6 +263,11 @@ class SizingPanel(QWidget):
 
     def shutdown_worker(self) -> None:
         if self._worker is not None and self._worker.isRunning():
+            for sig in (self._worker.progress, self._worker.finishedOk, self._worker.failed):
+                try:
+                    sig.disconnect()
+                except Exception:
+                    pass
             self._worker.requestInterruption()
             self._worker.wait(5000)
 

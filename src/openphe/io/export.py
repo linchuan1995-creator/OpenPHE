@@ -148,7 +148,13 @@ def export_result_excel(project: PHEProject, result: SimulationResult, filepath:
         ("单相关联式 (热/冷)", f"{sv.sp_corr_hot} / {sv.sp_corr_cold}", "蒸发 / 冷凝关联式", f"{sv.evap_corr} / {sv.cond_corr}", f"两相压降: {sv.tp_dp_corr}"),
         ("单相传热实验验证 (热/冷)", _fmt_val(sv.sp_corr_hot, "single_phase_htc"), "单相摩擦实验验证 (热/冷)", _fmt_val(sv.sp_corr_hot, "single_phase_dp"), f"适用范围: {get_correlation_stats(sv.sp_corr_hot, 'single_phase_htc').applicability_range}"),
         ("两相传热实验验证 (蒸/冷)", f"蒸: {_fmt_val(sv.evap_corr, 'evaporation')} | 冷: {_fmt_val(sv.cond_corr, 'condensation')}", "两相压降实验验证", _fmt_val(sv.tp_dp_corr, "two_phase_dp"), f"适用: {get_correlation_stats(sv.evap_corr, 'evaporation').applicability_range}"),
-        ("物性模式 / 实际后端", f"{sv.property_backend} ({result.backend_hot} + {result.backend_cold})", "分段数 / 收敛状态", f"N={sv.n_segments}, {'已收敛' if result.converged else '未收敛'} [{result.solver_method}] ({result.iterations} iter)", f"标定倍率 ht={sv.calib_ht_scale:.4f}, dp={sv.calib_dp_scale:.4f}"),
+        (
+            "物性模式 / 实际后端",
+            f"{sv.property_backend} ({result.backend_hot} + {result.backend_cold})",
+            "分段数 / 收敛与物性域",
+            f"N_req={sv.n_segments}, N_act={len(result.segments)}, {'已收敛' if result.converged else '未收敛'} [{result.solver_method}] ({result.iterations} iter)",
+            f"物性域: {'正常' if result.property_domain_valid else '⚠超限/回退'} | 标定倍率 ht={sv.calib_ht_scale:.4f}, dp={sv.calib_dp_scale:.4f}",
+        ),
         ("承压与设计限值", f"P_des={a.P_design_MPa:.2f} MPa, T_des={a.T_design_C:.1f}°C", "接管布置", f"{ps.nozzle_layout} 型 ({ps.label})", f"壁面黏度修正: {'启用' if sv.enable_wall_viscosity else '关闭'}"),
         ("工程适用边界说明", "本计算书基于公开文献通用关联式，用于热力/水力校核与方案初筛；正式报价建议结合实测板型标定，且不替代 ASME / GB 150 承压强度机械设计。", "", "", ""),
     ]

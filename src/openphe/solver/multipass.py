@@ -180,40 +180,68 @@ def _cell_effectiveness(ntu: float, cr: float, is_counter: bool) -> float:
     return (1.0 - e) / max(1.0 - cr * e, 1e-9)
 
 
-def solve_multipass_network_F(
+@dataclass
+class MultiPassNetworkResult:
+    """Detailed convergence and thermal-effectiveness result of multi-pass network solver."""
+
+    F_mp: float
+    T_hot_nodes: list[float]
+    T_cold_nodes: list[float]
+    eps_net: float
+    converged: bool
+    iterations: int
+    max_node_diff: float
+    q_imbalance_rel: float
+
+
+def solve_multipass_network_detailed(
     topo: MultiPassTopology,
     UA_total: float,
     C_hot: float,
     C_cold: float,
-    max_iter: int = 120,
+    max_iter: int = 300,
     tol: float = 1e-6,
-) -> tuple[float, list[float], list[float]]:
-    """Solve coupled multi-pass capacity-rate network to obtain engineering LMTD correction F_mp.
+) -> MultiPassNetworkResult:
+    """Solve coupled multi-pass capacity-rate network and invert exact LMTD/NTU factor F_mp.
 
-    For 1/1 pure counter-flow or 1/1 parallel-flow, returns ``F_mp = 1.0`` directly.
-    For multi-pass layouts (2/2, 2/1, 3/2, 4/2, etc.), solves an iterative pass-by-pass
-    effectiveness-NTU network across all ``PassBlock`` elements (accounting for local counter-flow
-    vs co-current orientation and parallel stream splitting), returning:
-    - ``F_mp``: lumped thermal-effectiveness correction factor relative to pure counter-flow
-      (bounded cleanly to ``[0.65, 1.0]``; engineering approximation for multi-pass PHEs),
-    - ``T_hot_nodes_norm``: normalized hot pass boundary temperatures from 1.0 (inlet) to T_h_out,
-    - ``T_cold_nodes_norm``: normalized cold pass boundary temperatures from 0.0 (inlet) to T_c_out.
+    For 1/1 layouts, returns ``F_mp = 1.0`` directly. For multi-pass layouts (2/2, 2/1, 3/2,
+    4/2, etc.), solves the iterative pass-by-pass effectiveness-NTU network across all
+    ``PassBlock`` elements and inverts ``F_mp = NTU_eq / NTU_tot`` against the actual reference
+    1D flow arrangement (counter-flow or parallel-flow) WITHOUT any artificial empirical floor.
     """
     nh = topo.n_pass_hot
     nc = topo.n_pass_cold
     if (nh == 1 and nc == 1) or not topo.blocks:
-        return 1.0, [1.0, 0.0], [0.0, 1.0]
+        return MultiPassNetworkResult(
+            F_mp=1.0,
+            T_hot_nodes=[1.0, 0.0],
+            T_cold_nodes=[0.0, 1.0],
+            eps_net=0.0,
+            converged=True,
+            iterations=0,
+            max_node_diff=0.0,
+            q_imbalance_rel=0.0,
+        )
 
     Ch = max(float(C_hot), 1e-3)
     Cc = max(float(C_cold), 1e-3)
     C_min = min(Ch, Cc)
     C_max = max(Ch, Cc)
     Cr_tot = C_min / C_max
-    NTU_tot = max(1e-4, float(UA_total) / C_min)
+    NTU_tot = max(1e-6, float(UA_total) / C_min)
 
     tot_plates = sum(b.n_plates for b in topo.blocks)
     if tot_plates <= 0:
-        return 1.0, [1.0, 0.0], [0.0, 1.0]
+        return MultiPassNetworkResult(
+            F_mp=1.0,
+            T_hot_nodes=[1.0, 0.0],
+            T_cold_nodes=[0.0, 1.0],
+            eps_net=0.0,
+            converged=True,
+            iterations=0,
+            max_node_diff=0.0,
+            q_imbalance_rel=0.0,
+        )
 
     # Pre-group blocks per hot pass and cold pass to compute parallel flow splits
     h_plates = [0] * nh
@@ -223,14 +251,23 @@ def solve_multipass_network_F(
         c_plates[b.cold_pass] += b.n_plates
 
     # Normalized inlet temperatures: Th_in = 1.0, Tc_in = 0.0
-    Th_node = [1.0 - i / nh for i in range(nh + 1)]
-    Tc_node = [j / nc for j in range(nc + 1)]
+    if Ch >= 1e3 * Cc:
+        Th_node = [1.0] * (nh + 1)
+    else:
+        Th_node = [1.0 - i / nh for i in range(nh + 1)]
+    if Cc >= 1e3 * Ch:
+        Tc_node = [0.0] * (nc + 1)
+    else:
+        Tc_node = [j / nc for j in range(nc + 1)]
     Th_node[0] = 1.0
     Tc_node[0] = 0.0
 
     # Iterative Gauss-Seidel relaxation across all pass-to-pass blocks
-    for _ in range(max_iter):
-        # Accumulate outlet enthalpy * C for each hot pass & cold pass
+    max_diff = 0.0
+    iters = 0
+    net_converged = False
+    for it in range(1, max(1, int(max_iter)) + 1):
+        iters = it
         h_out_num = [0.0] * nh
         h_out_den = [0.0] * nh
         c_out_num = [0.0] * nc
@@ -239,7 +276,6 @@ def solve_multipass_network_F(
         for b in topo.blocks:
             frac_ua = b.n_plates / tot_plates
             UA_b = UA_total * frac_ua
-            # Flow split proportionally to active thermal plates served by this block
             Ch_b = Ch * (b.n_plates / max(h_plates[b.hot_pass], 1))
             Cc_b = Cc * (b.n_plates / max(c_plates[b.cold_pass], 1))
             Cmin_b = min(Ch_b, Cc_b)
@@ -271,26 +307,68 @@ def solve_multipass_network_F(
             max_diff = max(max_diff, abs(new_t - Tc_node[q + 1]))
             Tc_node[q + 1] = new_t
 
-        if max_diff < tol:
+        q_h_it = Ch * (1.0 - Th_node[-1])
+        q_c_it = Cc * (Tc_node[-1] - 0.0)
+        q_mid_it = 0.5 * (abs(q_h_it) + abs(q_c_it))
+        q_imb_it = abs(q_h_it - q_c_it) / max(q_mid_it, 1e-9)
+        if max_diff < tol and q_imb_it < 1e-5:
+            net_converged = True
             break
 
-    # Overall effectiveness achieved by the multi-pass network
-    Q_net = 0.5 * (Ch * (1.0 - Th_node[-1]) + Cc * (Tc_node[-1] - 0.0))
-    eps_net = max(1e-6, min(0.9999, Q_net / max(C_min, 1e-9)))
-    eps_cf = _cell_effectiveness(NTU_tot, Cr_tot, is_counter=True)
+    # Overall effectiveness and energy balance achieved by the multi-pass network
+    Q_h_net = Ch * (1.0 - Th_node[-1])
+    Q_c_net = Cc * (Tc_node[-1] - 0.0)
+    Q_net = 0.5 * (Q_h_net + Q_c_net)
+    q_imbalance_rel = abs(Q_h_net - Q_c_net) / max(abs(Q_net), 1e-9)
+    eps_net = max(1e-8, min(0.999999, Q_net / max(C_min, 1e-9)))
 
-    if eps_net >= eps_cf * 0.9995:
-        return 1.0, Th_node, Tc_node
-
-    # Invert pure counter-flow epsilon(NTU_eq, Cr) = eps_net to obtain lumped F_mp = NTU_eq / NTU_tot
-    if abs(1.0 - Cr_tot) < 1e-4:
-        ntu_eq = eps_net / max(1.0 - eps_net, 1e-6)
+    is_ref_counter = (topo.arrangement != "parallel")
+    if is_ref_counter:
+        eps_cf = _cell_effectiveness(NTU_tot, Cr_tot, is_counter=True)
+        if eps_net >= eps_cf * 0.99999:
+            F_mp = 1.0
+        else:
+            # Invert pure counter-flow epsilon(NTU_eq, Cr) = eps_net -> F_mp = NTU_eq / NTU_tot
+            if abs(1.0 - Cr_tot) < 1e-4:
+                ntu_eq = eps_net / max(1.0 - eps_net, 1e-9)
+            else:
+                ratio = (1.0 - eps_net * Cr_tot) / max(1.0 - eps_net, 1e-9)
+                ntu_eq = math.log(max(ratio, 1.0 + 1e-12)) / (1.0 - Cr_tot)
+            F_mp = max(1e-4, min(1.0, ntu_eq / max(NTU_tot, 1e-9)))
     else:
-        ratio = (1.0 - eps_net * Cr_tot) / max(1.0 - eps_net, 1e-6)
-        ntu_eq = math.log(max(ratio, 1.0 + 1e-6)) / (1.0 - Cr_tot)
+        # Parallel-flow reference: eps_par(NTU_eq, Cr) = (1 - exp(-NTU_eq*(1+Cr))) / (1+Cr)
+        eps_par_lim = 1.0 / (1.0 + Cr_tot)
+        if eps_net >= eps_par_lim * 0.9995:
+            # Multi-pass network outperforms pure parallel-flow thermodynamic asymptote
+            F_mp = 1.0
+            net_converged = False
+        else:
+            ntu_eq = -math.log(max(1.0 - eps_net * (1.0 + Cr_tot), 1e-9)) / (1.0 + Cr_tot)
+            F_mp = max(1e-4, min(2.0, ntu_eq / max(NTU_tot, 1e-9)))
 
-    F_mp = max(0.65, min(1.0, ntu_eq / max(NTU_tot, 1e-6)))
-    return F_mp, Th_node, Tc_node
+    return MultiPassNetworkResult(
+        F_mp=F_mp,
+        T_hot_nodes=Th_node,
+        T_cold_nodes=Tc_node,
+        eps_net=eps_net,
+        converged=net_converged and (q_imbalance_rel < 1e-3),
+        iterations=iters,
+        max_node_diff=max_diff,
+        q_imbalance_rel=q_imbalance_rel,
+    )
+
+
+def solve_multipass_network_F(
+    topo: MultiPassTopology,
+    UA_total: float,
+    C_hot: float,
+    C_cold: float,
+    max_iter: int = 300,
+    tol: float = 1e-6,
+) -> tuple[float, list[float], list[float]]:
+    """Solve coupled multi-pass capacity-rate network to obtain exact NTU/LMTD factor F_mp."""
+    res = solve_multipass_network_detailed(topo, UA_total, C_hot, C_cold, max_iter=max_iter, tol=tol)
+    return res.F_mp, res.T_hot_nodes, res.T_cold_nodes
 
 
 def end_plate_correction_factor(n_thermal_plates: int, ntu_est: float = 1.5) -> float:

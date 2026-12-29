@@ -1085,6 +1085,180 @@ class TestPySide6HeadlessGUI(unittest.TestCase):
         self.assertFalse(cand_bad.feasible)
         self.assertIn("几何干涉", cand_bad.status)
 
+    def test_audit_batch3_physics_and_hardening(self) -> None:
+        """Regression checks for audit findings #01, #12, #13, #14, #18, #19, #20, #21, #23, #24, #25, #26."""
+        import threading
+        from openphe.correlations.single_phase import _eval_sp_single_angle, eval_single_phase
+        from openphe.models.assembly import PassConfig
+        from openphe.solver.multipass import (
+            _cell_effectiveness,
+            build_multipass_topology,
+            solve_multipass_network_detailed,
+        )
+        from openphe.solver.pressure_drop import port_pressure_drop_Pa
+
+        eng = PropertyEngine("coolprop")
+
+        # #01: Multipass F_mp without artificial 0.65 floor & exact arrangement inversion
+        topo_21 = build_multipass_topology(20, 20, 2, 1, arrangement="counter")
+        mp_21 = solve_multipass_network_detailed(
+            topo_21, UA_total=10000.0, C_hot=1000.0, C_cold=1000.0,
+        )
+        self.assertTrue(mp_21.converged)
+        self.assertLess(mp_21.F_mp, 0.30)
+        self.assertAlmostEqual(mp_21.F_mp, 0.2074, delta=0.02)
+        eps_check = _cell_effectiveness(10.0 * mp_21.F_mp, 1.0, True)
+        self.assertAlmostEqual(eps_check, mp_21.eps_net, delta=1e-3)
+
+        mp_pc = solve_multipass_network_detailed(
+            topo_21, UA_total=5000.0, C_hot=1000.0, C_cold=1e9,
+        )
+        self.assertTrue(mp_pc.converged)
+        self.assertAlmostEqual(_cell_effectiveness(5.0 * mp_pc.F_mp, 1e-6, True), mp_pc.eps_net, delta=1e-3)
+
+        # #12: H/M/L thermal mixing equal-dP flow split convergence
+        p_mix = PlateGeometry(
+            L_p=500.0, W_p=200.0, b_press=2.0, pitch=7.0, beta=45.0,
+            thermal_mixing=True, beta_H=60.0, beta_L=30.0, frac_H=0.5, frac_M=0.0, frac_L=0.5,
+        )
+        sv_mix = make_template_project("glycol_chiller").solver
+        st_w = eng.state_TP("Water", 25.0, 200.0)
+        G_200 = 200.0 * st_w.mu / (p_mix.hot_channel.De_mm * 1e-3)
+        ev_mix = eval_single_phase("Martin1996", p_mix, st_w, G_200, sv_mix)
+        self.assertGreater(ev_mix.Nu, 0.0)
+        self.assertGreater(ev_mix.f_darcy, 0.0)
+        # Verify mixed friction lies strictly between pure-L and pure-H at same Re
+        _, f_H = _eval_sp_single_angle("Martin1996", ev_mix.Re, st_w.Pr, 60.0, p_mix.Phi, 1.0, sv_mix)
+        _, f_L = _eval_sp_single_angle("Martin1996", ev_mix.Re, st_w.Pr, 30.0, p_mix.Phi, 1.0, sv_mix)
+        self.assertLess(f_L, ev_mix.f_darcy)
+        self.assertLess(ev_mix.f_darcy, f_H)
+
+        # #13: 2/2 vertical multipass gravity cancellation & uneven pass channels [2, 1]
+        p_22 = make_template_project("glycol_chiller")
+        p_22.assembly.orientation = "vertical"
+        p_22.passes = PassConfig(2, 2, "counter")
+        r_22 = solve_project(p_22, eng)
+        self.assertTrue(r_22.converged)
+        self.assertLess(abs(r_22.dp_hot.gravity_kPa), 0.3)
+        self.assertLess(abs(r_22.dp_cold.gravity_kPa), 0.3)
+
+        p_uneven = make_template_project("glycol_chiller")
+        p_uneven.assembly.n_total = 7  # 3 hot channels -> [2, 1] across 2 passes
+        p_uneven.passes = PassConfig(2, 1, "counter")
+        r_uneven = solve_project(p_uneven, eng)
+        self.assertTrue(r_uneven.converged)
+        p_even = copy.deepcopy(p_uneven)
+        p_even.assembly.n_total = 9  # 4 hot channels -> [2, 2] across 2 passes
+        r_even = solve_project(p_even, eng)
+        self.assertTrue(r_even.converged)
+        # [2, 1] has 1 narrow channel in pass 2 (~4x local dP vs pass 1), so friction > 1.8x of [2, 2]
+        self.assertGreater(r_uneven.dp_hot.friction_kPa, r_even.dp_hot.friction_kPa * 1.8)
+
+        # #14 & #18: Split-density port dP, parallel BVP independent G* residual, reversed streams
+        p_port = PlateGeometry(D_port=30.0)
+        dp_split, _ = port_pressure_drop_Pa(0.5, 1000.0, 50.0, p_port, n_pass=1, side="hot")
+        dp_avg_old = 1.5 * (0.5 / p_port.hot_channel.A_port_m2) ** 2 / (2.0 * 525.0)
+        self.assertGreater(dp_split, dp_avg_old * 5.0)
+
+        p_par = make_template_project("glycol_chiller")
+        p_par.passes = PassConfig(1, 1, "parallel")
+        p_par.solver.solver_method = "bvp"
+        p_par.solver.n_segments = 24
+        r_par = solve_project(p_par, eng)
+        self.assertTrue(r_par.converged)
+        self.assertLess(r_par.cell_residual_pct, 2.0)
+
+        p_rev = make_template_project("glycol_chiller")
+        p_rev.operating.hot.T_in_C = 5.0
+        p_rev.operating.cold.T_in_C = 35.0
+        r_rev = solve_project(p_rev, eng)
+        self.assertFalse(r_rev.converged)
+
+        # #19 & #20: Part-load <=0% rejection & 100% full-seg fidelity; calibration distinct-flow guard
+        base = make_template_project("glycol_chiller")
+        with self.assertRaises(ValueError):
+            run_part_load_matrix(base, (0.0, 100.0), engine=eng)
+        pl_100 = run_part_load_matrix(base, (100.0,), engine=eng)[0]
+        r_design = solve_project(base, eng)
+        self.assertAlmostEqual(pl_100.Q_kW, r_design.Q_total_kW, delta=0.05)
+
+        dup_pts = [
+            CalibrationPoint("D1", 10.0, "m³/h", 10.0, "m³/h", 35.0, 5.0, 150.0, 10.0, 12.0),
+            CalibrationPoint("D2", 10.0, "m³/h", 10.0, "m³/h", 35.0, 5.0, 151.0, 10.1, 12.1),
+        ]
+        cal_dup = run_calibration(base, dup_pts, eng, fit_mode="power_law")
+        self.assertFalse(cal_dup.success)
+
+        # #21 & #23: Zeotropic glide basis, incompressible sat rejection, thread-local warnings, LRU bound
+        p_bub = eng.saturation_pressure_at_T("R407C", 5.0, basis="bubble")
+        p_mid = eng.saturation_pressure_at_T("R407C", 5.0, basis="midpoint")
+        p_dew = eng.saturation_pressure_at_T("R407C", 5.0, basis="dew")
+        self.assertLess(p_dew, p_mid)
+        self.assertLess(p_mid, p_bub)
+        with self.assertRaises(ValueError):
+            eng.saturation_pressure_at_T("INCOMP::MPG-35%", 5.0)
+
+        # Thread-local fallback warning isolation
+        eng_tl = PropertyEngine("coolprop")
+        w_t1: list[str] = []
+        w_t2: list[str] = []
+
+        def _t1() -> None:
+            eng_tl.consume_fallback_warnings()
+            eng_tl._record_fallback("T1_FLUID", "TP", RuntimeError("t1_note"))
+            w_t1.extend(eng_tl.consume_fallback_warnings())
+
+        def _t2() -> None:
+            w_t2.extend(eng_tl.consume_fallback_warnings())
+
+        th1 = threading.Thread(target=_t1)
+        th2 = threading.Thread(target=_t2)
+        th1.start()
+        th2.start()
+        th1.join()
+        th2.join()
+        self.assertEqual(len(w_t1), 1)
+        self.assertEqual(len(w_t2), 0)
+
+        # #24: Concurrent cross-instance PlateLibrary writes preserve both entries
+        with tempfile.TemporaryDirectory() as td:
+            lib_path = Path(td) / "concurrent_lib.json"
+            lib_a = PlateLibrary(lib_path)
+            lib_b = PlateLibrary(lib_path)
+            lib_a.upsert(PlateLibraryEntry(plate=PlateGeometry(name="Concurrent-A"), exchanger_type="brazed"))
+            lib_b.upsert(PlateLibraryEntry(plate=PlateGeometry(name="Concurrent-B"), exchanger_type="brazed"))
+            lib_c = PlateLibrary(lib_path)
+            names = {e.plate.name for e in lib_c.entries}
+            self.assertIn("Concurrent-A", names)
+            self.assertIn("Concurrent-B", names)
+
+        # #26: Cooperative cancel_check raises InterruptedError
+        with self.assertRaises(InterruptedError):
+            solve_project(base, eng, cancel_check=lambda: True)
+
+        # #25/#26: MainWindow failed solve clears stale result snapshot
+        from PySide6.QtWidgets import QApplication, QMessageBox
+        from openphe.gui.main_window import MainWindow
+
+        app = QApplication.instance() or QApplication([])
+        win = MainWindow()
+        try:
+            win.run_simulation_sync()
+            self.assertIsNotNone(win._last_result)
+            self.assertIsNotNone(win._last_snapshot_project)
+            # Simulate failed solve via direct handler with monkeypatched QMessageBox
+            orig_crit = QMessageBox.critical
+            QMessageBox.critical = staticmethod(lambda *args, **kwargs: QMessageBox.StandardButton.Ok)
+            try:
+                win._on_solve_failed(win._solve_seq, "forced test error")
+            finally:
+                QMessageBox.critical = orig_crit
+            self.assertIsNone(win._last_result)
+            self.assertIsNone(win._last_snapshot_project)
+        finally:
+            win.close()
+            app.processEvents()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

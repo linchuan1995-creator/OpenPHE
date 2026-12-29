@@ -6,7 +6,7 @@ import copy
 import csv
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
 
 from ..models.project import PHEProject
 from ..properties.backend import PropertyEngine
@@ -39,29 +39,43 @@ def run_part_load_matrix(
     load_percents: tuple[float, ...] = (25.0, 50.0, 75.0, 100.0),
     control_mode: str = "both_variable",    # "both_variable" | "cold_variable" | "hot_variable"
     engine: Optional[PropertyEngine] = None,
+    cancel_check: Optional[Callable[[], bool]] = None,
 ) -> list[PartLoadPoint]:
-    """Evaluate exchanger performance across part-load operating points (IPLV matrix)."""
+    """Evaluate exchanger performance across part-load flow-ratio operating points (IPLV matrix).
+
+    Note: ``load_percents`` scales mass flow rates (and distributor dP quadratically) relative to
+    the base operating point. Non-positive percentages (<= 0%) are rejected instead of being
+    silently clamped to 5%, and 100% reuses ``base_project.solver.n_segments`` verbatim so it
+    matches the design-point calculation identically.
+    """
     eng = engine or PropertyEngine(
         mode=base_project.solver.property_backend,
         refprop_path=base_project.solver.refprop_path,
     )
     out: list[PartLoadPoint] = []
     for pct in load_percents:
-        frac = max(0.05, min(1.50, float(pct) / 100.0))
+        if cancel_check is not None and cancel_check():
+            raise InterruptedError("计算已取消")
+        pct_val = float(pct)
+        if pct_val <= 0.0 or pct_val > 150.0:
+            raise ValueError(f"部分负荷流量比例必须在 (0%, 150%] 范围内（当前 {pct_val:.1f}%；0% 停机工况不可按 5% 替代）")
+        frac = pct_val / 100.0
         proj = copy.deepcopy(base_project)
-        proj.solver.n_segments = min(24, max(16, proj.solver.n_segments))
+        # Preserve exact base discretization at 100% design point; use moderate grid for part-load sweep
+        if abs(pct_val - 100.0) > 1e-6:
+            proj.solver.n_segments = min(24, max(16, proj.solver.n_segments))
         if control_mode in ("both_variable", "hot_variable"):
-            proj.operating.hot.flow_value = max(1e-4, proj.operating.hot.flow_value * frac)
+            proj.operating.hot.flow_value = max(1e-5, proj.operating.hot.flow_value * frac)
             proj.operating.hot.dP_distributor_kPa *= frac * frac
         if control_mode in ("both_variable", "cold_variable"):
-            proj.operating.cold.flow_value = max(1e-4, proj.operating.cold.flow_value * frac)
+            proj.operating.cold.flow_value = max(1e-5, proj.operating.cold.flow_value * frac)
             proj.operating.cold.dP_distributor_kPa *= frac * frac
 
-        res = solve_project(proj, eng)
+        res = solve_project(proj, eng, cancel_check=cancel_check)
         margins = [m for m in (res.freeze_margin_hot_K, res.freeze_margin_cold_K) if m is not None]
         min_frz = min(margins) if margins else None
         out.append(PartLoadPoint(
-            load_pct=float(pct),
+            load_pct=pct_val,
             Q_kW=res.Q_total_kW,
             U_avg=res.U_avg,
             U_clean=res.U_clean,

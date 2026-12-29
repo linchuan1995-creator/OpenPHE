@@ -289,23 +289,40 @@ def eval_single_phase(
         if bH < bL:
             bH, bL = bL, bH
         bM = 0.5 * (bH + bL)
-        angles = [(fh, bH), (fm, bM), (fl, bL)]
-        # Parallel channels share equal dP -> channel velocity scales as 1/sqrt(f_i)
-        raw_evals = []
-        inv_sqrt_sum = 0.0
-        for frac, b_deg in angles:
-            if frac <= 1e-6:
-                continue
-            nu_i, f_i = _eval_sp_single_angle(name, Re, Pr, b_deg, cg.Phi, visc_ratio, settings, cg.b_mm, cg.pitch)
-            raw_evals.append((frac, b_deg, nu_i, f_i))
-            inv_sqrt_sum += frac / math.sqrt(max(f_i, 0.01))
-        # Equivalent parallel friction factor: 1/sqrt(f_eq) = sum(frac_i / sqrt(f_i))
-        f_d = 1.0 / max(inv_sqrt_sum * inv_sqrt_sum, 1e-6)
-        Nu = 0.0
-        for frac, b_deg, _nu0, f_i in raw_evals:
-            v_ratio = math.sqrt(f_d / max(f_i, 0.01))
-            nu_adj, _ = _eval_sp_single_angle(name, max(Re * v_ratio, 1.0), Pr, b_deg, cg.Phi, visc_ratio, settings, cg.b_mm, cg.pitch)
-            Nu += frac * nu_adj
+        active = [(frac, b_deg) for frac, b_deg in ((fh, bH), (fm, bM), (fl, bL)) if frac > 1e-6]
+        if len(active) <= 1:
+            b_only = active[0][1] if active else cg.beta
+            Nu, f_d = _eval_sp_single_angle(name, Re, Pr, b_only, cg.Phi, visc_ratio, settings, cg.b_mm, cg.pitch)
+        else:
+            # Iteratively solve exact equal-dP parallel channel flow split:
+            #   sum(frac_i * w_i) = 1   and   f_i(Re * w_i) * w_i^2 = f_eq  (for all i)
+            w_list = [1.0] * len(active)
+            nu_list = [3.66] * len(active)
+            f_list = [1.0] * len(active)
+            f_d = 1.0
+            for _it in range(16):
+                inv_sqrt_sum = 0.0
+                for idx, (frac, b_deg) in enumerate(active):
+                    re_i = max(Re * w_list[idx], 1.0)
+                    nu_i, f_i = _eval_sp_single_angle(name, re_i, Pr, b_deg, cg.Phi, visc_ratio, settings, cg.b_mm, cg.pitch)
+                    nu_list[idx] = nu_i
+                    f_list[idx] = max(f_i, 0.01)
+                    inv_sqrt_sum += frac / math.sqrt(f_list[idx])
+                f_eq = 1.0 / max(inv_sqrt_sum * inv_sqrt_sum, 1e-8)
+                dp_vals = [f_list[idx] * w_list[idx] * w_list[idx] for idx in range(len(active))]
+                dp_min = max(min(dp_vals), 1e-12)
+                dp_max = max(dp_vals)
+                if _it > 0 and (dp_max - dp_min) / dp_min < 1e-4:
+                    f_d = sum(active[idx][0] * dp_vals[idx] for idx in range(len(active)))
+                    break
+                w_new = [
+                    0.7 * math.sqrt(f_eq / f_list[idx]) + 0.3 * w_list[idx]
+                    for idx in range(len(active))
+                ]
+                w_mean = max(sum(active[idx][0] * w_new[idx] for idx in range(len(active))), 1e-9)
+                w_list = [w / w_mean for w in w_new]
+                f_d = sum(active[idx][0] * f_list[idx] * w_list[idx] * w_list[idx] for idx in range(len(active)))
+            Nu = sum(active[idx][0] * nu_list[idx] for idx in range(len(active)))
     else:
         Nu, f_d = _eval_sp_single_angle(name, Re, Pr, cg.beta, cg.Phi, visc_ratio, settings, cg.b_mm, cg.pitch)
 

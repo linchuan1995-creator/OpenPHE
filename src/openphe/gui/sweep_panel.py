@@ -85,8 +85,11 @@ class _SweepWorker(QThread):
                 proj.operating.cold.fluid_id = build_solution_id(sk, v)
                 proj.operating.cold.concentration_pct = v
             try:
-                r = solve_project(proj, self._eng)
+                r = solve_project(proj, self._eng, cancel_check=self.isInterruptionRequested)
                 rows.append((v, r.Q_total_kW, r.U_avg, r.T_hot_out_C, r.T_cold_out_C, r.dp_hot.hydraulic_kPa, r.dp_cold.hydraulic_kPa, r.converged))
+            except InterruptedError:
+                self.finishedOk.emit(rows, True)
+                return
             except Exception as exc:
                 self.failed.emit(f"参数值 {v:.2f} 计算失败: {exc}")
                 return
@@ -96,6 +99,7 @@ class _SweepWorker(QThread):
 class _PartLoadWorker(QThread):
     finishedOk = Signal(list)
     failed = Signal(str)
+    cancelled = Signal()
 
     def __init__(self, base: PHEProject, eng: PropertyEngine, ctrl: str) -> None:
         super().__init__()
@@ -105,8 +109,16 @@ class _PartLoadWorker(QThread):
 
     def run(self) -> None:
         try:
-            pts = run_part_load_matrix(self._base, (25.0, 50.0, 75.0, 100.0), control_mode=self._ctrl, engine=self._eng)
+            pts = run_part_load_matrix(
+                self._base,
+                (25.0, 50.0, 75.0, 100.0),
+                control_mode=self._ctrl,
+                engine=self._eng,
+                cancel_check=self.isInterruptionRequested,
+            )
             self.finishedOk.emit(pts)
+        except InterruptedError:
+            self.cancelled.emit()
         except Exception as exc:
             self.failed.emit(str(exc))
 
@@ -284,6 +296,13 @@ class SweepPanel(QWidget):
     def shutdown_worker(self) -> None:
         for w in (self._sweep_worker, self._pl_worker):
             if w is not None and w.isRunning():
+                for attr in ("progress", "finishedOk", "failed", "cancelled"):
+                    sig = getattr(w, attr, None)
+                    if sig is not None:
+                        try:
+                            sig.disconnect()
+                        except Exception:
+                            pass
                 w.requestInterruption()
                 w.wait(5000)
 
@@ -417,6 +436,7 @@ class SweepPanel(QWidget):
         self._pl_worker = _PartLoadWorker(base, eng, ctrl)
         self._pl_worker.finishedOk.connect(self._on_partload_done)
         self._pl_worker.failed.connect(self._on_partload_failed)
+        self._pl_worker.cancelled.connect(self._on_partload_cancelled)
         self._pl_worker.start()
 
     def _on_partload_done(self, pts: list[PartLoadPoint]) -> None:
@@ -428,6 +448,10 @@ class SweepPanel(QWidget):
         self.btn_pl.setEnabled(True)
         self.pbar_pl.setVisible(False)
         QMessageBox.warning(self, "部分负荷计算失败", err)
+
+    def _on_partload_cancelled(self) -> None:
+        self.btn_pl.setEnabled(True)
+        self.pbar_pl.setVisible(False)
 
     def _run_partload(self) -> None:
         """Synchronous part-load matrix (used by automated tests / scripting)."""

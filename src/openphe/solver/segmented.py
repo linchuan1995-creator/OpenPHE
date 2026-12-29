@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass, field
-from typing import Optional
+from typing import Callable, Optional
 
 import numpy as np
 from scipy.optimize import brentq
@@ -43,7 +43,7 @@ from .multipass import (
     analyze_bassiouny_martin_maldistribution,
     build_multipass_topology,
     end_plate_correction_factor,
-    solve_multipass_network_F,
+    solve_multipass_network_detailed,
 )
 from .pressure_drop import (
     PressureDropBreakdown,
@@ -339,7 +339,11 @@ def _effective_inv_C(
     return 1.0 / max(m_dot * max(state.cp, 200.0), 1e-3)
 
 
-def solve_project(project: PHEProject, engine: Optional[PropertyEngine] = None) -> SimulationResult:
+def solve_project(
+    project: PHEProject,
+    engine: Optional[PropertyEngine] = None,
+    cancel_check: Optional[Callable[[], bool]] = None,
+) -> SimulationResult:
     """Solve the complete 1D segmented thermal-hydraulic problem for ``project``."""
     settings = project.solver
     eng = engine or PropertyEngine(mode=settings.property_backend, refprop_path=settings.refprop_path)
@@ -347,6 +351,10 @@ def solve_project(project: PHEProject, engine: Optional[PropertyEngine] = None) 
     asm = project.assembly
     passes = project.passes
     op = project.operating
+
+    def _check_cancel() -> None:
+        if cancel_check is not None and cancel_check():
+            raise InterruptedError("计算已取消")
 
     warnings: list[str] = list(plate.validate())
     if eng.refprop_error and settings.property_backend != "coolprop":
@@ -363,7 +371,7 @@ def solve_project(project: PHEProject, engine: Optional[PropertyEngine] = None) 
     m_h = max(1e-5, unit_to_kgs(op.hot.flow_value, op.hot.flow_unit, st_h_in.rho))
     m_c = max(1e-5, unit_to_kgs(op.cold.flow_value, op.cold.flow_unit, st_c_in.rho))
 
-    # Channel distribution & mass fluxes (enforce n_pass <= n_channels on both sides)
+    # Channel distribution & per-pass mass fluxes (enforce n_pass <= n_channels on both sides)
     n_pass_h_eff = max(1, min(int(passes.n_pass_hot), asm.n_channels_hot))
     n_pass_c_eff = max(1, min(int(passes.n_pass_cold), asm.n_channels_cold))
     if passes.n_pass_hot > asm.n_channels_hot:
@@ -386,6 +394,20 @@ def solve_project(project: PHEProject, engine: Optional[PropertyEngine] = None) 
     L_eff_m = plate.L_eff_mm * 1e-3
     dz_h = (n_pass_h_eff * L_eff_m) / N
     dz_c = (n_pass_c_eff * L_eff_m) / N
+    is_counter = passes.arrangement != "parallel"
+
+    # Per-segment pass index, exact per-pass mass flux G_p, and alternating vertical elevation sign
+    h_pass_of_seg = [min(n_pass_h_eff - 1, int(i * n_pass_h_eff / N)) for i in range(N)]
+    c_pass_of_seg = [
+        min(n_pass_c_eff - 1, int((((N - 1 - i) if is_counter else i) * n_pass_c_eff) / N))
+        for i in range(N)
+    ]
+    G_h_seg = [m_h / (max(1, ch_h_list[p]) * A_ch_h) for p in h_pass_of_seg]
+    G_c_seg = [m_c / (max(1, ch_c_list[p]) * A_ch_c) for p in c_pass_of_seg]
+    s_h0 = 1.0 if asm.hot_flow_dir == "up" else -1.0
+    s_c0 = 1.0 if asm.cold_flow_dir == "up" else -1.0
+    s_h_seg = [s_h0 * (1.0 if (p % 2 == 0) else -1.0) for p in h_pass_of_seg]
+    s_c_seg = [s_c0 * (1.0 if (p % 2 == 0) else -1.0) for p in c_pass_of_seg]
 
     R_wall = (plate.delta * 1e-3) / max(plate.k_wall, 1.0)
     R_fixed = R_wall + max(0.0, op.hot.R_fouling) + max(0.0, op.cold.R_fouling)
@@ -403,15 +425,19 @@ def solve_project(project: PHEProject, engine: Optional[PropertyEngine] = None) 
     C_h_init = max(m_h * max(st_h_in.cp, 500.0), 10.0)
     C_c_init = max(m_c * max(st_c_in.cp, 500.0), 10.0)
     UA_init = 2500.0 * A_total
-    F_mp, th_nodes_norm, tc_nodes_norm = solve_multipass_network_F(mp_topo, UA_init, C_h_init, C_c_init)
+    mp_res = solve_multipass_network_detailed(mp_topo, UA_init, C_h_init, C_c_init)
+    F_mp, th_nodes_norm, tc_nodes_norm = mp_res.F_mp, mp_res.T_hot_nodes, mp_res.T_cold_nodes
     end_plate_fac = end_plate_correction_factor(asm.n_thermal_plates, UA_init / max(min(C_h_init, C_c_init), 10.0))
     eta_maldist_active = 1.0
     F_eff_active = F_mp * end_plate_fac * eta_maldist_active
 
     sat_cache: dict[tuple[str, float], Optional[SaturationState]] = {}
 
-    if st_h_in.T_C <= st_c_in.T_C + 0.05:
-        warnings.append(f"热侧进口温度 ({st_h_in.T_C:.2f}°C) 未高于冷侧进口温度 ({st_c_in.T_C:.2f}°C)，无法正向换热")
+    streams_reversed = st_h_in.T_C < st_c_in.T_C - 0.05
+    if streams_reversed:
+        warnings.append(f"冷热侧进口温度标反：热侧进口 ({st_h_in.T_C:.2f}°C) 低于冷侧进口 ({st_c_in.T_C:.2f}°C)，无法正向换热")
+    elif st_h_in.T_C <= st_c_in.T_C + 0.05:
+        warnings.append(f"热侧进口温度 ({st_h_in.T_C:.2f}°C) 与冷侧进口温度 ({st_c_in.T_C:.2f}°C) 温差为零，无有效换热驱动力")
 
     # Helper: march along z=0..L for a given counter-flow trial Q (or parallel-flow)
     def march_profile(
@@ -446,12 +472,14 @@ def solve_project(project: PHEProject, engine: Optional[PropertyEngine] = None) 
         for i in range(N):
             Ph_i = P_h_prof[i]
             Pc_i = P_c_prof[i]
+            Gh_i = G_h_seg[i]
+            Gc_i = G_c_seg[i]
 
             dT_start = st_h_cur.T_C - st_c_cur.T_C
             if dT_start <= 1e-5:
                 q_seg = 0.0
-                h_h, dph_i, Re_h = _local_htc_and_dp("hot", op.hot, st_h_cur, G_h, dz_h, 1000.0, project, eng, sat_cache)
-                h_c, dpc_i, Re_c = _local_htc_and_dp("cold", op.cold, st_c_cur, G_c, dz_c, 1000.0, project, eng, sat_cache)
+                h_h, dph_i, Re_h = _local_htc_and_dp("hot", op.hot, st_h_cur, Gh_i, dz_h, 1000.0, project, eng, sat_cache)
+                h_c, dpc_i, Re_c = _local_htc_and_dp("cold", op.cold, st_c_cur, Gc_i, dz_c, 1000.0, project, eng, sat_cache)
                 U_i = F_eff_active / (1.0 / max(h_h, 1.0) + R_fixed + 1.0 / max(h_c, 1.0))
                 st_h_mid, st_c_mid = st_h_cur, st_c_cur
                 st_h_next, st_c_next = st_h_cur, st_c_cur
@@ -470,8 +498,8 @@ def solve_project(project: PHEProject, engine: Optional[PropertyEngine] = None) 
 
                 T_w_est = 0.5 * (st_h_cur.T_C + st_c_cur.T_C)
                 for _sub in range(n_sub):
-                    h_h, dph_i, Re_h = _local_htc_and_dp("hot", op.hot, st_h_mid, G_h, dz_h, q_flux_prev, project, eng, sat_cache, T_wall_est=T_w_est)
-                    h_c, dpc_i, Re_c = _local_htc_and_dp("cold", op.cold, st_c_mid, G_c, dz_c, q_flux_prev, project, eng, sat_cache, T_wall_est=T_w_est)
+                    h_h, dph_i, Re_h = _local_htc_and_dp("hot", op.hot, st_h_mid, Gh_i, dz_h, q_flux_prev, project, eng, sat_cache, T_wall_est=T_w_est)
+                    h_c, dpc_i, Re_c = _local_htc_and_dp("cold", op.cold, st_c_mid, Gc_i, dz_c, q_flux_prev, project, eng, sat_cache, T_wall_est=T_w_est)
                     U_i = F_eff_active / (1.0 / max(h_h, 1.0) + R_fixed + 1.0 / max(h_c, 1.0))
                     UA_i = U_i * dA
 
@@ -786,6 +814,7 @@ def solve_project(project: PHEProject, engine: Optional[PropertyEngine] = None) 
 
         prev_res = 1e9
         for it in range(max_sweeps):
+            _check_cancel()
             bvp_iters = it + 1
             q_prev = list(q_arr)
 
@@ -799,8 +828,8 @@ def solve_project(project: PHEProject, engine: Optional[PropertyEngine] = None) 
                     sc_m = eng.state_HP(op.cold.fluid_id, 0.5 * (Hc[i] + Hc[i + 1]), Pc_i, Tc[i + 1])
                     qf = max(500.0, q_arr[i] / max(dA, 1e-6))
                     T_w_est = _wall_temp_est(sh_m.T_C, sc_m.T_C, hh_arr[i], hc_arr[i])
-                    hh_v, dph_v, reh_v = _local_htc_and_dp("hot", op.hot, sh_m, G_h, dz_h, qf, project, eng, sat_cache, T_wall_est=T_w_est)
-                    hc_v, dpc_v, rec_v = _local_htc_and_dp("cold", op.cold, sc_m, G_c, dz_c, qf, project, eng, sat_cache, T_wall_est=T_w_est)
+                    hh_v, dph_v, reh_v = _local_htc_and_dp("hot", op.hot, sh_m, G_h_seg[i], dz_h, qf, project, eng, sat_cache, T_wall_est=T_w_est)
+                    hc_v, dpc_v, rec_v = _local_htc_and_dp("cold", op.cold, sc_m, G_c_seg[i], dz_c, qf, project, eng, sat_cache, T_wall_est=T_w_est)
                     U_new = F_eff_active / (1.0 / max(hh_v, 1.0) + R_fixed + 1.0 / max(hc_v, 1.0))
                     # Smooth U updates after initial transient to damp phase-boundary cell jumping
                     u_blend = 1.0 if it < 9 else 0.45
@@ -894,8 +923,8 @@ def solve_project(project: PHEProject, engine: Optional[PropertyEngine] = None) 
             sc_m = eng.state_HP(op.cold.fluid_id, 0.5 * (Hc[i] + Hc[i + 1]), Pc_i, Tc[i + 1])
             qf = max(500.0, q_arr[i] / max(dA, 1e-6))
             T_w_est = _wall_temp_est(sh_m.T_C, sc_m.T_C, hh_arr[i], hc_arr[i])
-            hh_v, dph_v, reh_v = _local_htc_and_dp("hot", op.hot, sh_m, G_h, dz_h, qf, project, eng, sat_cache, T_wall_est=T_w_est)
-            hc_v, dpc_v, rec_v = _local_htc_and_dp("cold", op.cold, sc_m, G_c, dz_c, qf, project, eng, sat_cache, T_wall_est=T_w_est)
+            hh_v, dph_v, reh_v = _local_htc_and_dp("hot", op.hot, sh_m, G_h_seg[i], dz_h, qf, project, eng, sat_cache, T_wall_est=T_w_est)
+            hc_v, dpc_v, rec_v = _local_htc_and_dp("cold", op.cold, sc_m, G_c_seg[i], dz_c, qf, project, eng, sat_cache, T_wall_est=T_w_est)
             U_i = F_eff_active / (1.0 / max(hh_v, 1.0) + R_fixed + 1.0 / max(hc_v, 1.0))
             dp_h_cum += dph_v
             dp_c_list.append(dpc_v)
@@ -952,75 +981,86 @@ def solve_project(project: PHEProject, engine: Optional[PropertyEngine] = None) 
         dT_span_p = max(st_h_in.T_C - st_c_in.T_C, 0.1)
         dT_res_sum = 0.0
 
-        for i in range(N):
-            Ph_i = P_h_prof[i]
-            Pc_i = P_c_prof[i]
-            sh_in = eng.state_HP(op.hot.fluid_id, H_h, Ph_i, T_h_g)
-            sc_in = eng.state_HP(op.cold.fluid_id, H_c, Pc_i, T_c_g)
-            dT_in = sh_in.T_C - sc_in.T_C
-
-            hh_v, dph_v, reh_v = _local_htc_and_dp("hot", op.hot, sh_in, G_h, dz_h, 15000.0, project, eng, sat_cache)
-            hc_v, dpc_v, rec_v = _local_htc_and_dp("cold", op.cold, sc_in, G_c, dz_c, 15000.0, project, eng, sat_cache)
-            U_i = F_eff_active / (1.0 / max(hh_v, 1.0) + R_fixed + 1.0 / max(hc_v, 1.0))
-            UA_i = U_i * dA
-
-            inv_Ch = _effective_inv_C(sh_in, m_h, op.hot, eng, sat_cache)
-            inv_Cc = _effective_inv_C(sc_in, m_c, op.cold, eng, sat_cache)
+        def _par_G(ua_loc: float, sh_st: FluidState, sc_st: FluidState) -> float:
+            inv_Ch = _effective_inv_C(sh_st, m_h, op.hot, eng, sat_cache)
+            inv_Cc = _effective_inv_C(sc_st, m_c, op.cold, eng, sat_cache)
             C_h_loc = (1.0 / inv_Ch) if inv_Ch > 1e-11 else 1e12
             C_c_loc = (1.0 / inv_Cc) if inv_Cc > 1e-11 else 1e12
             C_min = min(C_h_loc, C_c_loc)
             C_max = max(C_h_loc, C_c_loc)
             if C_min > 1e11:
-                G_i = UA_i
-            else:
-                ntu_i = UA_i / C_min
-                cr_i = C_min / C_max
-                eps_i = (1.0 - math.exp(-min(50.0, ntu_i * (1.0 + cr_i)))) / (1.0 + cr_i)
-                G_i = eps_i * C_min
+                return ua_loc
+            ntu_i = ua_loc / C_min
+            cr_i = C_min / C_max
+            eps_i = (1.0 - math.exp(-min(50.0, ntu_i * (1.0 + cr_i)))) / (1.0 + cr_i)
+            return eps_i * C_min
 
-            q_seg = G_i * dT_in
-            if q_seg > 0.0:
-                sh_o = eng.state_HP(op.hot.fluid_id, H_h - q_seg / m_h, Ph_i, sh_in.T_C)
-                sc_o = eng.state_HP(op.cold.fluid_id, H_c + q_seg / m_c, Pc_i, sc_in.T_C)
-                if sh_o.T_C < sc_o.T_C:
-                    lo_q, hi_q = 0.0, q_seg
-                    for _ in range(20):
-                        mid_q = 0.5 * (lo_q + hi_q)
-                        sho = eng.state_HP(op.hot.fluid_id, H_h - mid_q / m_h, Ph_i, sh_in.T_C)
-                        sco = eng.state_HP(op.cold.fluid_id, H_c + mid_q / m_c, Pc_i, sc_in.T_C)
-                        if sho.T_C >= sco.T_C:
-                            lo_q = mid_q
-                        else:
-                            hi_q = mid_q
-                    q_seg = lo_q
-            elif q_seg < 0.0:
-                # Physical Joule-Thomson re-equilibration: bisect so streams equilibrate without crossing back
-                lo_q, hi_q = q_seg, 0.0
-                sh_o = eng.state_HP(op.hot.fluid_id, H_h - q_seg / m_h, Ph_i, sh_in.T_C)
-                sc_o = eng.state_HP(op.cold.fluid_id, H_c + q_seg / m_c, Pc_i, sc_in.T_C)
-                if sh_o.T_C > sc_o.T_C:
-                    for _ in range(18):
-                        mid_q = 0.5 * (lo_q + hi_q)
-                        sho = eng.state_HP(op.hot.fluid_id, H_h - mid_q / m_h, Ph_i, sh_in.T_C)
-                        sco = eng.state_HP(op.cold.fluid_id, H_c + mid_q / m_c, Pc_i, sc_in.T_C)
-                        if sho.T_C >= sco.T_C:
-                            lo_q = mid_q
-                        else:
-                            hi_q = mid_q
-                    q_seg = lo_q
+        for i in range(N):
+            Ph_i = P_h_prof[i]
+            Pc_i = P_c_prof[i]
+            Gh_i = G_h_seg[i]
+            Gc_i = G_c_seg[i]
+            sh_in = eng.state_HP(op.hot.fluid_id, H_h, Ph_i, T_h_g)
+            sc_in = eng.state_HP(op.cold.fluid_id, H_c, Pc_i, T_c_g)
+            dT_in = sh_in.T_C - sc_in.T_C
 
-            sh_m = eng.state_HP(op.hot.fluid_id, H_h - 0.5 * q_seg / m_h, Ph_i, sh_in.T_C)
-            sc_m = eng.state_HP(op.cold.fluid_id, H_c + 0.5 * q_seg / m_c, Pc_i, sc_in.T_C)
-            qf = max(500.0, abs(q_seg) / max(dA, 1e-6))
-            R_ch = 1.0 / max(hh_v, 1.0) + max(0.0, op.hot.R_fouling)
-            R_cc = 1.0 / max(hc_v, 1.0) + max(0.0, op.cold.R_fouling)
-            T_w_e = 0.5 * (
-                sh_m.T_C - (R_ch / max(R_ch + R_wall + R_cc, 1e-9)) * (sh_m.T_C - sc_m.T_C)
-                + sc_m.T_C + (R_cc / max(R_ch + R_wall + R_cc, 1e-9)) * (sh_m.T_C - sc_m.T_C)
-            )
-            hh_v, dph_v, reh_v = _local_htc_and_dp("hot", op.hot, sh_m, G_h, dz_h, qf, project, eng, sat_cache, T_wall_est=T_w_e)
-            hc_v, dpc_v, rec_v = _local_htc_and_dp("cold", op.cold, sc_m, G_c, dz_c, qf, project, eng, sat_cache, T_wall_est=T_w_e)
+            sh_m, sc_m = sh_in, sc_in
+            qf = 15000.0
+            T_w_e = 0.5 * (sh_in.T_C + sc_in.T_C)
+            q_seg = 0.0
+            hh_v = hc_v = U_i = dph_v = dpc_v = reh_v = rec_v = 0.0
+            for _sub in range(2):
+                hh_v, dph_v, reh_v = _local_htc_and_dp("hot", op.hot, sh_m, Gh_i, dz_h, qf, project, eng, sat_cache, T_wall_est=T_w_e)
+                hc_v, dpc_v, rec_v = _local_htc_and_dp("cold", op.cold, sc_m, Gc_i, dz_c, qf, project, eng, sat_cache, T_wall_est=T_w_e)
+                U_i = F_eff_active / (1.0 / max(hh_v, 1.0) + R_fixed + 1.0 / max(hc_v, 1.0))
+                G_i = _par_G(U_i * dA, sh_m, sc_m)
+
+                q_seg = G_i * dT_in
+                if q_seg > 0.0:
+                    sh_o = eng.state_HP(op.hot.fluid_id, H_h - q_seg / m_h, Ph_i, sh_in.T_C)
+                    sc_o = eng.state_HP(op.cold.fluid_id, H_c + q_seg / m_c, Pc_i, sc_in.T_C)
+                    if sh_o.T_C < sc_o.T_C:
+                        lo_q, hi_q = 0.0, q_seg
+                        for _ in range(20):
+                            mid_q = 0.5 * (lo_q + hi_q)
+                            sho = eng.state_HP(op.hot.fluid_id, H_h - mid_q / m_h, Ph_i, sh_in.T_C)
+                            sco = eng.state_HP(op.cold.fluid_id, H_c + mid_q / m_c, Pc_i, sc_in.T_C)
+                            if sho.T_C >= sco.T_C:
+                                lo_q = mid_q
+                            else:
+                                hi_q = mid_q
+                        q_seg = lo_q
+                elif q_seg < 0.0:
+                    # Physical Joule-Thomson re-equilibration: bisect so streams equilibrate without crossing back
+                    lo_q, hi_q = q_seg, 0.0
+                    sh_o = eng.state_HP(op.hot.fluid_id, H_h - q_seg / m_h, Ph_i, sh_in.T_C)
+                    sc_o = eng.state_HP(op.cold.fluid_id, H_c + q_seg / m_c, Pc_i, sc_in.T_C)
+                    if sh_o.T_C > sc_o.T_C:
+                        for _ in range(18):
+                            mid_q = 0.5 * (lo_q + hi_q)
+                            sho = eng.state_HP(op.hot.fluid_id, H_h - mid_q / m_h, Ph_i, sh_in.T_C)
+                            sco = eng.state_HP(op.cold.fluid_id, H_c + mid_q / m_c, Pc_i, sc_in.T_C)
+                            if sho.T_C >= sco.T_C:
+                                lo_q = mid_q
+                            else:
+                                hi_q = mid_q
+                        q_seg = lo_q
+
+                sh_m = eng.state_HP(op.hot.fluid_id, H_h - 0.5 * q_seg / m_h, Ph_i, sh_in.T_C)
+                sc_m = eng.state_HP(op.cold.fluid_id, H_c + 0.5 * q_seg / m_c, Pc_i, sc_in.T_C)
+                qf = max(500.0, abs(q_seg) / max(dA, 1e-6))
+                R_ch = 1.0 / max(hh_v, 1.0) + max(0.0, op.hot.R_fouling)
+                R_cc = 1.0 / max(hc_v, 1.0) + max(0.0, op.cold.R_fouling)
+                T_w_e = 0.5 * (
+                    sh_m.T_C - (R_ch / max(R_ch + R_wall + R_cc, 1e-9)) * (sh_m.T_C - sc_m.T_C)
+                    + sc_m.T_C + (R_cc / max(R_ch + R_wall + R_cc, 1e-9)) * (sh_m.T_C - sc_m.T_C)
+                )
+
+            # Independent post-update audit with finalized midpoint U* and local capacity rates G*
+            hh_v, dph_v, reh_v = _local_htc_and_dp("hot", op.hot, sh_m, Gh_i, dz_h, qf, project, eng, sat_cache, T_wall_est=T_w_e)
+            hc_v, dpc_v, rec_v = _local_htc_and_dp("cold", op.cold, sc_m, Gc_i, dz_c, qf, project, eng, sat_cache, T_wall_est=T_w_e)
             U_i = F_eff_active / (1.0 / max(hh_v, 1.0) + R_fixed + 1.0 / max(hc_v, 1.0))
+            G_star = _par_G(U_i * dA, sh_m, sc_m)
 
             H_h -= q_seg / m_h
             H_c += q_seg / m_c
@@ -1029,7 +1069,7 @@ def solve_project(project: PHEProject, engine: Optional[PropertyEngine] = None) 
             T_h_g, T_c_g = sh_end_i.T_C, sc_end_i.T_C
             dp_h_cum += dph_v
             dp_c_cum += dpc_v
-            dT_res_sum += abs(dT_in - q_seg / max(G_i, 1e-9))
+            dT_res_sum += abs(dT_in - q_seg / max(G_star, 1e-9))
 
             R_conv_h = 1.0 / max(hh_v, 1.0) + max(0.0, op.hot.R_fouling)
             R_conv_c = 1.0 / max(hc_v, 1.0) + max(0.0, op.cold.R_fouling)
@@ -1057,13 +1097,12 @@ def solve_project(project: PHEProject, engine: Optional[PropertyEngine] = None) 
         sc_out = eng.state_HP(op.cold.fluid_id, H_c, P_c_prof[-1], T_c_g)
         cres_pct = 100.0 * (dT_res_sum / max(N, 1)) / dT_span_p
         min_dt_p = min((s.T_hot_C - s.T_cold_C for s in segs_out), default=0.0)
-        p_ok = (sc_out.T_C <= sh_out.T_C + 0.005) and (min_dt_p >= -0.005)
+        p_ok = (sc_out.T_C <= sh_out.T_C + 0.005) and (min_dt_p >= -0.005) and (cres_pct < 2.0)
         return p_ok, cres_pct, segs_out, sh_out, sc_out, dp_h_cum, dp_c_cum
 
-    # Two outer passes for pressure-drop coupling (Pass 0 = nominal P_in - dP_dist, Pass 1 = actual P(z))
-    is_counter = passes.arrangement != "parallel"
-    P_h_ch_in = max(20.0, op.hot.P_in_kPa - max(0.0, op.hot.dP_distributor_kPa))
-    P_c_ch_in = max(20.0, op.cold.P_in_kPa - max(0.0, op.cold.dP_distributor_kPa))
+    # Outer coupled pressure-drop & multi-pass factor iterations (converge P(z) and F_eff together)
+    P_h_ch_in = max(10.0, op.hot.P_in_kPa - max(0.0, op.hot.dP_distributor_kPa))
+    P_c_ch_in = max(10.0, op.cold.P_in_kPa - max(0.0, op.cold.dP_distributor_kPa))
     P_h_prof = [P_h_ch_in] * N
     P_c_prof = [P_c_ch_in] * N
 
@@ -1092,12 +1131,17 @@ def solve_project(project: PHEProject, engine: Optional[PropertyEngine] = None) 
     st_c_out = st_c_in
     dp_h_fric_Pa = 0.0
     dp_c_fric_Pa = 0.0
+    mp_net_converged = True
 
-    for outer in range(2):
-        Q_max = _compute_Q_max(P_h_prof[-1], P_c_prof[0])
+    for outer in range(4):
+        _check_cancel()
+        p_c_out_est = P_c_prof[0] if is_counter else P_c_prof[-1]
+        Q_max = _compute_Q_max(P_h_prof[-1], p_c_out_est)
         if st_h_in.T_C <= st_c_in.T_C + 0.05:
             best_Q = 0.0
             _, segs, st_h_out, st_c_out, dp_h_fric_Pa, dp_c_fric_Pa = march_profile(0.0, P_h_prof, P_c_prof, is_counter)
+            if streams_reversed:
+                converged = False
             break
 
         if not is_counter:
@@ -1133,12 +1177,27 @@ def solve_project(project: PHEProject, engine: Optional[PropertyEngine] = None) 
 
             def resid_fn(q_val: float) -> float:
                 nonlocal total_evals
+                _check_cancel()
                 total_evals += 1
                 res, *_ = march_profile(q_val, P_h_prof, P_c_prof, True, n_sub=1)
                 return res
 
-            f_lo = resid_fn(0.0)
-            f_hi = resid_fn(Q_max * 0.9999)
+            prev_Q_hint = best_Q if (outer >= 1 and 0.0 < best_Q < Q_max * 0.9998) else None
+            bracket_lo, bracket_hi = 0.0, Q_max * 0.9999
+            warm_ok = False
+            if prev_Q_hint is not None:
+                q_w_lo = max(0.0, prev_Q_hint * 0.88)
+                q_w_hi = min(Q_max * 0.9999, prev_Q_hint * 1.12)
+                if q_w_hi > q_w_lo + 1e-6:
+                    fw_lo = resid_fn(q_w_lo)
+                    fw_hi = resid_fn(q_w_hi)
+                    if fw_lo <= 0.0 <= fw_hi:
+                        bracket_lo, bracket_hi = q_w_lo, q_w_hi
+                        f_lo, f_hi = fw_lo, fw_hi
+                        warm_ok = True
+            if not warm_ok:
+                f_lo = resid_fn(0.0)
+                f_hi = resid_fn(Q_max * 0.9999)
             if f_lo >= 0.0:
                 best_Q = 0.0
             elif f_hi <= 0.0:
@@ -1151,7 +1210,7 @@ def solve_project(project: PHEProject, engine: Optional[PropertyEngine] = None) 
                     xtol_scaled = max(1e-6, Q_max * min(settings.tolerance, 1e-4) * 0.25)
                     rtol_scaled = min(max(settings.tolerance, 1e-6), 1e-4)
                     best_Q = float(brentq(
-                        resid_fn, 0.0, Q_max * 0.9999,
+                        resid_fn, bracket_lo, bracket_hi,
                         xtol=xtol_scaled,
                         rtol=rtol_scaled,
                         maxiter=max(35, settings.max_iter),
@@ -1161,9 +1220,56 @@ def solve_project(project: PHEProject, engine: Optional[PropertyEngine] = None) 
                     warnings.append(f"逆流迭代求解未完全收敛: {exc}")
                     best_Q = 0.5 * Q_max
 
-            # Clear any transient out-of-range bracket probe warnings from brentq before evaluating final converged profile
+            # Clear transient out-of-range bracket probes, then evaluate converged profile.
+            # On outer >= 1 with wall-viscosity feedback enabled, polish best_Q with n_sub=2 so
+            # wall-T viscosity coupling stays strictly energy-balanced without triggering false BVP fallback (#18).
             eng.consume_fallback_warnings()
-            _, segs, st_h_out, st_c_out, dp_h_fric_Pa, dp_c_fric_Pa = march_profile(best_Q, P_h_prof, P_c_prof, True, n_sub=1)
+            use_n2 = (outer >= 1) and settings.enable_wall_viscosity and converged and (0.0 < best_Q < Q_max * 0.9998)
+            if use_n2:
+                res2, segs, st_h_out, st_c_out, dp_h_fric_Pa, dp_c_fric_Pa = march_profile(
+                    best_Q, P_h_prof, P_c_prof, True, n_sub=2
+                )
+                if abs(res2) > max(1e-5, abs(st_h_in.h - st_h_out.h) * 2e-4):
+                    def resid_fn_n2(q_val: float) -> float:
+                        nonlocal total_evals
+                        _check_cancel()
+                        total_evals += 1
+                        r_val, *_ = march_profile(q_val, P_h_prof, P_c_prof, True, n_sub=2)
+                        return r_val
+
+                    try:
+                        if res2 > 0.0:
+                            q_lo2 = max(0.0, best_Q * 0.92)
+                            if resid_fn_n2(q_lo2) > 0.0:
+                                q_lo2 = 0.0
+                            if resid_fn_n2(q_lo2) <= 0.0:
+                                best_Q = float(brentq(
+                                    resid_fn_n2, q_lo2, best_Q,
+                                    xtol=max(1e-6, Q_max * min(settings.tolerance, 1e-4) * 0.25),
+                                    rtol=min(max(settings.tolerance, 1e-6), 1e-4),
+                                    maxiter=16,
+                                ))
+                        else:
+                            q_hi2 = min(Q_max * 0.9999, best_Q * 1.08)
+                            if resid_fn_n2(q_hi2) < 0.0:
+                                q_hi2 = Q_max * 0.9999
+                            if resid_fn_n2(q_hi2) >= 0.0:
+                                best_Q = float(brentq(
+                                    resid_fn_n2, best_Q, q_hi2,
+                                    xtol=max(1e-6, Q_max * min(settings.tolerance, 1e-4) * 0.25),
+                                    rtol=min(max(settings.tolerance, 1e-6), 1e-4),
+                                    maxiter=16,
+                                ))
+                        eng.consume_fallback_warnings()
+                        _, segs, st_h_out, st_c_out, dp_h_fric_Pa, dp_c_fric_Pa = march_profile(
+                            best_Q, P_h_prof, P_c_prof, True, n_sub=2
+                        )
+                    except Exception:
+                        pass
+            else:
+                _, segs, st_h_out, st_c_out, dp_h_fric_Pa, dp_c_fric_Pa = march_profile(
+                    best_Q, P_h_prof, P_c_prof, True, n_sub=1
+                )
 
             # Auto-fallback to simultaneous coupled linear ε-NTU BVP solver if shooting hit stiff pinch / micro-flow
             _qh_chk = m_h * (st_h_in.h - st_h_out.h)
@@ -1194,10 +1300,38 @@ def solve_project(project: PHEProject, engine: Optional[PropertyEngine] = None) 
                 if bvp_ok:
                     warnings = [w for w in warnings if "逼近热力学夹点极限" not in w and "逆流迭代求解未完全收敛" not in w]
 
-        # Update local axial pressure profile AND refined multi-pass / end-plate / maldistribution factors for Pass 1
-        if outer == 0 and segs:
-            P_h_prof = [max(20.0, P_h_ch_in - s.dP_hot_cum_kPa) for s in segs]
-            P_c_prof = [max(20.0, P_c_ch_in - s.dP_cold_cum_kPa) for s in segs]
+        # Update axial pressure profile (including inlet port, friction, signed gravity, and momentum)
+        # AND refined multi-pass / end-plate / maldistribution factors; stop early once coupled loop converges
+        if outer < 3 and segs:
+            dp_h_port_est, _ = port_pressure_drop_Pa(m_h, st_h_in.rho, st_h_out.rho, plate, n_pass_h_eff, side="hot", nozzle_layout=passes.nozzle_layout)
+            dp_c_port_est, _ = port_pressure_drop_Pa(m_c, st_c_in.rho, st_c_out.rho, plate, n_pass_c_eff, side="cold", nozzle_layout=passes.nozzle_layout)
+            # Split port entry loss ~50% at channel inlet; accumulate local gravity & momentum along flow direction
+            dp_h_in_port_kPa = 0.5 * dp_h_port_est / 1000.0
+            dp_c_in_port_kPa = 0.5 * dp_c_port_est / 1000.0
+            new_P_h: list[float] = [P_h_ch_in] * N
+            new_P_c: list[float] = [P_c_ch_in] * N
+            grav_h_cum = 0.0
+            for idx in range(N):
+                if asm.orientation != "horizontal":
+                    grav_h_cum += segs[idx].rho_hot * 9.81 * dz_h * s_h_seg[idx] / 1000.0
+                acc_h_i = ((G_h_seg[idx] ** 2) / max(segs[idx].rho_hot, 0.1) - (G_h_seg[0] ** 2) / max(st_h_in.rho, 0.1)) / 1000.0
+                new_P_h[idx] = max(10.0, P_h_ch_in - dp_h_in_port_kPa - segs[idx].dP_hot_cum_kPa - grav_h_cum - acc_h_i)
+
+            grav_c_cum = 0.0
+            G_c_in_val = G_c_seg[-1] if is_counter else G_c_seg[0]
+            c_indices = range(N - 1, -1, -1) if is_counter else range(N)
+            for idx in c_indices:
+                if asm.orientation != "horizontal":
+                    grav_c_cum += segs[idx].rho_cold * 9.81 * dz_c * s_c_seg[idx] / 1000.0
+                acc_c_i = ((G_c_seg[idx] ** 2) / max(segs[idx].rho_cold, 0.1) - (G_c_in_val ** 2) / max(st_c_in.rho, 0.1)) / 1000.0
+                new_P_c[idx] = max(10.0, P_c_ch_in - dp_c_in_port_kPa - segs[idx].dP_cold_cum_kPa - grav_c_cum - acc_c_i)
+
+            max_dp_change = max(
+                max(abs(a - b) for a, b in zip(new_P_h, P_h_prof)),
+                max(abs(a - b) for a, b in zip(new_P_c, P_c_prof)),
+            )
+            P_h_prof = [0.75 * a + 0.25 * b for a, b in zip(new_P_h, P_h_prof)] if outer >= 1 else new_P_h
+            P_c_prof = [0.75 * a + 0.25 * b for a, b in zip(new_P_c, P_c_prof)] if outer >= 1 else new_P_c
 
             U_bare_0 = sum(
                 1.0 / (1.0 / max(s.h_hot, 1.0) + R_fixed + 1.0 / max(s.h_cold, 1.0))
@@ -1207,7 +1341,9 @@ def solve_project(project: PHEProject, engine: Optional[PropertyEngine] = None) 
             Q_0 = max(sum(s.Q_seg_W for s in segs), 1.0)
             C_h_eff = Q_0 / max(st_h_in.T_C - st_h_out.T_C, 0.25) if (st_h_in.phase != "two_phase" and st_h_out.phase != "two_phase") else 1e9
             C_c_eff = Q_0 / max(st_c_out.T_C - st_c_in.T_C, 0.25) if (st_c_in.phase != "two_phase" and st_c_out.phase != "two_phase") else 1e9
-            F_mp, th_nodes_norm, tc_nodes_norm = solve_multipass_network_F(mp_topo, UA_0, C_h_eff, C_c_eff)
+            mp_res = solve_multipass_network_detailed(mp_topo, UA_0, C_h_eff, C_c_eff)
+            F_mp, th_nodes_norm, tc_nodes_norm = mp_res.F_mp, mp_res.T_hot_nodes, mp_res.T_cold_nodes
+            mp_net_converged = mp_res.converged
             ntu_0 = UA_0 / max(min(C_h_eff, C_c_eff), 10.0)
             end_plate_fac = end_plate_correction_factor(asm.n_thermal_plates, ntu_0)
             rho_h_0 = sum(s.rho_hot for s in segs) / max(len(segs), 1)
@@ -1221,7 +1357,15 @@ def solve_project(project: PHEProject, engine: Optional[PropertyEngine] = None) 
                 nozzle_layout=passes.nozzle_layout, ntu_side=ntu_0,
             )
             eta_maldist_active = min(mal_h_0.thermal_factor, mal_c_0.thermal_factor)
-            F_eff_active = F_mp * end_plate_fac * eta_maldist_active
+            new_F_eff = F_mp * end_plate_fac * eta_maldist_active
+            dF_eff = abs(new_F_eff - F_eff_active)
+            F_eff_active = new_F_eff
+
+            if outer >= 1 and max_dp_change < 0.25 and dF_eff < 1e-3:
+                break
+
+    if not mp_net_converged:
+        warnings.append("多流程等效网络反演未完全收敛或超出单程并流理论极限，请谨慎复核该多流程布置")
 
     # 3. Final KPIs, independent energy balance check, pressure drop breakdown, and 3-zone stats
     Q_h = m_h * (st_h_in.h - st_h_out.h)
@@ -1251,7 +1395,7 @@ def solve_project(project: PHEProject, engine: Optional[PropertyEngine] = None) 
                 or min_seg_dT < -0.005
             )
     else:
-        second_law_bad = False
+        second_law_bad = streams_reversed
     if eb_err > 1.0 or second_law_bad:
         converged = False
 
@@ -1259,19 +1403,25 @@ def solve_project(project: PHEProject, engine: Optional[PropertyEngine] = None) 
     dp_h_port_Pa, v_port_h = port_pressure_drop_Pa(m_h, st_h_in.rho, st_h_out.rho, plate, n_pass_h_eff, side="hot", nozzle_layout=passes.nozzle_layout)
     dp_c_port_Pa, v_port_c = port_pressure_drop_Pa(m_c, st_c_in.rho, st_c_out.rho, plate, n_pass_c_eff, side="cold", nozzle_layout=passes.nozzle_layout)
 
-    # Always compute momentum / acceleration dP = G^2 * (1/rho_out - 1/rho_in) (covers 2ph x_in->x_out & thermal expansion)
-    dp_h_acc_Pa = acceleration_pressure_drop_Pa(G_h, st_h_in.rho, st_h_out.rho)
-    dp_c_acc_Pa = acceleration_pressure_drop_Pa(G_c, st_c_in.rho, st_c_out.rho)
+    # Momentum / acceleration dP accounting for unequal first/last pass channel counts (G_out^2/rho_out - G_in^2/rho_in)
+    G_h_in_p, G_h_out_p = G_h_seg[0], G_h_seg[-1]
+    G_c_in_p = G_c_seg[-1] if is_counter else G_c_seg[0]
+    G_c_out_p = G_c_seg[0] if is_counter else G_c_seg[-1]
+    dp_h_acc_Pa = acceleration_pressure_drop_Pa(G_h_in_p, st_h_in.rho, st_h_out.rho, G_out_kg_m2s=G_h_out_p)
+    dp_c_acc_Pa = acceleration_pressure_drop_Pa(G_c_in_p, st_c_in.rho, st_c_out.rho, G_out_kg_m2s=G_c_out_p)
 
-    # Vertical static gravity head: ALWAYS computed for both single-phase and two-phase in vertical orientation
+    # Vertical static gravity head integrated per pass with alternating return direction (even passes cancel at const rho)
     rho_h_mean = sum(s.rho_hot for s in segs) / max(len(segs), 1) if segs else 0.5 * (st_h_in.rho + st_h_out.rho)
     rho_c_mean = sum(s.rho_cold for s in segs) / max(len(segs), 1) if segs else 0.5 * (st_c_in.rho + st_c_out.rho)
     if asm.orientation == "horizontal":
         dp_h_grav_Pa = 0.0
         dp_c_grav_Pa = 0.0
+    elif segs:
+        dp_h_grav_Pa = sum(segs[idx].rho_hot * 9.81 * dz_h * s_h_seg[idx] for idx in range(N))
+        dp_c_grav_Pa = sum(segs[idx].rho_cold * 9.81 * dz_c * s_c_seg[idx] for idx in range(N))
     else:
-        dp_h_grav_Pa = gravity_pressure_drop_Pa(rho_h_mean, L_eff_m, flow_upward=(asm.hot_flow_dir == "up"))
-        dp_c_grav_Pa = gravity_pressure_drop_Pa(rho_c_mean, L_eff_m, flow_upward=(asm.cold_flow_dir == "up"))
+        dp_h_grav_Pa = gravity_pressure_drop_Pa(rho_h_mean, L_eff_m, flow_upward=(asm.hot_flow_dir == "up")) if (n_pass_h_eff % 2 == 1) else 0.0
+        dp_c_grav_Pa = gravity_pressure_drop_Pa(rho_c_mean, L_eff_m, flow_upward=(asm.cold_flow_dir == "up")) if (n_pass_c_eff % 2 == 1) else 0.0
 
     dp_hot = PressureDropBreakdown(
         friction_kPa=dp_h_fric_Pa / 1000.0,

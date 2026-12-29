@@ -17,6 +17,7 @@ from __future__ import annotations
 import math
 import os
 import threading
+from collections import OrderedDict
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
@@ -222,17 +223,23 @@ class _RefpropDriver:
                 k = (1.0 - q) * sat.k_l + q * sat.k_g
                 mu = 1.0 / (q / max(sat.mu_g, 1e-8) + (1.0 - q) / max(sat.mu_l, 1e-8))
                 pr = cp * mu / max(k, 1e-6)
+            substituted = False
             if not (math.isfinite(cp) and cp > 0):
                 cp = 2000.0
+                substituted = True
             if not (math.isfinite(k) and k > 0):
                 k = 0.1
+                substituted = True
             if not (math.isfinite(mu) and mu > 0):
                 mu = 1e-4
+                substituted = True
             if not (math.isfinite(pr) and pr > 0):
                 pr = cp * mu / max(k, 1e-6)
             return FluidState(
                 T_C=T_C, P_kPa=P_kPa, rho=rho, h=h, cp=cp, k=k, mu=mu, Pr=pr,
                 phase=phase, quality=q, backend_used=f"REFPROP {self.version}",
+                valid_domain=not substituted,
+                domain_note=("REFPROP TP 传输物性异常，已启用兜底替代值" if substituted else ""),
             )
 
     def state_HP(self, rp_name: str, h_J_kg: float, P_kPa: float) -> FluidState:
@@ -256,17 +263,23 @@ class _RefpropDriver:
                 k = (1.0 - q) * sat.k_l + q * sat.k_g
                 mu = 1.0 / (q / max(sat.mu_g, 1e-8) + (1.0 - q) / max(sat.mu_l, 1e-8))
                 pr = cp * mu / max(k, 1e-6)
+            substituted = False
             if not (math.isfinite(cp) and cp > 0):
                 cp = 2000.0
+                substituted = True
             if not (math.isfinite(k) and k > 0):
                 k = 0.1
+                substituted = True
             if not (math.isfinite(mu) and mu > 0):
                 mu = 1e-4
+                substituted = True
             if not (math.isfinite(pr) and pr > 0):
                 pr = cp * mu / max(k, 1e-6)
             return FluidState(
                 T_C=T_C, P_kPa=P_kPa, rho=rho, h=float(h_J_kg), cp=cp, k=k, mu=mu, Pr=pr,
                 phase=phase, quality=q, backend_used=f"REFPROP {self.version}",
+                valid_domain=not substituted,
+                domain_note=("REFPROP HP 传输物性异常，已启用兜底替代值" if substituted else ""),
             )
 
     def saturation_P(self, rp_name: str, P_kPa: float) -> SaturationState:
@@ -297,18 +310,22 @@ class _RefpropDriver:
                 backend_used=f"REFPROP {self.version}",
             )
 
-    def saturation_T(self, rp_name: str, T_C: float) -> float:
-        """Bubble-point saturation pressure (kPa) at temperature T_C."""
+    def saturation_T(self, rp_name: str, T_C: float, q: float = 0.0) -> float:
+        """Saturation pressure (kPa) at temperature T_C and vapor quality q (0=bubble, 1=dew)."""
         with self._lock:
             fld, z = self._resolve_fluid_and_z(rp_name)
-            r = self.rp.REFPROPdll(fld, "TQ", "P", self.units, 0, 0, float(T_C) + 273.15, 0.0, z)
+            r = self.rp.REFPROPdll(fld, "TQ", "P", self.units, 0, 0, float(T_C) + 273.15, float(q), z)
             if r.ierr > 0 or r.Output[0] <= 0:
-                raise RuntimeError(f"REFPROP TQ failed ({rp_name}, T={T_C}): {r.herr}")
+                raise RuntimeError(f"REFPROP TQ failed ({rp_name}, T={T_C}, q={q}): {r.herr}")
             return float(r.Output[0]) / 1000.0
 
 
 class PropertyEngine:
-    """Unified REFPROP 10 + CoolProp thermophysical property engine with caching."""
+    """Unified REFPROP 10 + CoolProp thermophysical property engine with bounded thread-safe caches."""
+
+    _MAX_TP_CACHE = 4096
+    _MAX_SAT_CACHE = 1024
+    _MAX_INCOMP_CACHE = 512
 
     def __init__(self, mode: str = "auto", refprop_path: str = "") -> None:
         self.mode = mode.lower()        # "auto" | "refprop" | "coolprop"
@@ -316,11 +333,12 @@ class PropertyEngine:
         self.refprop_dir = detect_refprop_path(self.refprop_path)
         self._rp: Optional[_RefpropDriver] = None
         self.refprop_error: str = ""
-        self.fallback_warnings: list[str] = []
-        self._fallback_map: dict[tuple[str, str], tuple[int, str]] = {}
-        self._tp_cache: dict[tuple, FluidState] = {}
-        self._sat_cache: dict[tuple, SaturationState] = {}
-        self._incomp_bounds_cache: dict[tuple, tuple[float, float, FluidState, FluidState]] = {}
+        # Per-thread fallback warning isolation so concurrent solves never cross-contaminate (#23)
+        self._tls = threading.local()
+        self._cache_lock = threading.RLock()
+        self._tp_cache: OrderedDict[tuple, FluidState] = OrderedDict()
+        self._sat_cache: OrderedDict[tuple, SaturationState] = OrderedDict()
+        self._incomp_bounds_cache: OrderedDict[tuple, tuple[float, float, FluidState, FluidState]] = OrderedDict()
 
         if self.mode in ("auto", "refprop"):
             if self.refprop_dir:
@@ -332,19 +350,49 @@ class PropertyEngine:
             elif self.mode == "refprop":
                 self.refprop_error = "未在本机检测到 NIST REFPROP（请检查 RPprefix 环境变量或在「关联式与求解」中指定 REFPROP 安装路径）"
 
+    def _tls_state(self) -> tuple[list[str], dict[tuple[str, str], tuple[int, str]]]:
+        warns = getattr(self._tls, "fallback_warnings", None)
+        fmap = getattr(self._tls, "fallback_map", None)
+        if warns is None or fmap is None:
+            warns = []
+            fmap = {}
+            self._tls.fallback_warnings = warns
+            self._tls.fallback_map = fmap
+        return warns, fmap
+
+    @property
+    def fallback_warnings(self) -> list[str]:
+        return self._tls_state()[0]
+
+    def _cache_get(self, cache: OrderedDict, key: tuple):
+        with self._cache_lock:
+            val = cache.get(key)
+            if val is not None:
+                cache.move_to_end(key)
+            return val
+
+    def _cache_put(self, cache: OrderedDict, key: tuple, val, max_size: int) -> None:
+        with self._cache_lock:
+            cache[key] = val
+            cache.move_to_end(key)
+            while len(cache) > max_size:
+                cache.popitem(last=False)
+
     def _record_fallback(self, fluid_id: str, stage: str, exc: Exception) -> None:
+        _, fmap = self._tls_state()
         key = (fluid_id, stage)
-        prev_cnt, prev_msg = self._fallback_map.get(key, (0, str(exc).splitlines()[0][:90]))
-        self._fallback_map[key] = (prev_cnt + 1, prev_msg)
+        prev_cnt, prev_msg = fmap.get(key, (0, str(exc).splitlines()[0][:90]))
+        fmap[key] = (prev_cnt + 1, prev_msg)
 
     def consume_fallback_warnings(self) -> list[str]:
-        """Return and clear deduplicated REFPROP -> CoolProp fallback warnings accumulated during a solve."""
-        out: list[str] = list(dict.fromkeys(self.fallback_warnings))
-        self.fallback_warnings.clear()
-        for (fid, stage), (cnt, msg) in self._fallback_map.items():
+        """Return and clear deduplicated REFPROP -> CoolProp fallback warnings for the current thread."""
+        warns, fmap = self._tls_state()
+        out: list[str] = list(dict.fromkeys(warns))
+        warns.clear()
+        for (fid, stage), (cnt, msg) in fmap.items():
             cnt_note = f"（共 {cnt} 处）" if cnt > 1 else ""
             out.append(f"REFPROP {stage} {fid} 超限回退 CoolProp{cnt_note}: {msg}")
-        self._fallback_map.clear()
+        fmap.clear()
         return out
 
     @property
@@ -506,28 +554,30 @@ class PropertyEngine:
     def state_TP(self, fluid_id: str, T_C: float, P_kPa: float) -> FluidState:
         """Compute fluid state from temperature (°C) and absolute pressure (kPa)."""
         key = (fluid_id, round(float(T_C), 3), round(float(P_kPa), 2), self.mode)
-        if key in self._tp_cache:
-            return self._tp_cache[key]
+        cached = self._cache_get(self._tp_cache, key)
+        if cached is not None:
+            return cached
 
         rp_name, cp_name, is_incomp = self._normalize_names(fluid_id)
         if self._use_refprop(rp_name, is_incomp):
             try:
                 st = self._rp.state_TP(rp_name, T_C, P_kPa)  # type: ignore[union-attr]
-                self._tp_cache[key] = st
+                self._cache_put(self._tp_cache, key, st, self._MAX_TP_CACHE)
                 return st
             except Exception as exc:
                 if self.mode == "refprop":
                     raise
                 self._record_fallback(fluid_id, "物性", exc)
         st = self._cp_state_TP(cp_name, T_C, P_kPa, is_incomp)
-        self._tp_cache[key] = st
+        self._cache_put(self._tp_cache, key, st, self._MAX_TP_CACHE)
         return st
 
     def saturation_P(self, fluid_id: str, P_kPa: float) -> SaturationState:
         """Saturation properties at absolute pressure P_kPa (for phase-change fluids)."""
         key = (fluid_id, round(float(P_kPa), 2), self.mode)
-        if key in self._sat_cache:
-            return self._sat_cache[key]
+        cached = self._cache_get(self._sat_cache, key)
+        if cached is not None:
+            return cached
 
         rp_name, cp_name, is_incomp = self._normalize_names(fluid_id)
         if is_incomp:
@@ -536,30 +586,58 @@ class PropertyEngine:
         if self._use_refprop(rp_name, is_incomp):
             try:
                 sat = self._rp.saturation_P(rp_name, P_kPa)  # type: ignore[union-attr]
-                self._sat_cache[key] = sat
+                self._cache_put(self._sat_cache, key, sat, self._MAX_SAT_CACHE)
                 return sat
             except Exception as exc:
                 if self.mode == "refprop":
                     raise
                 self._record_fallback(fluid_id, "饱和态", exc)
         sat = self._cp_saturation_P(cp_name, P_kPa)
-        self._sat_cache[key] = sat
+        self._cache_put(self._sat_cache, key, sat, self._MAX_SAT_CACHE)
         return sat
 
-    def saturation_pressure_at_T(self, fluid_id: str, T_C: float) -> float:
-        """Bubble-point pressure (kPa) at temperature T_C."""
+    def saturation_pressure_at_T(self, fluid_id: str, T_C: float, basis: str = "bubble") -> float:
+        """Saturation pressure (kPa) at temperature T_C on explicit 'bubble', 'dew', or 'midpoint' basis."""
         import CoolProp.CoolProp as CP
 
         rp_name, cp_name, is_incomp = self._normalize_names(fluid_id)
         if is_incomp:
-            return 300.0
-        if self._use_refprop(rp_name, is_incomp):
-            try:
-                return self._rp.saturation_T(rp_name, T_C)  # type: ignore[union-attr]
-            except Exception:
-                if self.mode == "refprop":
-                    raise
-        return float(CP.PropsSI("P", "T", float(T_C) + 273.15, "Q", 0, cp_name)) / 1000.0
+            raise ValueError(f"不可压缩载冷剂 {fluid_id} 无饱和蒸气压曲线")
+
+        mode_b = (basis or "bubble").strip().lower()
+        if mode_b not in ("bubble", "dew", "midpoint"):
+            raise ValueError(f"未知饱和温度基准 basis={basis!r}（仅支持 bubble / dew / midpoint）")
+
+        def _p_at_q(q_val: float) -> float:
+            if self._use_refprop(rp_name, is_incomp):
+                try:
+                    return self._rp.saturation_T(rp_name, T_C, q=q_val)  # type: ignore[union-attr]
+                except Exception:
+                    if self.mode == "refprop":
+                        raise
+            return float(CP.PropsSI("P", "T", float(T_C) + 273.15, "Q", q_val, cp_name)) / 1000.0
+
+        if mode_b == "bubble":
+            return _p_at_q(0.0)
+        if mode_b == "dew":
+            return _p_at_q(1.0)
+        # Midpoint (AHRI/EN 14511 mean glide temperature): solve 0.5 * (T_bub(P) + T_dew(P)) == T_C
+        p_bub = _p_at_q(0.0)
+        p_dew = _p_at_q(1.0)
+        if abs(p_bub - p_dew) < 0.05:
+            return 0.5 * (p_bub + p_dew)
+        lo_p, hi_p = min(p_bub, p_dew), max(p_bub, p_dew)
+        for _ in range(14):
+            mid_p = 0.5 * (lo_p + hi_p)
+            sat_m = self.saturation_P(fluid_id, mid_p)
+            t_mid = 0.5 * (sat_m.T_bub_C + sat_m.T_dew_C)
+            if abs(t_mid - float(T_C)) < 1e-3:
+                return mid_p
+            if t_mid < float(T_C):
+                lo_p = mid_p
+            else:
+                hi_p = mid_p
+        return 0.5 * (lo_p + hi_p)
 
     def state_PQ(self, fluid_id: str, P_kPa: float, quality: float) -> FluidState:
         """Two-phase state at pressure P_kPa and mass vapor quality x in [0, 1]."""
@@ -627,7 +705,28 @@ class PropertyEngine:
             pass
         try:
             T_K = float(CP.PropsSI("T", "H", float(h_J_kg), "P", P_Pa, cp_name))
-            return self._cp_state_TP(cp_name, T_K - 273.15, P_kPa, is_incomp=False)
+            T_C = T_K - 273.15
+            tp_key = (fluid_id, round(T_C, 2), round(P_kPa, 1))
+            cached = self._cache_get(self._tp_cache, tp_key)
+            if cached is not None:
+                return FluidState(
+                    T_C=T_C, P_kPa=P_kPa, rho=cached.rho, h=float(h_J_kg),
+                    cp=cached.cp, k=cached.k, mu=cached.mu, Pr=cached.Pr,
+                    phase=cached.phase, quality=cached.quality,
+                    backend_used=cached.backend_used,
+                    valid_domain=cached.valid_domain,
+                    domain_note=cached.domain_note,
+                )
+            st = self._cp_state_TP(cp_name, T_C, P_kPa, is_incomp=False)
+            self._cache_put(self._tp_cache, tp_key, st, self._MAX_TP_CACHE)
+            return FluidState(
+                T_C=T_C, P_kPa=P_kPa, rho=st.rho, h=float(h_J_kg),
+                cp=st.cp, k=st.k, mu=st.mu, Pr=st.Pr,
+                phase=st.phase, quality=st.quality,
+                backend_used=st.backend_used,
+                valid_domain=st.valid_domain,
+                domain_note=st.domain_note,
+            )
         except Exception:
             if sat_cp is not None:
                 if h_J_kg < sat_cp.h_l:
@@ -664,7 +763,7 @@ class PropertyEngine:
         import CoolProp.CoolProp as CP
 
         bkey = (cp_name, round(float(P_kPa), 0))
-        cached = self._incomp_bounds_cache.get(bkey)
+        cached = self._cache_get(self._incomp_bounds_cache, bkey)
         if cached is None:
             t_min, t_max = -35.0, 120.0
             try:
@@ -697,7 +796,7 @@ class PropertyEngine:
                 t_max = max(t_min + 5.0, t_hi_safe)
                 st_hi = self._cp_state_TP(cp_name, t_max, P_kPa, is_incomp=True)
             cached = (t_min, t_max, st_lo, st_hi)
-            self._incomp_bounds_cache[bkey] = cached
+            self._cache_put(self._incomp_bounds_cache, bkey, cached, self._MAX_INCOMP_CACHE)
         else:
             t_min, t_max, st_lo, st_hi = cached
         if h_target <= st_lo.h:
@@ -741,14 +840,16 @@ class PropertyEngine:
         subcool_K: float = 5.0,
         Q_evap_kW: float = 30.0,
         eta_isentropic: float = 0.72,
+        evap_temp_basis: str = "bubble",
+        cond_temp_basis: str = "bubble",
     ) -> dict[str, float | str]:
         """Compute single-stage vapor-compression refrigeration cycle using REFPROP/CoolProp.
 
-        Returns exact pressures, temperatures, expansion-valve outlet quality x_evap_in,
-        compressor discharge T_cond_in, refrigerant mass flow rate, Q_cond, and COP.
+        Supports explicit ``evap_temp_basis`` / ``cond_temp_basis`` ('bubble' | 'dew' | 'midpoint')
+        for zeotropic blends (e.g. R407C, R454C) so glide references are unambiguous.
         """
-        P_evap = self.saturation_pressure_at_T(refrigerant, T_evap_C)
-        P_cond = self.saturation_pressure_at_T(refrigerant, T_cond_C)
+        P_evap = self.saturation_pressure_at_T(refrigerant, T_evap_C, basis=evap_temp_basis)
+        P_cond = self.saturation_pressure_at_T(refrigerant, T_cond_C, basis=cond_temp_basis)
         sat_e = self.saturation_P(refrigerant, P_evap)
         sat_c = self.saturation_P(refrigerant, P_cond)
 
@@ -798,12 +899,16 @@ class PropertyEngine:
         return {
             "refrigerant": refrigerant,
             "backend": st1.backend_used,
+            "evap_temp_basis": evap_temp_basis,
+            "cond_temp_basis": cond_temp_basis,
             "P_evap_kPa": P_evap,
             "P_cond_kPa": P_cond,
             "T_evap_bub_C": sat_e.T_bub_C,
             "T_evap_dew_C": sat_e.T_dew_C,
+            "evap_glide_K": sat_e.glide_K,
             "T_cond_bub_C": sat_c.T_bub_C,
             "T_cond_dew_C": sat_c.T_dew_C,
+            "cond_glide_K": sat_c.glide_K,
             "T_evap_out_C": T1,
             "T_cond_in_C": st2.T_C,
             "T_cond_out_C": T3,

@@ -43,20 +43,28 @@ from .theme import APP_STYLESHEET, make_app_icon
 
 
 class _SolveWorker(QThread):
-    finishedOk = Signal(object, object)   # (project, SimulationResult)
-    failed = Signal(str)
+    finishedOk = Signal(int, object, object)   # (seq, project_snapshot, SimulationResult)
+    failed = Signal(int, str)                  # (seq, error_msg)
+    cancelled = Signal(int)                    # (seq,)
 
-    def __init__(self, project: PHEProject, engine: PropertyEngine) -> None:
+    def __init__(self, seq: int, project: PHEProject, engine: PropertyEngine) -> None:
         super().__init__()
+        self._seq = seq
         self._project = project
         self._engine = engine
 
     def run(self) -> None:
         try:
-            res = solve_project(self._project, self._engine)
-            self.finishedOk.emit(self._project, res)
+            res = solve_project(
+                self._project,
+                self._engine,
+                cancel_check=self.isInterruptionRequested,
+            )
+            self.finishedOk.emit(self._seq, self._project, res)
+        except InterruptedError:
+            self.cancelled.emit(self._seq)
         except Exception as exc:
-            self.failed.emit(str(exc))
+            self.failed.emit(self._seq, str(exc))
 
 
 class MainWindow(QMainWindow):
@@ -66,14 +74,23 @@ class MainWindow(QMainWindow):
         super().__init__()
         self.setWindowTitle(f"OpenPHE v{__version__} — 开源板式换热器设计仿真软件 (NIST REFPROP + CoolProp)")
         self.setWindowIcon(make_app_icon())
-        self.resize(1420, 880)
+        screen = QApplication.primaryScreen()
+        if screen is not None:
+            avail = screen.availableGeometry()
+            w = min(1420, max(960, avail.width() - 40))
+            h = min(880, max(640, avail.height() - 60))
+            self.resize(w, h)
+        else:
+            self.resize(1420, 880)
 
         self._engine = PropertyEngine(mode="auto")
         self._library = PlateLibrary()
         self._project: PHEProject = make_template_project("glycol_chiller")
+        self._last_snapshot_project: Optional[PHEProject] = None
         self._last_result: Optional[SimulationResult] = None
         self._current_file: Optional[Path] = None
         self._worker: Optional[_SolveWorker] = None
+        self._solve_seq: int = 0
         self._library_calib_mode: str = ""  # Tracks calibration auto-loaded from a library plate
 
         self._build_toolbar()
@@ -240,6 +257,7 @@ class MainWindow(QMainWindow):
         )
 
     def load_project(self, project: PHEProject) -> None:
+        self._solve_seq += 1
         self._project = project
         self._library_calib_mode = ""
         self._rebuild_engine(project.solver.property_backend, project.solver.refprop_path)
@@ -247,6 +265,7 @@ class MainWindow(QMainWindow):
         self.fluid_panel.load_project(project)
         self.corr_panel.load_project(project)
         self.sweep_panel._set_default_range()
+        self._last_snapshot_project = None
         self._last_result = None
         for pv in (self.plate_preview, self.preview_panel, self.flow_preview):
             pv._project = project
@@ -349,43 +368,56 @@ class MainWindow(QMainWindow):
                 P_design_MPa=self.struct_panel.sp_Pdes.value(),
             )
         self.struct_panel.apply_library_entry(entry, n_total=cand.n_total_opt, from_library=from_library)
-        proj = self.collect_project()
+        self._solve_seq += 1
+        seq = self._solve_seq
+        proj = copy.deepcopy(self.collect_project())
         try:
             res = solve_project(proj, self._engine)
-            self._on_solve_finished(proj, res)
+            self._on_solve_finished(seq, proj, res)
         except Exception as exc:
-            self._on_solve_failed(str(exc))
+            self._on_solve_failed(seq, str(exc))
 
     def run_simulation_sync(self) -> SimulationResult:
         """Synchronous solve (used by automated tests or scripting)."""
-        proj = self.collect_project()
-        res = solve_project(proj, self._engine)
-        self._on_solve_finished(proj, res)
+        self._solve_seq += 1
+        seq = self._solve_seq
+        proj = copy.deepcopy(self.collect_project())
+        try:
+            res = solve_project(proj, self._engine)
+        except Exception as exc:
+            self._on_solve_failed(seq, str(exc))
+            raise
+        self._on_solve_finished(seq, proj, res)
         return res
 
     def run_simulation_async(self) -> None:
         if self._worker is not None and self._worker.isRunning():
             return
-        proj = self.collect_project()
-        self._project = proj
+        self._solve_seq += 1
+        seq = self._solve_seq
+        proj_snap = copy.deepcopy(self.collect_project())
         self.btn_run.setEnabled(False)
         self.progress.setRange(0, 0)
         self.lbl_status.setText("正在运行 1D 分段热力与水力耦合求解...")
-        QApplication.processEvents()
 
-        self._worker = _SolveWorker(proj, self._engine)
+        self._worker = _SolveWorker(seq, proj_snap, self._engine)
         self._worker.finishedOk.connect(self._on_solve_finished)
         self._worker.failed.connect(self._on_solve_failed)
+        self._worker.cancelled.connect(self._on_solve_cancelled)
         self._worker.start()
 
-    def _on_solve_finished(self, project: PHEProject, result: SimulationResult) -> None:
-        self._project = project
+    def _on_solve_finished(self, seq: int, project: PHEProject, result: SimulationResult) -> None:
+        if seq != self._solve_seq:
+            return
+        snap = copy.deepcopy(project)
+        self._project = snap
+        self._last_snapshot_project = snap
         self._last_result = result
         self.btn_run.setEnabled(True)
         self.progress.setRange(0, 100)
         self.progress.setValue(100)
-        self.results_panel.show_result(project, result)
-        self._refresh_active_preview(project, result)
+        self.results_panel.show_result(snap, result)
+        self._refresh_active_preview(snap, result)
         self.right_tabs.setCurrentWidget(self.results_panel)
         self.lbl_status.setText(
             f"计算完成 | Q = {result.Q_total_kW:.2f} kW | U = {result.U_avg:.0f} W/(m²·K) | "
@@ -393,12 +425,24 @@ class MainWindow(QMainWindow):
             f"后端: {result.backend_hot} + {result.backend_cold}"
         )
 
-    def _on_solve_failed(self, err_msg: str) -> None:
+    def _on_solve_failed(self, seq: int, err_msg: str) -> None:
+        if seq != self._solve_seq:
+            return
+        self._last_snapshot_project = None
+        self._last_result = None
         self.btn_run.setEnabled(True)
         self.progress.setRange(0, 100)
         self.progress.setValue(0)
         self.lbl_status.setText("计算失败")
         QMessageBox.critical(self, "求解失败", f"计算过程出现异常：\n{err_msg}")
+
+    def _on_solve_cancelled(self, seq: int) -> None:
+        if seq != self._solve_seq:
+            return
+        self.btn_run.setEnabled(True)
+        self.progress.setRange(0, 100)
+        self.progress.setValue(0)
+        self.lbl_status.setText("计算已取消")
 
     def _open_project_dialog(self) -> None:
         fp, _ = QFileDialog.getOpenFileName(self, "打开 OpenPHE 项目", "", "OpenPHE 项目 (*.ophe *.json)")
@@ -428,21 +472,28 @@ class MainWindow(QMainWindow):
         if self._last_result is None:
             QMessageBox.information(self, "提示", "请先点击「▶ 运行计算」生成结果后再导出计算书。")
             return
+        snap = self._last_snapshot_project or self._project
         fp, _ = QFileDialog.getSaveFileName(
-            self, "导出 Excel 工程计算书", f"{self._project.name}_计算书.xlsx", "Excel 工作簿 (*.xlsx)"
+            self, "导出 Excel 工程计算书", f"{snap.name}_计算书.xlsx", "Excel 工作簿 (*.xlsx)"
         )
         if not fp:
             return
         try:
-            out = export_result_excel(self._project, self._last_result, fp)
+            out = export_result_excel(snap, self._last_result, fp)
             QMessageBox.information(self, "导出成功", f"工程计算书已导出至:\n{out}")
         except Exception as exc:
             QMessageBox.warning(self, "导出失败", str(exc))
 
     def closeEvent(self, event) -> None:  # type: ignore[override]
+        self._solve_seq += 1
         if self._worker is not None and self._worker.isRunning():
+            for sig in (self._worker.finishedOk, self._worker.failed, self._worker.cancelled):
+                try:
+                    sig.disconnect()
+                except Exception:
+                    pass
             self._worker.requestInterruption()
-            self._worker.wait(10000)
+            self._worker.wait(5000)
         self.sizing_panel.shutdown_worker()
         self.sweep_panel.shutdown_worker()
         self.calib_panel.shutdown_worker()

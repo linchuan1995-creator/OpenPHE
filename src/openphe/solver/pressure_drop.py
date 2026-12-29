@@ -74,24 +74,37 @@ def port_pressure_drop_Pa(
     side: str = "hot",
     nozzle_layout: str = "U",
 ) -> tuple[float, float]:
-    """Compute manifold/port pressure drop (Pa) and mean port velocity (m/s).
+    """Compute manifold/port pressure drop (Pa) and peak/mean port velocity (m/s).
 
     Standard PHE design rule (Shah & Focke 1988 / VDI Heat Atlas):
     - U-type (same-side headers): K_port = 1.5 velocity heads per pass
     - Z-type (opposite-side headers): K_port = 1.3 velocity heads per pass
+
+    Separates inlet and outlet port losses at their own local densities
+    ``0.5 * K * G_p^2 / (2 * rho_in) + 0.5 * K * G_p^2 / (2 * rho_out)`` so two-phase
+    liquid-in / vapor-out streams preserve the true high-velocity vapor exit head.
     """
     A_port = max(plate.side_geometry(side).A_port_m2, 1e-6)
     G_port = m_dot_kgs / A_port
-    rho_m = max(0.5 * (rho_in + rho_out), 0.1)
-    v_port = G_port / rho_m
+    r_in = max(float(rho_in), 0.1)
+    r_out = max(float(rho_out), 0.1)
+    inv_rho_eff = 0.5 * (1.0 / r_in + 1.0 / r_out)
+    v_port = G_port * inv_rho_eff
     k_port = 1.3 if (nozzle_layout or "U").upper() == "Z" else 1.5
-    dp_Pa = k_port * max(1, int(n_pass)) * (G_port * G_port) / (2.0 * rho_m)
+    dp_Pa = k_port * max(1, int(n_pass)) * (G_port * G_port) * 0.5 * inv_rho_eff
     return dp_Pa, v_port
 
 
-def acceleration_pressure_drop_Pa(G_kg_m2s: float, rho_in: float, rho_out: float) -> float:
-    """Two-phase momentum / acceleration pressure drop (Pa): G^2 * (1/rho_out - 1/rho_in)."""
-    return (G_kg_m2s * G_kg_m2s) * (1.0 / max(rho_out, 0.1) - 1.0 / max(rho_in, 0.1))
+def acceleration_pressure_drop_Pa(
+    G_kg_m2s: float,
+    rho_in: float,
+    rho_out: float,
+    G_out_kg_m2s: float | None = None,
+) -> float:
+    """Two-phase / multi-pass momentum pressure drop (Pa): G_out^2/rho_out - G_in^2/rho_in."""
+    g_in = float(G_kg_m2s)
+    g_out = g_in if G_out_kg_m2s is None else float(G_out_kg_m2s)
+    return (g_out * g_out) / max(rho_out, 0.1) - (g_in * g_in) / max(rho_in, 0.1)
 
 
 def gravity_pressure_drop_Pa(rho_mean: float, L_eff_m: float, flow_upward: bool) -> float:

@@ -95,6 +95,7 @@ def size_single_plate(
     engine: Optional[PropertyEngine] = None,
     plate_override: Optional[PlateGeometry] = None,
     exchanger_type_override: Optional[str] = None,
+    cancel_check: Optional[Callable[[], bool]] = None,
 ) -> SizingCandidate:
     """Find minimum plate count N_total meeting thermal duty (+margin) and pressure drop limits."""
     eng = engine or PropertyEngine(
@@ -144,42 +145,88 @@ def size_single_plate(
     # Build discrete candidate N grid strictly respecting step (do not append off-grid n_hi)
     n_grid = list(range(n_lo, n_hi + 1, step))
 
-    cache: dict[int, SimulationResult] = {}
+    cache_fast: dict[int, SimulationResult] = {}
+    cache_full: dict[int, SimulationResult] = {}
 
     def _eval_n(n_val: int, fast: bool = True) -> SimulationResult:
-        if (not fast) or (n_val not in cache):
+        if fast:
+            if n_val not in cache_fast:
+                p = copy.deepcopy(proj)
+                p.assembly.n_total = n_val
+                p.solver.n_segments = min(22, orig_nseg)
+                cache_fast[n_val] = solve_project(p, eng, cancel_check=cancel_check)
+            return cache_fast[n_val]
+        if n_val not in cache_full:
             p = copy.deepcopy(proj)
             p.assembly.n_total = n_val
-            p.solver.n_segments = min(22, orig_nseg) if fast else orig_nseg
-            res = solve_project(p, eng)
-            if fast:
-                cache[n_val] = res
-            return res
-        return cache[n_val]
+            p.solver.n_segments = orig_nseg
+            cache_full[n_val] = solve_project(p, eng, cancel_check=cancel_check)
+        return cache_full[n_val]
 
-    # Check upper bound first
-    r_max = _eval_n(n_grid[-1], fast=True)
-    if r_max.Q_total_kW < Q_req:
-        r_final = _eval_n(n_grid[-1], fast=False)
-        margin = 100.0 * (r_final.Q_total_kW - Q_target) / max(Q_target, 0.1)
-        if not r_final.converged:
-            status = "未收敛/夹点"
-        elif not getattr(r_final, "property_domain_valid", True):
-            status = "物性越界/压力无效"
-        else:
-            status = "面积不足" if r_final.Q_total_kW < Q_target else "余量不足"
-        return SizingCandidate(
-            plate=proj.plate, exchanger_type=proj.assembly.exchanger_type,
-            feasible=False, status=status, n_total_opt=n_grid[-1],
-            Q_target_kW=Q_target, Q_achieved_kW=r_final.Q_total_kW, margin_pct=margin,
-            A_total_m2=r_final.A_total_m2, U_avg=r_final.U_avg,
-            T_hot_out_C=r_final.T_hot_out_C, T_cold_out_C=r_final.T_cold_out_C,
-            dP_hot_kPa=r_final.dp_hot.hydraulic_kPa, dP_cold_kPa=r_final.dp_cold.hydraulic_kPa,
-            v_port_hot=r_final.v_port_hot, v_port_cold=r_final.v_port_cold,
-            result=r_final,
+    def _dp_passes_final(res: SimulationResult) -> bool:
+        return (not req.enforce_dp_limit) or (
+            res.dp_hot.hydraulic_kPa <= req.dp_hot_max_kPa * 1.005
+            and res.dp_cold.hydraulic_kPa <= req.dp_cold_max_kPa * 1.005
         )
 
-    # Phase 1: Binary search smallest index where converged Q >= Q_req
+    def _is_final_feasible(res: SimulationResult) -> bool:
+        return (
+            bool(res.converged)
+            and bool(getattr(res, "property_domain_valid", True))
+            and (res.Q_total_kW >= Q_req * 0.999)
+            and _dp_passes_final(res)
+        )
+
+    def _build_cand(n_val: int, res: SimulationResult) -> SizingCandidate:
+        margin = 100.0 * (res.Q_total_kW - Q_target) / max(Q_target, 0.1)
+        conv_ok = bool(res.converged)
+        prop_ok = bool(getattr(res, "property_domain_valid", True))
+        dp_ok_f = _dp_passes_final(res)
+        q_meets_req = res.Q_total_kW >= Q_req * 0.999
+        q_meets_tgt = res.Q_total_kW >= Q_target * 0.999
+        feasible = conv_ok and prop_ok and dp_ok_f and q_meets_req
+        if feasible:
+            status = "满足设计"
+        elif not conv_ok:
+            status = "未收敛/夹点"
+        elif not prop_ok:
+            status = "物性越界/压力无效"
+        elif not dp_ok_f:
+            status = "压降超限"
+        elif q_meets_tgt and not q_meets_req:
+            status = "余量不足"
+        else:
+            status = "面积不足"
+        return SizingCandidate(
+            plate=proj.plate, exchanger_type=proj.assembly.exchanger_type,
+            feasible=feasible, status=status, n_total_opt=n_val,
+            Q_target_kW=Q_target, Q_achieved_kW=res.Q_total_kW, margin_pct=margin,
+            A_total_m2=res.A_total_m2, U_avg=res.U_avg,
+            T_hot_out_C=res.T_hot_out_C, T_cold_out_C=res.T_cold_out_C,
+            dP_hot_kPa=res.dp_hot.hydraulic_kPa, dP_cold_kPa=res.dp_cold.hydraulic_kPa,
+            v_port_hot=res.v_port_hot, v_port_cold=res.v_port_cold,
+            result=res,
+        )
+
+    # Check upper bound on coarse grid first; if coarse undershoots, verify full-res before rejecting (#19)
+    r_max_fast = _eval_n(n_grid[-1], fast=True)
+    if r_max_fast.Q_total_kW < Q_req:
+        r_max_full = _eval_n(n_grid[-1], fast=False)
+        if not _is_final_feasible(r_max_full):
+            return _build_cand(n_grid[-1], r_max_full)
+        # Full resolution passed at upper bound even though coarse grid undershot: step downward to find minimum N
+        idx_opt = len(n_grid) - 1
+        r_final = r_max_full
+        while idx_opt > 0:
+            r_prev = _eval_n(n_grid[idx_opt - 1], fast=False)
+            if _is_final_feasible(r_prev):
+                idx_opt -= 1
+                r_final = r_prev
+            else:
+                break
+        return _build_cand(n_grid[idx_opt], r_final)
+
+    # Phase 1: Binary search smallest index where converged Q >= Q_req on coarse grid
     lo_i, hi_i = 0, len(n_grid) - 1
     while lo_i < hi_i:
         mid = (lo_i + hi_i) // 2
@@ -192,66 +239,40 @@ def size_single_plate(
 
     # Phase 2: If pressure drop exceeds allowable limit, bisect upward to drop velocity/dP
     idx_opt = idx_q
-    dp_ok = True
     if req.enforce_dp_limit:
-        def _dp_passes(res: SimulationResult) -> bool:
+        def _dp_passes_fast(res: SimulationResult) -> bool:
             return (res.dp_hot.hydraulic_kPa <= req.dp_hot_max_kPa) and (res.dp_cold.hydraulic_kPa <= req.dp_cold_max_kPa)
 
-        if not _dp_passes(_eval_n(n_grid[idx_q], fast=True)):
-            if not _dp_passes(r_max):
-                dp_ok = False
+        if not _dp_passes_fast(_eval_n(n_grid[idx_q], fast=True)):
+            if not _dp_passes_fast(r_max_fast):
                 idx_opt = len(n_grid) - 1
             else:
                 lo_d, hi_d = idx_q, len(n_grid) - 1
                 while lo_d < hi_d:
                     mid = (lo_d + hi_d) // 2
-                    if _dp_passes(_eval_n(n_grid[mid], fast=True)):
+                    if _dp_passes_fast(_eval_n(n_grid[mid], fast=True)):
                         hi_d = mid
                     else:
                         lo_d = mid + 1
                 idx_opt = lo_d
 
-    n_opt = n_grid[idx_opt]
-    r_final = _eval_n(n_opt, fast=False)
-    # Re-verify full-resolution result against Q_req; step up if fast-grid discretization slightly undershot
-    while r_final.Q_total_kW < Q_req * 0.999 and idx_opt + 1 < len(n_grid):
-        idx_opt += 1
-        n_opt = n_grid[idx_opt]
-        r_final = _eval_n(n_opt, fast=False)
-
-    margin = 100.0 * (r_final.Q_total_kW - Q_target) / max(Q_target, 0.1)
-    dp_actually_ok = (not req.enforce_dp_limit) or (
-        r_final.dp_hot.hydraulic_kPa <= req.dp_hot_max_kPa * 1.005
-        and r_final.dp_cold.hydraulic_kPa <= req.dp_cold_max_kPa * 1.005
-    )
-    conv_ok = bool(r_final.converged)
-    prop_ok = bool(getattr(r_final, "property_domain_valid", True))
-    q_meets_req = r_final.Q_total_kW >= Q_req * 0.999
-    q_meets_tgt = r_final.Q_total_kW >= Q_target * 0.999
-    feasible = conv_ok and prop_ok and dp_ok and dp_actually_ok and q_meets_req
-    if feasible:
-        status = "满足设计"
-    elif not conv_ok:
-        status = "未收敛/夹点"
-    elif not prop_ok:
-        status = "物性越界/压力无效"
-    elif not dp_actually_ok:
-        status = "压降超限"
-    elif q_meets_tgt and not q_meets_req:
-        status = "余量不足"
+    # Full-resolution verification & unified feasibility scan (covers Q, dP, convergence, and property domain)
+    r_final = _eval_n(n_grid[idx_opt], fast=False)
+    if not _is_final_feasible(r_final):
+        while (not _is_final_feasible(r_final)) and idx_opt + 1 < len(n_grid):
+            idx_opt += 1
+            r_final = _eval_n(n_grid[idx_opt], fast=False)
     else:
-        status = "面积不足"
+        # Check immediate smaller grid point(s) in case coarse grid slightly over-estimated dP or under-estimated Q
+        while idx_opt > 0:
+            r_prev = _eval_n(n_grid[idx_opt - 1], fast=False)
+            if _is_final_feasible(r_prev):
+                idx_opt -= 1
+                r_final = r_prev
+            else:
+                break
 
-    return SizingCandidate(
-        plate=proj.plate, exchanger_type=proj.assembly.exchanger_type,
-        feasible=feasible, status=status, n_total_opt=n_opt,
-        Q_target_kW=Q_target, Q_achieved_kW=r_final.Q_total_kW, margin_pct=margin,
-        A_total_m2=r_final.A_total_m2, U_avg=r_final.U_avg,
-        T_hot_out_C=r_final.T_hot_out_C, T_cold_out_C=r_final.T_cold_out_C,
-        dP_hot_kPa=r_final.dp_hot.hydraulic_kPa, dP_cold_kPa=r_final.dp_cold.hydraulic_kPa,
-        v_port_hot=r_final.v_port_hot, v_port_cold=r_final.v_port_cold,
-        result=r_final,
-    )
+    return _build_cand(n_grid[idx_opt], r_final)
 
 
 def screen_plate_library(
@@ -308,6 +329,7 @@ def screen_plate_library(
             cand = size_single_plate(
                 proj_entry, sub_req, engine=eng,
                 plate_override=entry.plate, exchanger_type_override=entry.exchanger_type,
+                cancel_check=cancel_check,
             )
             cand.source_entry = copy.deepcopy(entry)
             candidates.append(cand)

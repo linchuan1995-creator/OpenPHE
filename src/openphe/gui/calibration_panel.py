@@ -42,6 +42,7 @@ from ..solver.calibration import (
 class _CalibrationWorker(QThread):
     finishedOk = Signal(object)
     failed = Signal(str)
+    cancelled = Signal()
 
     def __init__(self, project: PHEProject, pts: list[CalibrationPoint], eng: PropertyEngine, mode: str) -> None:
         super().__init__()
@@ -52,8 +53,16 @@ class _CalibrationWorker(QThread):
 
     def run(self) -> None:
         try:
-            res = run_calibration(self._project, self._pts, self._eng, fit_mode=self._mode)
+            res = run_calibration(
+                self._project,
+                self._pts,
+                self._eng,
+                fit_mode=self._mode,
+                cancel_check=self.isInterruptionRequested,
+            )
             self.finishedOk.emit(res)
+        except InterruptedError:
+            self.cancelled.emit()
         except Exception as exc:
             self.failed.emit(str(exc))
 
@@ -315,6 +324,11 @@ class CalibrationPanel(QWidget):
 
     def shutdown_worker(self) -> None:
         if self._worker is not None and self._worker.isRunning():
+            for sig in (self._worker.finishedOk, self._worker.failed, self._worker.cancelled):
+                try:
+                    sig.disconnect()
+                except Exception:
+                    pass
             self._worker.requestInterruption()
             self._worker.wait(5000)
 
@@ -336,6 +350,7 @@ class CalibrationPanel(QWidget):
         self._worker = _CalibrationWorker(self._get_project(), pts, self._get_engine(), mode)
         self._worker.finishedOk.connect(self._on_fit_done)
         self._worker.failed.connect(self._on_fit_failed)
+        self._worker.cancelled.connect(self._on_fit_cancelled)
         self._worker.start()
 
     def _on_fit_done(self, res: CalibrationResult) -> None:
@@ -348,6 +363,11 @@ class CalibrationPanel(QWidget):
         self.pbar_fit.setVisible(False)
         self.lbl_status.setText("标定拟合失败")
         QMessageBox.warning(self, "标定拟合失败", err)
+
+    def _on_fit_cancelled(self) -> None:
+        self.btn_fit.setEnabled(True)
+        self.pbar_fit.setVisible(False)
+        self.lbl_status.setText("标定拟合已取消")
 
     def _run_fit(self) -> None:
         """Synchronous calibration fit (used by scripting & automated tests)."""

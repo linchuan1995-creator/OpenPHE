@@ -15,7 +15,7 @@ import copy
 import csv
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
 
 from openpyxl import load_workbook
 from scipy.optimize import least_squares
@@ -199,6 +199,7 @@ def run_calibration(
     points: list[CalibrationPoint],
     engine: Optional[PropertyEngine] = None,
     fit_mode: str = "scale",
+    cancel_check: Optional[Callable[[], bool]] = None,
 ) -> CalibrationResult:
     """Fit correlation parameters against experimental bench test points."""
     if not points:
@@ -209,20 +210,41 @@ def run_calibration(
     if not (has_q or has_dp):
         return CalibrationResult(False, "实测点中缺少有效的换热量 Q 或压降 ΔP（均 ≤ 0），无法执行标定拟合")
 
-    if fit_mode == "power_law" and len(points) < 2:
-        return CalibrationResult(
-            False,
-            "自定义幂律拟合 (C, m, K1, n1) 至少需要 2 组不同工况的实测点；单点数据请改用双倍率 (scale) 标定",
-            fit_mode="power_law",
-        )
+    if fit_mode == "power_law":
+        if len(points) < 2:
+            return CalibrationResult(
+                False,
+                "自定义幂律拟合 (C, m, K1, n1) 至少需要 2 组不同工况的实测点；单点数据请改用双倍率 (scale) 标定",
+                fit_mode="power_law",
+            )
+        distinct_flows = {
+            (round(float(p.hot_flow), 4), str(p.hot_unit), round(float(p.cold_flow), 4), str(p.cold_unit))
+            for p in points
+        }
+        if len(distinct_flows) < 2:
+            return CalibrationResult(
+                False,
+                "幂律拟合要求至少 2 组不同流量的实测点才能独立辨识系数 C 与雷诺数指数 m（重复同一流量请改用双倍率 scale 标定）",
+                fit_mode="power_law",
+            )
 
     eng = engine or PropertyEngine(
         mode=base_project.solver.property_backend,
         refprop_path=base_project.solver.refprop_path,
     )
 
+    def _jac_ill_conditioned(jac) -> bool:
+        try:
+            import numpy as np
+            sv = np.linalg.svd(jac, compute_uv=False)
+            return len(sv) >= 2 and (sv[0] <= 1e-12 or (sv[-1] / sv[0]) < 1e-4)
+        except Exception:
+            return False
+
     if fit_mode == "power_law" and len(points) >= 2:
         def _eval_pl(pt: CalibrationPoint, C: float, m: float, K1: float, n1: float):
+            if cancel_check is not None and cancel_check():
+                raise InterruptedError("标定计算已取消")
             proj = copy.deepcopy(base_project)
             proj.operating.hot.flow_value = pt.hot_flow
             proj.operating.hot.flow_unit = pt.hot_unit
@@ -239,7 +261,7 @@ def run_calibration(
             proj.solver.custom_K1 = K1
             proj.solver.custom_n1 = n1
             proj.solver.n_segments = min(20, max(14, proj.solver.n_segments))
-            return solve_project(proj, eng)
+            return solve_project(proj, eng, cancel_check=cancel_check)
 
         def res_pl(params):
             C, m = float(params[0]), float(params[1])
@@ -248,12 +270,13 @@ def run_calibration(
             out: list[float] = []
             for pt in points:
                 sim = _eval_pl(pt, C, m, K1, n1)
+                pen = 0.0 if (sim.converged and getattr(sim, "property_domain_valid", True)) else 2.0
                 if pt.Q_meas_kW > 0:
-                    out.append((sim.Q_total_kW - pt.Q_meas_kW) / max(pt.Q_meas_kW, 0.1))
+                    out.append((sim.Q_total_kW - pt.Q_meas_kW) / max(pt.Q_meas_kW, 0.1) + pen)
                 if pt.dP_hot_meas_kPa > 0:
-                    out.append((sim.dp_hot.hydraulic_kPa - pt.dP_hot_meas_kPa) / max(pt.dP_hot_meas_kPa, 0.5))
+                    out.append((sim.dp_hot.hydraulic_kPa - pt.dP_hot_meas_kPa) / max(pt.dP_hot_meas_kPa, 0.5) + pen)
                 if pt.dP_cold_meas_kPa > 0:
-                    out.append((sim.dp_cold.hydraulic_kPa - pt.dP_cold_meas_kPa) / max(pt.dP_cold_meas_kPa, 0.5))
+                    out.append((sim.dp_cold.hydraulic_kPa - pt.dP_cold_meas_kPa) / max(pt.dP_cold_meas_kPa, 0.5) + pen)
             return out or [0.0]
 
         if has_dp:
@@ -270,15 +293,24 @@ def run_calibration(
 
         sims = [_eval_pl(pt, C_fit, m_fit, K1_fit, n1_fit) for pt in points]
         comps, q_mape, dp_mape = _build_comparisons(points, sims)
-        bound_note = ""
+        all_valid = all(s.converged and getattr(s, "property_domain_valid", True) for s in sims)
+        notes: list[str] = []
         if C_fit <= 0.055 or C_fit >= 2.45 or m_fit <= 0.36 or m_fit >= 0.94:
-            bound_note = "（提示：拟合参数触及搜索边界，建议补充多组不同流速测点以提升辨识度）"
+            notes.append("拟合参数触及搜索边界，建议补充宽流速范围测点")
+        if _jac_ill_conditioned(opt.jac):
+            notes.append("雅可比矩阵条件数较差，参数辨识度偏低")
+        if not opt.success:
+            notes.append(f"优化器未完全收敛: {opt.message}")
+        if not all_valid:
+            notes.append("部分终解工况未收敛或物性域越界，禁止发布标定")
+        ok = bool(opt.success) and all_valid
+        note_str = f"（{'；'.join(notes)}）" if notes else ""
         msg = (
-            f"幂律标定完成：C={C_fit:.4f}, m={m_fit:.3f}, K1={K1_fit:.3f}, n1={n1_fit:.3f} "
-            f"（Q 平均绝对误差 {q_mape:.2f}%，ΔP 平均误差 {dp_mape:.2f}%）{bound_note}"
+            f"幂律标定{'完成' if ok else '未通过检验'}：C={C_fit:.4f}, m={m_fit:.3f}, K1={K1_fit:.3f}, n1={n1_fit:.3f} "
+            f"（Q 平均绝对误差 {q_mape:.2f}%，ΔP 平均误差 {dp_mape:.2f}%）{note_str}"
         )
         return CalibrationResult(
-            success=True, message=msg, fit_mode="power_law",
+            success=ok, message=msg, fit_mode="power_law",
             calib_ht_scale=1.0, calib_dp_scale=1.0,
             custom_C=C_fit, custom_m=m_fit, custom_n=base_project.solver.custom_n,
             custom_K1=K1_fit, custom_n1=n1_fit,
@@ -287,6 +319,8 @@ def run_calibration(
 
     # Default "scale" mode: fit global ht and dp multipliers
     def _eval_scale(pt: CalibrationPoint, ht_s: float, dp_s: float):
+        if cancel_check is not None and cancel_check():
+            raise InterruptedError("标定计算已取消")
         proj = copy.deepcopy(base_project)
         proj.operating.hot.flow_value = pt.hot_flow
         proj.operating.hot.flow_unit = pt.hot_unit
@@ -297,7 +331,7 @@ def run_calibration(
         proj.solver.calib_ht_scale = ht_s
         proj.solver.calib_dp_scale = dp_s
         proj.solver.n_segments = min(22, max(16, proj.solver.n_segments))
-        return solve_project(proj, eng)
+        return solve_project(proj, eng, cancel_check=cancel_check)
 
     def res_scale(params):
         ht_s = float(params[0])
@@ -305,12 +339,13 @@ def run_calibration(
         out: list[float] = []
         for pt in points:
             sim = _eval_scale(pt, ht_s, dp_s)
+            pen = 0.0 if (sim.converged and getattr(sim, "property_domain_valid", True)) else 2.0
             if pt.Q_meas_kW > 0:
-                out.append((sim.Q_total_kW - pt.Q_meas_kW) / max(pt.Q_meas_kW, 0.1))
+                out.append((sim.Q_total_kW - pt.Q_meas_kW) / max(pt.Q_meas_kW, 0.1) + pen)
             if pt.dP_hot_meas_kPa > 0:
-                out.append((sim.dp_hot.hydraulic_kPa - pt.dP_hot_meas_kPa) / max(pt.dP_hot_meas_kPa, 0.5))
+                out.append((sim.dp_hot.hydraulic_kPa - pt.dP_hot_meas_kPa) / max(pt.dP_hot_meas_kPa, 0.5) + pen)
             if pt.dP_cold_meas_kPa > 0:
-                out.append((sim.dp_cold.hydraulic_kPa - pt.dP_cold_meas_kPa) / max(pt.dP_cold_meas_kPa, 0.5))
+                out.append((sim.dp_cold.hydraulic_kPa - pt.dP_cold_meas_kPa) / max(pt.dP_cold_meas_kPa, 0.5) + pen)
         return out or [0.0]
 
     x0 = [base_project.solver.calib_ht_scale, base_project.solver.calib_dp_scale] if has_dp else [base_project.solver.calib_ht_scale]
@@ -322,12 +357,20 @@ def run_calibration(
 
     sims = [_eval_scale(pt, ht_fit, dp_fit) for pt in points]
     comps, q_mape, dp_mape = _build_comparisons(points, sims)
+    all_valid = all(s.converged and getattr(s, "property_domain_valid", True) for s in sims)
+    ok = bool(opt.success) and all_valid
+    fail_notes: list[str] = []
+    if not opt.success:
+        fail_notes.append(f"优化器未收敛: {opt.message}")
+    if not all_valid:
+        fail_notes.append("部分终解未收敛或物性域越界")
+    note_str = f"（{'；'.join(fail_notes)}）" if fail_notes else ""
     msg = (
-        f"双倍率标定完成：传热修正 = {ht_fit:.4f}，压降修正 = {dp_fit:.4f} "
-        f"（Q 平均绝对误差 {q_mape:.2f}%，ΔP 平均误差 {dp_mape:.2f}%）"
+        f"双倍率标定{'完成' if ok else '未通过检验'}：传热修正 = {ht_fit:.4f}，压降修正 = {dp_fit:.4f} "
+        f"（Q 平均绝对误差 {q_mape:.2f}%，ΔP 平均误差 {dp_mape:.2f}%）{note_str}"
     )
     return CalibrationResult(
-        success=True, message=msg, fit_mode="scale",
+        success=ok, message=msg, fit_mode="scale",
         calib_ht_scale=ht_fit, calib_dp_scale=dp_fit,
         custom_C=base_project.solver.custom_C,
         custom_m=base_project.solver.custom_m,

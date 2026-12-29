@@ -7,15 +7,17 @@ delete, and share their own measured or catalog plate specifications freely.
 
 from __future__ import annotations
 
+import contextlib
 import csv
 import json
 import os
 import shutil
 import sys
+import tempfile
 import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 from .plate import PlateGeometry
 
@@ -353,6 +355,54 @@ class PlateLibrary:
         except Exception as exc:
             self.load_warning = f"初始化保存板片库失败: {exc}"
 
+    @contextlib.contextmanager
+    def _file_lock(self) -> Iterator[None]:
+        """Advisory cross-process / cross-instance lock on a sidecar .lock file."""
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        lock_path = self.path.with_name(f"{self.path.name}.lock")
+        fh = lock_path.open("a+b")
+        try:
+            if os.name == "nt":
+                import msvcrt
+
+                fh.seek(0)
+                msvcrt.locking(fh.fileno(), msvcrt.LK_LOCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+            yield
+        finally:
+            try:
+                if os.name == "nt":
+                    import msvcrt
+
+                    fh.seek(0)
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+                else:
+                    import fcntl
+
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+            except Exception:
+                pass
+            fh.close()
+
+    def _read_disk_state(self) -> tuple[list[PlateLibraryEntry], set[str]] | None:
+        """Read current on-disk entries & deleted_builtins without modifying self."""
+        if not self.path.is_file():
+            return None
+        try:
+            raw = json.loads(self.path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                items = raw.get("plates", [])
+                deleted = set(raw.get("deleted_builtins", []))
+            else:
+                items = raw
+                deleted = set()
+            return [PlateLibraryEntry.from_dict(x) for x in items], deleted
+        except Exception:
+            return None
+
     def save(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         payload = {
@@ -360,48 +410,75 @@ class PlateLibrary:
             "deleted_builtins": sorted(self.deleted_builtins),
             "plates": [e.to_dict() for e in self.entries],
         }
-        tmp = self.path.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-        os.replace(tmp, self.path)
+        tmp_path: str | None = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                dir=str(self.path.parent),
+                prefix=f".{self.path.stem}.",
+                suffix=".tmp",
+                delete=False,
+            ) as tf:
+                tmp_path = tf.name
+                json.dump(payload, tf, ensure_ascii=False, indent=2)
+                tf.flush()
+                os.fsync(tf.fileno())
+            os.replace(tmp_path, self.path)
+            tmp_path = None
+        finally:
+            if tmp_path is not None:
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
 
     def upsert(self, entry: PlateLibraryEntry, preserve_calibration: bool = True) -> None:
-        self.deleted_builtins.discard(entry.plate.name)
-        for i, existing in enumerate(self.entries):
-            if existing.plate.name == entry.plate.name and existing.exchanger_type == entry.exchanger_type:
-                # Preserve existing bench calibration when saving plain geometry updates
-                if preserve_calibration and existing.is_calibrated and not entry.is_calibrated:
-                    entry.calib_mode = existing.calib_mode
-                    entry.calib_ht_scale = existing.calib_ht_scale
-                    entry.calib_dp_scale = existing.calib_dp_scale
-                    entry.custom_C = existing.custom_C
-                    entry.custom_m = existing.custom_m
-                    entry.custom_n = existing.custom_n
-                    entry.custom_K1 = existing.custom_K1
-                    entry.custom_n1 = existing.custom_n1
-                    entry.calib_mape_pct = existing.calib_mape_pct
-                    entry.calib_note = existing.calib_note
-                    entry.calib_base_corr_hot = existing.calib_base_corr_hot
-                    entry.calib_base_corr_cold = existing.calib_base_corr_cold
-                self.entries[i] = entry
-                self.save()
-                return
-        self.entries.append(entry)
-        self.save()
+        with self._file_lock():
+            disk = self._read_disk_state()
+            if disk is not None:
+                self.entries, self.deleted_builtins = disk
+            self.deleted_builtins.discard(entry.plate.name)
+            for i, existing in enumerate(self.entries):
+                if existing.plate.name == entry.plate.name and existing.exchanger_type == entry.exchanger_type:
+                    # Preserve existing bench calibration when saving plain geometry updates
+                    if preserve_calibration and existing.is_calibrated and not entry.is_calibrated:
+                        entry.calib_mode = existing.calib_mode
+                        entry.calib_ht_scale = existing.calib_ht_scale
+                        entry.calib_dp_scale = existing.calib_dp_scale
+                        entry.custom_C = existing.custom_C
+                        entry.custom_m = existing.custom_m
+                        entry.custom_n = existing.custom_n
+                        entry.custom_K1 = existing.custom_K1
+                        entry.custom_n1 = existing.custom_n1
+                        entry.calib_mape_pct = existing.calib_mape_pct
+                        entry.calib_note = existing.calib_note
+                        entry.calib_base_corr_hot = existing.calib_base_corr_hot
+                        entry.calib_base_corr_cold = existing.calib_base_corr_cold
+                    self.entries[i] = entry
+                    self.save()
+                    return
+            self.entries.append(entry)
+            self.save()
 
     def delete_by_name(self, name: str, exchanger_type: str | None = None) -> bool:
-        before = len(self.entries)
-        removed = [
-            e for e in self.entries
-            if e.plate.name == name and (exchanger_type is None or e.exchanger_type == exchanger_type)
-        ]
-        self.entries = [e for e in self.entries if e not in removed]
-        if len(self.entries) != before:
-            for e in removed:
-                if e.is_builtin:
-                    self.deleted_builtins.add(e.plate.name)
-            self.save()
-            return True
-        return False
+        with self._file_lock():
+            disk = self._read_disk_state()
+            if disk is not None:
+                self.entries, self.deleted_builtins = disk
+            before = len(self.entries)
+            removed = [
+                e for e in self.entries
+                if e.plate.name == name and (exchanger_type is None or e.exchanger_type == exchanger_type)
+            ]
+            self.entries = [e for e in self.entries if e not in removed]
+            if len(self.entries) != before:
+                for e in removed:
+                    if e.is_builtin:
+                        self.deleted_builtins.add(e.plate.name)
+                self.save()
+                return True
+            return False
 
     def export_csv(self, filepath: str | Path) -> Path:
         out = Path(filepath)
