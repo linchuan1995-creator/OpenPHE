@@ -185,7 +185,7 @@ CORRELATION_METADATA: dict[str, dict[str, str]] = {
 
 def default_benchmark_json_path() -> Path:
     """Locate bundled ``data/experimental_benchmarks.json`` across dev & PyInstaller builds."""
-    candidates: list[Path] = []
+    candidates: list[Path] = [Path(__file__).resolve().parents[1] / "data" / "experimental_benchmarks.json"]
     if getattr(sys, "frozen", False):
         meipass = getattr(sys, "_MEIPASS", "")
         if meipass:
@@ -418,9 +418,15 @@ def run_experimental_validation(
                             str(pt["id"]), ds_id, regime, fluid, c, "h_W_m2K", h_exp, h_pred, err,
                         ), cite_short)
                 elif regime == "condensation" and h_exp > 0:
-                    dT_f = max(1.5, min(15.0, q_W / max(h_exp, 500.0)))
                     for c in cond_corrs:
-                        h_pred = eval_condensation(c, pl, sat, G, x, settings, dT_film_K=dT_f)
+                        # Close the film balance without using the target coefficient.
+                        dT_f = 5.0
+                        for _ in range(25):
+                            h_pred = eval_condensation(c, pl, sat, G, x, settings, dT_film_K=dT_f)
+                            updated = q_W / max(h_pred, 1e-9)
+                            if abs(updated - dT_f) < 1e-6:
+                                break
+                            dT_f = updated
                         err = 100.0 * (h_pred - h_exp) / h_exp
                         _add(c, "condensation", BenchmarkPointResult(
                             str(pt["id"]), ds_id, regime, fluid, c, "h_W_m2K", h_exp, h_pred, err,
@@ -467,6 +473,10 @@ _CACHED_VALIDATION_MAP: Optional[dict[tuple[str, str], CorrelationValidationStat
 
 def get_cached_validation_map(engine: Optional[PropertyEngine] = None) -> dict[tuple[str, str], CorrelationValidationStats]:
     """Return lazily computed & cached ``(corr_id, category) -> CorrelationValidationStats`` map."""
+    if engine is not None:
+        if not hasattr(engine, "_validation_stats"):
+            engine._validation_stats = {(s.corr_id, s.category): s for s in run_experimental_validation(engine=engine)}
+        return engine._validation_stats
     global _CACHED_VALIDATION_MAP
     if _CACHED_VALIDATION_MAP is None:
         stats = run_experimental_validation(engine=engine)

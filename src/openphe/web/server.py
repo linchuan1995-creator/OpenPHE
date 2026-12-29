@@ -3,6 +3,13 @@
 from __future__ import annotations
 
 import copy
+import logging
+import secrets
+import time
+from collections import OrderedDict
+from contextvars import ContextVar
+
+from starlette.requests import Request
 import io
 import math
 import os
@@ -10,7 +17,8 @@ import tempfile
 import threading
 from dataclasses import asdict
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Optional, Literal
+from ..properties.catalog import checked_solution_id
 
 import numpy as np
 from fastapi import FastAPI, HTTPException
@@ -120,12 +128,14 @@ def _serialize_result(proj: PHEProject, res: SimulationResult, engine: PropertyE
 
 
 class SizingPayload(BaseModel):
+    strict_minimum: bool = False
     project: dict[str, Any]
     mode: str = "single"            # "single" | "library"
     type_filter: str = "all"        # "all" | "brazed" | "gasketed"
     target_mode: str = "Q_kW"       # "Q_kW" | "T_hot_out" | "T_cold_out"
     target_value: float = 180.0
     safety_margin_pct: float = 10.0
+    n_step: int = 2
     n_min: int = 10
     n_max: int = 160
     dp_hot_max_kPa: float = 50.0
@@ -160,9 +170,70 @@ class ConcPreviewPayload(BaseModel):
 
 
 class PsatPayload(BaseModel):
+    basis: Literal["bubble", "dew", "midpoint"] = "bubble"
     fluid_id: str
     T_C: float = 5.0
     backend: str = "auto"
+
+
+_deadline: ContextVar[float] = ContextVar("openphe_deadline", default=math.inf)
+
+
+def _cancelled() -> bool:
+    return time.monotonic() >= _deadline.get()
+
+
+class _ApiBudget:
+    """Bound the raw request before JSON decoding, including chunked uploads."""
+
+    def __init__(self, app):
+        self.app = app
+        self.slots = threading.BoundedSemaphore(4)
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http" or not scope["path"].startswith("/api/"):
+            return await self.app(scope, receive, send)
+        request = Request(scope, receive)
+        if not self.slots.acquire(blocking=False):
+            return await JSONResponse({"detail": "计算队列已满"}, 503)(scope, receive, send)
+        token = _deadline.set(time.monotonic() + 300)
+        try:
+            if request.method == "POST":
+                origin = request.headers.get("origin")
+                if origin and origin != f"{request.url.scheme}://{request.url.netloc}":
+                    return await JSONResponse({"detail": "请使用同源请求"}, 403)(scope, receive, send)
+                data = bytearray()
+                async for chunk in request.stream():
+                    if len(data) + len(chunk) > 1024 * 1024:
+                        return await JSONResponse({"detail": "请求内容过大"}, 413)(scope, receive, send)
+                    data.extend(chunk)
+                consumed = False
+
+                async def replay():
+                    nonlocal consumed
+                    if consumed:
+                        return await receive()
+                    consumed = True
+                    return {"type": "http.request", "body": bytes(data), "more_body": False}
+
+                return await self.app(scope, replay, send)
+            return await self.app(scope, receive, send)
+        finally:
+            _deadline.reset(token)
+            self.slots.release()
+
+
+def _api_error(exc: Exception) -> HTTPException:
+    if isinstance(exc, HTTPException):
+        return exc
+    if isinstance(exc, InterruptedError):
+        return HTTPException(504, "计算超时，请缩小计算范围")
+    if isinstance(exc, ValueError):
+        msg = str(exc).strip().splitlines()[0][:240] if str(exc).strip() else ""
+        if msg and "\\" not in msg and "Traceback" not in msg:
+            return HTTPException(400, msg)
+    logging.getLogger(__name__).info("OpenPHE request rejected", exc_info=True)
+    return HTTPException(400, "计算未完成，请检查工质、流量、几何及计算范围")
 
 
 def create_app() -> FastAPI:
@@ -171,6 +242,23 @@ def create_app() -> FastAPI:
         version=__version__,
         description="Open-source Plate Heat Exchanger (BPHE/GPHE) Thermal-Hydraulic Calculation Engine & Browser Visualization",
     )
+
+    app.add_middleware(_ApiBudget)
+    snapshot_lock = threading.Lock()
+    snapshots = OrderedDict()
+
+    def _export_input(body):
+        if "run_id" in body:
+            with snapshot_lock:
+                item = snapshots.get(body["run_id"])
+                if item is None or time.monotonic() - item[0] > 1800:
+                    raise HTTPException(410, "结果快照已过期，请重新计算")
+                return copy.deepcopy(item[1:])
+        # Legacy clients explicitly request a fresh calculation.
+        proj = PHEProject.from_dict(body)
+        _validate_project_budget(proj)
+        eng = _get_engine(proj.solver.property_backend)
+        return proj, solve_project(proj, eng, cancel_check=_cancelled)
 
     engine_lock = threading.Lock()
     library_lock = threading.Lock()
@@ -181,9 +269,9 @@ def create_app() -> FastAPI:
 
     def _validate_project_budget(proj: PHEProject) -> None:
         """Enforce safe server-side bounds on plate count, passes, segments, and refprop_path."""
-        if readonly_library or disable_refprop:
-            # Never allow remote clients to probe arbitrary server filesystem paths
-            proj.solver.refprop_path = ""
+        proj.solver.refprop_path = ""
+        if not 1 <= proj.solver.max_iter <= 2000:
+            raise ValueError("迭代上限超出范围")
         n_tot = int(proj.assembly.n_total)
         if n_tot < 4 or n_tot > 1000:
             raise ValueError(f"总板片数 N_total={n_tot} 超出允许计算范围 [4, 1000]")
@@ -192,15 +280,17 @@ def create_app() -> FastAPI:
         if int(proj.passes.n_pass_cold) < 1 or int(proj.passes.n_pass_cold) > 20:
             raise ValueError(f"冷侧流程数 {proj.passes.n_pass_cold} 超出允许范围 [1, 20]")
         n_seg = int(proj.solver.n_segments)
-        if n_seg < 8 or n_seg > 120:
-            raise ValueError(f"轴向分段数 n_segments={n_seg} 超出允许范围 [8, 120]")
+        if n_seg < 10 or n_seg > 120:
+            raise ValueError(f"轴向分段数 n_segments={n_seg} 超出允许范围 [10, 120]")
         if not math.isfinite(float(proj.plate.L_p)) or proj.plate.L_p <= 0 or proj.plate.L_p > 5000:
             raise ValueError(f"板长 L_p={proj.plate.L_p} 超出合理范围 (0, 5000] mm")
         if not math.isfinite(float(proj.plate.W_p)) or proj.plate.W_p <= 0 or proj.plate.W_p > 3000:
             raise ValueError(f"板宽 W_p={proj.plate.W_p} 超出合理范围 (0, 3000] mm")
 
     def _get_engine(mode: str = "auto", refprop_path: str = "") -> PropertyEngine:
-        safe_path = "" if (readonly_library or disable_refprop) else (refprop_path or "").strip()
+        if mode not in ("auto", "coolprop", "refprop"):
+            raise HTTPException(400, "未知物性后端")
+        safe_path = ""
         key = ((mode or "auto").lower(), safe_path)
         with engine_lock:
             eng = engines.get(key)
@@ -311,7 +401,7 @@ def create_app() -> FastAPI:
             d["A_plate_m2"] = round(e.plate.A_plate_m2, 4)
             d["De_mm"] = round(e.plate.De_mm, 2)
             out.append(d)
-        return {"plates": out, "path": str(library.path), "readonly": readonly_library}
+        return {"plates": out, "path": "", "readonly": readonly_library}
 
     @app.post("/api/plates/upsert")
     def upsert_plate(body: dict[str, Any]) -> dict[str, Any]:
@@ -331,7 +421,7 @@ def create_app() -> FastAPI:
         except HTTPException:
             raise
         except Exception as exc:
-            raise HTTPException(status_code=400, detail=str(exc))
+            raise _api_error(exc)
 
     @app.post("/api/fluid/convert_conc")
     def convert_conc(req: ConcPreviewPayload) -> dict[str, Any]:
@@ -341,13 +431,18 @@ def create_app() -> FastAPI:
         basis_out = req.target_basis or req.basis
         if req.sol_key and req.sol_key.upper() in AQUEOUS_SOLUTIONS:
             sk = req.sol_key.upper()
+            sdef = AQUEOUS_SOLUTIONS[sk]
+            if (req.basis == "vol%" or req.target_basis == "vol%") and not sdef.supports_vol_pct:
+                raise _api_error(ValueError(f"{sdef.label_cn} 仅支持质量分数 wt%，不支持体积分数 vol%"))
+            try:
+                fid = checked_solution_id(sk, req.conc_val, req.basis)
+            except ValueError as exc:
+                raise _api_error(exc) from exc
             if req.target_basis and req.target_basis != req.basis:
                 new_conc = round(
                     wt_to_vol_pct(sk, req.conc_val) if req.target_basis == "vol%" else vol_to_wt_pct(sk, req.conc_val),
                     2,
                 )
-            wt = vol_to_wt_pct(sk, new_conc) if basis_out == "vol%" else new_conc
-            fid = build_solution_id(sk, wt)
         rho = 1000.0
         rho_estimated = False
         t_frz = eng.freezing_point_C(fid)
@@ -380,10 +475,10 @@ def create_app() -> FastAPI:
         if eng.is_incompressible(req.fluid_id):
             raise HTTPException(status_code=400, detail="不可压缩水溶液无饱和蒸汽压曲线")
         try:
-            p_sat = eng.saturation_pressure_at_T(req.fluid_id, req.T_C)
+            p_sat = eng.saturation_pressure_at_T(req.fluid_id, req.T_C, basis=req.basis)
             return {"P_sat_kPa": round(p_sat, 2)}
         except Exception as exc:
-            raise HTTPException(status_code=400, detail=str(exc))
+            raise _api_error(exc)
 
     @app.post("/api/solve")
     def solve_endpoint(body: dict[str, Any]) -> dict[str, Any]:
@@ -391,10 +486,17 @@ def create_app() -> FastAPI:
             proj = PHEProject.from_dict(body)
             _validate_project_budget(proj)
             eng = _get_engine(proj.solver.property_backend, proj.solver.refprop_path)
-            res = solve_project(proj, eng)
-            return _serialize_result(proj, res, eng)
+            res = solve_project(proj, eng, cancel_check=_cancelled)
+            result = _serialize_result(proj, res, eng)
+            run_id = secrets.token_urlsafe(32)
+            with snapshot_lock:
+                snapshots[run_id] = (time.monotonic(), copy.deepcopy(proj), copy.deepcopy(res))
+                while len(snapshots) > 64:
+                    snapshots.popitem(last=False)
+            result["run_id"] = run_id
+            return result
         except Exception as exc:
-            raise HTTPException(status_code=400, detail=str(exc))
+            raise _api_error(exc)
 
     @app.post("/api/sizing")
     def sizing_endpoint(payload: SizingPayload) -> dict[str, Any]:
@@ -403,6 +505,8 @@ def create_app() -> FastAPI:
             _validate_project_budget(proj)
             n_min = int(payload.n_min)
             n_max = int(payload.n_max)
+            if not 1 <= payload.n_step <= 10:
+                raise ValueError("片数步长应为 1–10")
             if n_min < 6 or n_max > 1000 or n_max < n_min:
                 raise ValueError(f"选型片数区间 [{n_min}, {n_max}] 非法（需满足 6 ≤ n_min ≤ n_max ≤ 1000）")
             if not math.isfinite(payload.safety_margin_pct) or payload.safety_margin_pct < 0.0 or payload.safety_margin_pct > 200.0:
@@ -413,10 +517,12 @@ def create_app() -> FastAPI:
                 target_value=payload.target_value,
                 safety_margin_pct=payload.safety_margin_pct,
                 n_min=n_min,
+                n_step=payload.n_step,
                 n_max=n_max,
                 dp_hot_max_kPa=payload.dp_hot_max_kPa,
                 dp_cold_max_kPa=payload.dp_cold_max_kPa,
                 enforce_dp_limit=payload.enforce_dp_limit,
+                strict_minimum=payload.strict_minimum,
             )
             if payload.mode == "library":
                 with library_lock:
@@ -424,9 +530,9 @@ def create_app() -> FastAPI:
                     entries = list(library.entries)
                 if len(entries) > 60:
                     entries = entries[:60]
-                cands = screen_plate_library(proj, entries, req, engine=eng, type_filter=payload.type_filter)
+                cands = screen_plate_library(proj, entries, req, engine=eng, type_filter=payload.type_filter, cancel_check=_cancelled)
             else:
-                cands = [size_single_plate(proj, req, engine=eng)]
+                cands = [size_single_plate(proj, req, engine=eng, cancel_check=_cancelled)]
             out = []
             for c in cands:
                 src_dict = None
@@ -439,7 +545,10 @@ def create_app() -> FastAPI:
                     src_dict = c.source_entry.to_dict()
                     src_dict["is_calibrated"] = c.source_entry.is_calibrated
                     src_dict["calibration_badge"] = c.source_entry.calibration_badge
-                    adopted_proj.assembly.P_design_MPa = c.source_entry.P_design_MPa
+                    if c.source_entry.exchanger_type == proj.assembly.exchanger_type:
+                        adopted_proj.assembly.P_design_MPa = min(proj.assembly.P_design_MPa, c.source_entry.P_design_MPa)
+                    else:
+                        adopted_proj.assembly.P_design_MPa = c.source_entry.P_design_MPa
                     if c.source_entry.is_calibrated:
                         c.source_entry.apply_calibration_to_solver(adopted_proj.solver)
                 out.append({
@@ -465,7 +574,7 @@ def create_app() -> FastAPI:
                 })
             return _sanitize_json({"candidates": out})
         except Exception as exc:
-            raise HTTPException(status_code=400, detail=str(exc))
+            raise _api_error(exc)
 
     @app.post("/api/sweep")
     def sweep_endpoint(payload: SweepPayload) -> dict[str, Any]:
@@ -502,7 +611,7 @@ def create_app() -> FastAPI:
                     sk = parsed[0] if parsed else "MPG"
                     p.operating.cold.fluid_id = build_solution_id(sk, v)
                     p.operating.cold.concentration_pct = v
-                r = solve_project(p, eng)
+                r = solve_project(p, eng, cancel_check=_cancelled)
                 rows.append({
                     "x": round(v, 4),
                     "Q_kW": round(r.Q_total_kW, 3),
@@ -515,7 +624,7 @@ def create_app() -> FastAPI:
                 })
             return _sanitize_json({"var_code": payload.var_code, "rows": rows})
         except Exception as exc:
-            raise HTTPException(status_code=400, detail=str(exc))
+            raise _api_error(exc)
 
     @app.post("/api/partload")
     def partload_endpoint(payload: PartLoadPayload) -> dict[str, Any]:
@@ -523,7 +632,7 @@ def create_app() -> FastAPI:
             base = PHEProject.from_dict(payload.project)
             _validate_project_budget(base)
             eng = _get_engine(base.solver.property_backend, base.solver.refprop_path)
-            pts = run_part_load_matrix(base, (25.0, 50.0, 75.0, 100.0), control_mode=payload.control_mode, engine=eng)
+            pts = run_part_load_matrix(base, (25.0, 50.0, 75.0, 100.0), control_mode=payload.control_mode, engine=eng, cancel_check=_cancelled)
             return _sanitize_json({
                 "points": [
                     {
@@ -543,7 +652,7 @@ def create_app() -> FastAPI:
                 ]
             })
         except Exception as exc:
-            raise HTTPException(status_code=400, detail=str(exc))
+            raise _api_error(exc)
 
     @app.get("/api/validation")
     def get_validation(backend: str = "auto") -> dict[str, Any]:
@@ -586,10 +695,7 @@ def create_app() -> FastAPI:
     @app.post("/api/export/excel")
     def export_excel_endpoint(body: dict[str, Any]) -> Response:
         try:
-            proj = PHEProject.from_dict(body)
-            _validate_project_budget(proj)
-            eng = _get_engine(proj.solver.property_backend, proj.solver.refprop_path)
-            res = solve_project(proj, eng)
+            proj, res = _export_input(body)
             with tempfile.TemporaryDirectory() as td:
                 out_fp = export_result_excel(proj, res, Path(td) / "openphe_report.xlsx")
                 data = out_fp.read_bytes()
@@ -599,15 +705,12 @@ def create_app() -> FastAPI:
                 headers={"Content-Disposition": 'attachment; filename="OpenPHE_Report.xlsx"'},
             )
         except Exception as exc:
-            raise HTTPException(status_code=400, detail=str(exc))
+            raise _api_error(exc)
 
     @app.post("/api/export/csv")
     def export_csv_endpoint(body: dict[str, Any]) -> Response:
         try:
-            proj = PHEProject.from_dict(body)
-            _validate_project_budget(proj)
-            eng = _get_engine(proj.solver.property_backend, proj.solver.refprop_path)
-            res = solve_project(proj, eng)
+            proj, res = _export_input(body)
             with tempfile.TemporaryDirectory() as td:
                 out_fp = export_result_csv(res, Path(td) / "openphe_segments.csv")
                 data = out_fp.read_bytes()
@@ -617,7 +720,7 @@ def create_app() -> FastAPI:
                 headers={"Content-Disposition": 'attachment; filename="OpenPHE_Segments.csv"'},
             )
         except Exception as exc:
-            raise HTTPException(status_code=400, detail=str(exc))
+            raise _api_error(exc)
 
     @app.get("/api/export/validation_csv")
     def export_validation_csv_endpoint(backend: str = "auto") -> Response:

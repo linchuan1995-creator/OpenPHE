@@ -8,6 +8,7 @@ delete, and share their own measured or catalog plate specifications freely.
 from __future__ import annotations
 
 import contextlib
+import copy
 import csv
 import json
 import os
@@ -29,6 +30,8 @@ def get_default_library_path() -> Path:
         if local_app:
             return Path(local_app) / "OpenPHE" / "plate_library.json"
         return Path(sys.executable).resolve().parent / "data" / "plate_library.json"
+    if (Path(__file__).resolve().parents[1] / "data" / "plate_library.json").is_file():
+        return Path(os.environ.get("LOCALAPPDATA") or Path.home() / ".local" / "share") / "OpenPHE" / "plate_library.json"
     return Path(__file__).resolve().parents[3] / "data" / "plate_library.json"
 
 
@@ -60,13 +63,16 @@ class PlateLibraryEntry:
     calib_note: str = "通用文献(未标定)"
     calib_base_corr_hot: str = ""   # Baseline single-phase correlation recorded when scale-calibrated
     calib_base_corr_cold: str = ""
+    calibration_stale: bool = False
 
     @property
     def is_calibrated(self) -> bool:
-        return self.calib_mode in ("scale", "power_law")
+        return not self.calibration_stale and self.calib_mode in ("scale", "power_law")
 
     @property
     def calibration_badge(self) -> str:
+        if self.calibration_stale:
+            return "几何已变更，原标定待复核"
         if self.calib_mode == "power_law":
             return f"✓ 已标定幂律 (MAPE {self.calib_mape_pct:.1f}%)"
         if self.calib_mode == "scale":
@@ -75,6 +81,8 @@ class PlateLibraryEntry:
 
     def apply_calibration_to_solver(self, solver: Any) -> None:
         """Apply this plate's stored bench calibration parameters onto a SolverSettings instance."""
+        if self.calibration_stale:
+            return
         if self.calib_mode == "power_law":
             solver.sp_corr_hot = "CustomPowerLaw"
             solver.sp_corr_cold = "CustomPowerLaw"
@@ -126,6 +134,7 @@ class PlateLibraryEntry:
             "custom_n1": self.custom_n1,
             "calib_mape_pct": self.calib_mape_pct,
             "calib_note": self.calib_note,
+            "calibration_stale": self.calibration_stale,
             "calib_base_corr_hot": self.calib_base_corr_hot,
             "calib_base_corr_cold": self.calib_base_corr_cold,
         }
@@ -141,6 +150,7 @@ class PlateLibraryEntry:
             P_design_MPa=float(data.get("P_design_MPa", 3.0)),
             notes=str(data.get("notes", "")),
             is_builtin=bool(data.get("is_builtin", False)),
+            calibration_stale=bool(data.get("calibration_stale", False)),
             calib_mode=str(data.get("calib_mode", "generic")),
             calib_ht_scale=float(data.get("calib_ht_scale", 1.0)),
             calib_dp_scale=float(data.get("calib_dp_scale", 1.0)),
@@ -302,10 +312,21 @@ class PlateLibrary:
         self.load()
 
     def load(self) -> None:
+        with self._file_lock(readonly_ok=True):
+            self._load_locked()
+            self._remember()
+
+    def _remember(self) -> None:
+        self._baseline = {(e.plate.name, e.exchanger_type): e.to_dict() for e in self.entries}
+
+    def _load_locked(self) -> None:
         self.load_warning = ""
         # Seed from bundled exe/data/plate_library.json on first run in %LOCALAPPDATA%
-        if (not self.path.is_file()) and getattr(sys, "frozen", False):
-            bundled = Path(sys.executable).resolve().parent / "data" / "plate_library.json"
+        if not self.path.is_file():
+            root = Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else Path(__file__).resolve().parents[1]
+            bundled = root / "data" / "plate_library.json"
+            if not bundled.is_file() and hasattr(sys, "_MEIPASS"):
+                bundled = Path(sys._MEIPASS) / "data" / "plate_library.json"
             if bundled.is_file():
                 try:
                     self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -335,7 +356,10 @@ class PlateLibrary:
                             self.entries.append(tpl)
                             added = True
                     if added:
-                        self.save()
+                        try:
+                            self._write_locked()
+                        except OSError as exc:
+                            self.load_warning = f"板片库目录只读，新增出厂模板仅在本次内存生效：{exc}"
                 return
             except Exception as exc:
                 # NEVER silently overwrite user's corrupted file — back it up and use in-memory defaults
@@ -351,16 +375,23 @@ class PlateLibrary:
 
         self.entries = default_open_templates()
         try:
-            self.save()
+            self._write_locked()
         except Exception as exc:
             self.load_warning = f"初始化保存板片库失败: {exc}"
 
     @contextlib.contextmanager
-    def _file_lock(self) -> Iterator[None]:
+    def _file_lock(self, readonly_ok: bool = False) -> Iterator[None]:
         """Advisory cross-process / cross-instance lock on a sidecar .lock file."""
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        lock_path = self.path.with_name(f"{self.path.name}.lock")
-        fh = lock_path.open("a+b")
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            lock_path = self.path.with_name(f"{self.path.name}.lock")
+            fh = lock_path.open("a+b")
+        except OSError:
+            if readonly_ok:
+                yield
+                return
+            raise
+        acquired = False
         try:
             if os.name == "nt":
                 import msvcrt
@@ -371,10 +402,13 @@ class PlateLibrary:
                 import fcntl
 
                 fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+            acquired = True
             yield
         finally:
             try:
-                if os.name == "nt":
+                if not acquired:
+                    pass
+                elif os.name == "nt":
                     import msvcrt
 
                     fh.seek(0)
@@ -403,7 +437,40 @@ class PlateLibrary:
         except Exception:
             return None
 
+    def _reload_locked(self) -> None:
+        current = self._read_disk_state()
+        if current is None:
+            raise ValueError("板片库不存在或损坏，请先恢复并重新加载")
+        self.entries, self.deleted_builtins = current
+
     def save(self) -> None:
+        # Three-way merge: keep independent edits and reject conflicts.
+        with self._file_lock():
+            requested = {(e.plate.name, e.exchanger_type): e for e in self.entries}
+            disk = self._read_disk_state()
+            if disk is None:
+                raise ValueError("板片库不可读，未覆盖原文件")
+            current, deleted = disk
+            merged = {(e.plate.name, e.exchanger_type): e for e in current}
+            for key in dict.fromkeys([*self._baseline, *requested]):
+                old = self._baseline.get(key)
+                local = requested[key].to_dict() if key in requested else None
+                remote = merged[key].to_dict() if key in merged else None
+                if local == old:
+                    continue
+                if remote != old and remote != local:
+                    raise ValueError(f"板片 {key[0]} 已被其他实例修改，请重新加载")
+                if local is None:
+                    if old and old.get("is_builtin"):
+                        deleted.add(key[0])
+                    merged.pop(key, None)
+                else:
+                    merged[key] = requested[key]
+                    deleted.discard(key[0])
+            self.entries, self.deleted_builtins = list(merged.values()), deleted
+            self._write_locked()
+
+    def _write_locked(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         payload = {
             "schema": "openphe.plate_library.v1",
@@ -426,6 +493,7 @@ class PlateLibrary:
                 os.fsync(tf.fileno())
             os.replace(tmp_path, self.path)
             tmp_path = None
+            self._remember()
         finally:
             if tmp_path is not None:
                 try:
@@ -434,38 +502,48 @@ class PlateLibrary:
                     pass
 
     def upsert(self, entry: PlateLibraryEntry, preserve_calibration: bool = True) -> None:
+        self._commit_entries([entry], preserve_calibration)
+
+    def _commit_entries(self, entries: list[PlateLibraryEntry], preserve: bool = True) -> None:
         with self._file_lock():
-            disk = self._read_disk_state()
-            if disk is not None:
-                self.entries, self.deleted_builtins = disk
-            self.deleted_builtins.discard(entry.plate.name)
-            for i, existing in enumerate(self.entries):
-                if existing.plate.name == entry.plate.name and existing.exchanger_type == entry.exchanger_type:
-                    # Preserve existing bench calibration when saving plain geometry updates
-                    if preserve_calibration and existing.is_calibrated and not entry.is_calibrated:
-                        entry.calib_mode = existing.calib_mode
-                        entry.calib_ht_scale = existing.calib_ht_scale
-                        entry.calib_dp_scale = existing.calib_dp_scale
-                        entry.custom_C = existing.custom_C
-                        entry.custom_m = existing.custom_m
-                        entry.custom_n = existing.custom_n
-                        entry.custom_K1 = existing.custom_K1
-                        entry.custom_n1 = existing.custom_n1
-                        entry.calib_mape_pct = existing.calib_mape_pct
-                        entry.calib_note = existing.calib_note
-                        entry.calib_base_corr_hot = existing.calib_base_corr_hot
-                        entry.calib_base_corr_cold = existing.calib_base_corr_cold
-                    self.entries[i] = entry
-                    self.save()
-                    return
-            self.entries.append(entry)
-            self.save()
+            self._reload_locked()
+            previous = copy.deepcopy((self.entries, self.deleted_builtins))
+            try:
+                for entry in entries:
+                    self._merge_entry(copy.deepcopy(entry), preserve)
+                self._write_locked()
+            except Exception:
+                self.entries, self.deleted_builtins = previous
+                raise
+
+    def _merge_entry(self, entry: PlateLibraryEntry, preserve_calibration: bool) -> None:
+        self.deleted_builtins.discard(entry.plate.name)
+        for i, existing in enumerate(self.entries):
+            if existing.plate.name == entry.plate.name and existing.exchanger_type == entry.exchanger_type:
+                entry.is_builtin = existing.is_builtin
+                # Preserve existing bench calibration when saving plain geometry updates
+                if preserve_calibration and existing.calib_mode != "generic" and not entry.is_calibrated:
+                    entry.calibration_stale = existing.calibration_stale or entry.plate != existing.plate
+                    entry.calib_mode = existing.calib_mode
+                    entry.calib_ht_scale = existing.calib_ht_scale
+                    entry.calib_dp_scale = existing.calib_dp_scale
+                    entry.custom_C = existing.custom_C
+                    entry.custom_m = existing.custom_m
+                    entry.custom_n = existing.custom_n
+                    entry.custom_K1 = existing.custom_K1
+                    entry.custom_n1 = existing.custom_n1
+                    entry.calib_mape_pct = existing.calib_mape_pct
+                    entry.calib_note = existing.calib_note
+                    entry.calib_base_corr_hot = existing.calib_base_corr_hot
+                    entry.calib_base_corr_cold = existing.calib_base_corr_cold
+                self.entries[i] = entry
+                return
+        self.entries.append(entry)
+
 
     def delete_by_name(self, name: str, exchanger_type: str | None = None) -> bool:
         with self._file_lock():
-            disk = self._read_disk_state()
-            if disk is not None:
-                self.entries, self.deleted_builtins = disk
+            self._reload_locked()
             before = len(self.entries)
             removed = [
                 e for e in self.entries
@@ -476,7 +554,7 @@ class PlateLibrary:
                 for e in removed:
                     if e.is_builtin:
                         self.deleted_builtins.add(e.plate.name)
-                self.save()
+                self._write_locked()
                 return True
             return False
 
@@ -492,7 +570,7 @@ class PlateLibrary:
                 "asymmetric", "b_press_cold", "pitch_cold", "beta_cold", "kb_cold", "D_port_cold",
                 "thermal_mixing", "beta_H", "beta_L", "frac_H", "frac_M", "frac_L",
                 "A_plate_override", "L_eff_override", "W_eff_override", "n_min", "n_max", "P_design_MPa",
-                "calib_mode", "calib_ht_scale", "calib_dp_scale",
+                "calibration_stale", "calib_mode", "calib_ht_scale", "calib_dp_scale",
                 "calib_base_corr_hot", "calib_base_corr_cold",
                 "custom_C", "custom_m", "custom_n", "custom_K1", "custom_n1", "calib_mape_pct", "calib_note",
                 "duty_tags", "notes",
@@ -507,7 +585,7 @@ class PlateLibrary:
                     int(p.asymmetric), p.b_press_cold, p.pitch_cold, p.beta_cold, p.kb_cold, p.D_port_cold,
                     int(p.thermal_mixing), p.beta_H, p.beta_L, p.frac_H, p.frac_M, p.frac_L,
                     p.A_plate_override, p.L_eff_override, p.W_eff_override, e.n_min, e.n_max, e.P_design_MPa,
-                    e.calib_mode, e.calib_ht_scale, e.calib_dp_scale,
+                    int(e.calibration_stale), e.calib_mode, e.calib_ht_scale, e.calib_dp_scale,
                     e.calib_base_corr_hot, e.calib_base_corr_cold,
                     e.custom_C, e.custom_m, e.custom_n, e.custom_K1, e.custom_n1, e.calib_mape_pct, e.calib_note,
                     e.duty_tags, e.notes,
@@ -530,7 +608,7 @@ class PlateLibrary:
 
         self.last_import_warnings: list[str] = []
         reader = csv.DictReader(text.splitlines())
-        count = 0
+        pending = []
         for row in reader:
             name = (row.get("name") or row.get("型号") or "").strip()
             if not name:
@@ -618,6 +696,7 @@ class PlateLibrary:
                 P_design_MPa=_num(("P_design_MPa", "设计压力"), 3.0 if etype == "brazed" else 1.6),
                 notes=(row.get("notes") or row.get("备注") or "").strip(),
                 is_builtin=False,
+                calibration_stale=(row.get("calibration_stale") or "").lower() in ("1", "true"),
                 calib_mode=(row.get("calib_mode") or "generic").strip(),
                 calib_ht_scale=_num(("calib_ht_scale",), 1.0),
                 calib_dp_scale=_num(("calib_dp_scale",), 1.0),
@@ -631,6 +710,7 @@ class PlateLibrary:
                 calib_mape_pct=_num(("calib_mape_pct",), 0.0),
                 calib_note=(row.get("calib_note") or "通用文献(未标定)").strip(),
             )
-            self.upsert(entry)
-            count += 1
-        return count
+            pending.append(entry)
+        if pending:
+            self._commit_entries(pending)
+        return len(pending)

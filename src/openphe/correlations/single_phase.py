@@ -170,8 +170,8 @@ def _chisholm_wanniarachchi_1992(Re: float, Pr: float, beta_deg: float, Phi: flo
     beta_t = max(22.0, min(65.0, 90.0 - beta_flow))
     Nu = 0.72 * (re ** 0.59) * (Pr ** 0.4) * (Phi ** 0.41) * ((beta_t / 30.0) ** (-0.66)) * (visc_ratio ** 0.14)
     f_darcy = 0.80 * (re ** (-0.25)) * (Phi ** 1.25) * ((beta_flow / 30.0) ** 3.6)
-    if re < 200.0:
-        f_darcy = max(f_darcy, 128.0 / re)
+    # Continue the laminar branch to its intersection, avoiding a downward pressure step.
+    f_darcy = max(f_darcy, 128.0 / re)
     return max(Nu, 3.66), max(f_darcy, 0.02)
 
 
@@ -300,7 +300,7 @@ def eval_single_phase(
             nu_list = [3.66] * len(active)
             f_list = [1.0] * len(active)
             f_d = 1.0
-            for _it in range(16):
+            for _it in range(64):
                 inv_sqrt_sum = 0.0
                 for idx, (frac, b_deg) in enumerate(active):
                     re_i = max(Re * w_list[idx], 1.0)
@@ -322,6 +322,8 @@ def eval_single_phase(
                 w_mean = max(sum(active[idx][0] * w_new[idx] for idx in range(len(active))), 1e-9)
                 w_list = [w / w_mean for w in w_new]
                 f_d = sum(active[idx][0] * f_list[idx] * w_list[idx] * w_list[idx] for idx in range(len(active)))
+            else:
+                raise ValueError("H/M/L 流道分流未达到等压降精度")
             Nu = sum(active[idx][0] * nu_list[idx] for idx in range(len(active)))
     else:
         Nu, f_d = _eval_sp_single_angle(name, Re, Pr, cg.beta, cg.Phi, visc_ratio, settings, cg.b_mm, cg.pitch)

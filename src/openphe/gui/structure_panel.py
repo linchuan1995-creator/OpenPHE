@@ -167,9 +167,15 @@ class StructurePanel(QWidget):
         self.grp_asym = QGroupBox("冷侧独立通道几何（非对称模式）")
         af_c = QFormLayout(self.grp_asym)
         self.sp_bpress_c = _dspin(0.6, 10.0, 2, 0.1, 1.50)
+        self.sp_bpress_c.setMinimum(0.0)
+        self.sp_bpress_c.setSpecialValueText("继承")
+        self.sp_bpress_c.setValue(0.0)
         self.sp_pitch_c = _dspin(2.5, 40.0, 2, 0.5, 6.50)
         self.sp_beta_c = _dspin(20.0, 75.0, 1, 5.0, 60.0)
         self.sp_kb_c = _dspin(0.55, 1.15, 3, 0.02, 0.88)
+        self.sp_kb_c.setMinimum(0.0)
+        self.sp_kb_c.setSpecialValueText("继承")
+        self.sp_kb_c.setValue(0.0)
         self.sp_Dport_c = _dspin(10.0, 500.0, 1, 2.0, 36.0)
         af_c.addRow("冷侧波纹全深 b_c (mm):", self.sp_bpress_c)
         af_c.addRow("冷侧波纹节距 pitch_c (mm):", self.sp_pitch_c)
@@ -368,7 +374,7 @@ class StructurePanel(QWidget):
         )
         # Preserve any existing bench calibration for the same (name, exchanger_type)
         for ex in self._library.entries:
-            if ex.plate.name == p.name and ex.exchanger_type == a.exchanger_type and ex.is_calibrated:
+            if ex.plate.name == p.name and ex.exchanger_type == a.exchanger_type and ex.is_calibrated and p == ex.plate:
                 entry.calib_mode = ex.calib_mode
                 entry.calib_ht_scale = ex.calib_ht_scale
                 entry.calib_dp_scale = ex.calib_dp_scale
@@ -435,10 +441,10 @@ class StructurePanel(QWidget):
             self.sp_Lh.setValue(p.L_h_port)
 
             self.chk_asym.setChecked(p.asymmetric)
-            self.sp_bpress_c.setValue(p.b_press_cold if p.b_press_cold > 0 else p.b_press)
+            self.sp_bpress_c.setValue(p.b_press_cold)
             self.sp_pitch_c.setValue(p.pitch_cold if p.pitch_cold > 0 else p.pitch)
             self.sp_beta_c.setValue(p.beta_cold if p.beta_cold > 0 else p.beta)
-            self.sp_kb_c.setValue(p.kb_cold if p.kb_cold > 0 else p.kb)
+            self.sp_kb_c.setValue(p.kb_cold)
             self.sp_Dport_c.setValue(p.D_port_cold if p.D_port_cold > 0 else p.D_port)
             self._sync_asym_visibility()
 
@@ -609,10 +615,10 @@ class StructurePanel(QWidget):
             self.sp_Lh.setValue(p.L_h_port)
 
             self.chk_asym.setChecked(p.asymmetric)
-            self.sp_bpress_c.setValue(p.b_press_cold if p.b_press_cold > 0 else p.b_press)
+            self.sp_bpress_c.setValue(p.b_press_cold)
             self.sp_pitch_c.setValue(p.pitch_cold if p.pitch_cold > 0 else p.pitch)
             self.sp_beta_c.setValue(p.beta_cold if p.beta_cold > 0 else p.beta)
-            self.sp_kb_c.setValue(p.kb_cold if p.kb_cold > 0 else p.kb)
+            self.sp_kb_c.setValue(p.kb_cold)
             self.sp_Dport_c.setValue(p.D_port_cold if p.D_port_cold > 0 else p.D_port)
             self._sync_asym_visibility()
 

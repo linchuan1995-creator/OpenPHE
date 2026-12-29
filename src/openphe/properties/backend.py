@@ -14,6 +14,7 @@ Design:
 
 from __future__ import annotations
 
+from functools import lru_cache
 import math
 import os
 import threading
@@ -109,7 +110,7 @@ class SaturationState:
         return abs(self.T_dew_C - self.T_bub_C)
 
 
-_DRIVER_LOCK = threading.Lock()
+_DRIVER_LOCK = threading.RLock()
 _REFPROP_SINGLETONS: dict[str, "_RefpropDriver"] = {}
 
 
@@ -135,13 +136,37 @@ class _RefpropDriver:
         self.rp.SETPATHdll(rp_dir)
         self.version = str(self.rp.RPVersion()).strip()
         self.units = self.rp.GETENUMdll(0, "MASS BASE SI").iEnum
-        self._lock = threading.RLock()
+        self._lock = _DRIVER_LOCK
+        self._active_fluid: str = ""
         self._z_cache: dict[str, list[float]] = {}
         self._pcrit_cache: dict[str, float] = {}
         self._molar_cache: dict[str, float] = {}
+        self._mix_2p_tables: OrderedDict[tuple[str, float], tuple] = OrderedDict()
+        self._liq_hp_tables: OrderedDict[tuple[str, float], tuple] = OrderedDict()
+
+    def _call_rp(self, fld: str, ab: str, out: str, a: float, b: float, z: list[float]):
+        """Invoke REFPROPdll while avoiding redundant .FLD/.MIX reloads on same-fluid back-to-back calls."""
+        h_fld = "" if (fld and fld == self._active_fluid) else fld
+        r = self.rp.REFPROPdll(h_fld, ab, out, self.units, 0, 0, a, b, z)
+        if fld:
+            self._active_fluid = fld
+        return r
 
     def _resolve_fluid_and_z(self, rp_name: str) -> tuple[str, list[float]]:
         with self._lock:
+            if rp_name.upper() in ("R515B", "R515B.MIX") and not (
+                Path(self.rp_dir) / "MIXTURES" / "R515B.MIX"
+            ).is_file():
+                # ASHRAE 34-2019 Addendum p, mass fractions. Conversion uses
+                # the currently loaded components, so SETFLUIDS must precede it.
+                components = "R1234ZEE;R227EA"
+                if components not in self._z_cache:
+                    code = self.rp.SETFLUIDSdll(components)
+                    if code > 0:
+                        raise RuntimeError(f"R515B SETFLUIDS error {code}")
+                    self._active_fluid = components
+                    self._z_cache[components] = list(self.rp.XMOLEdll([.911, .089]).xmol[:2])
+                return components, self._z_cache[components]
             if rp_name in self._z_cache:
                 return rp_name, self._z_cache[rp_name]
             z = [1.0]
@@ -149,12 +174,13 @@ class _RefpropDriver:
                 # Authoritative REFPROP 10 API for predefined .MIX files
                 rm = self.rp.SETMIXTUREdll(rp_name)
                 if rm.ierr <= 0:
+                    self._active_fluid = rp_name
                     zs = [float(v) for v in rm.z if v > 0.0]
                     if len(zs) >= 2 and abs(sum(zs) - 1.0) < 0.02:
                         z = zs
                 if len(z) < 2:
                     # Fallback via SETFLUIDS / REFPROPdll empty call
-                    r = self.rp.REFPROPdll(rp_name, "", "QMASS", self.units, 0, 0, 0.0, 0.0, [1.0])
+                    r = self._call_rp(rp_name, "", "QMASS", 0.0, 0.0, [1.0])
                     zs = [float(v) for v in r.z if v > 0.0]
                     if len(zs) >= 2 and abs(sum(zs) - 1.0) < 0.02:
                         z = zs
@@ -163,12 +189,32 @@ class _RefpropDriver:
             self._z_cache[rp_name] = z
             return rp_name, z
 
+    def mixture_pq(self, name: str, pressure: float, x: float) -> tuple[float, float, float]:
+        """Invert REFPROP QMASS with mole fractions throughout to avoid MIX error 813."""
+        with self._lock:
+            fluid, z = self._resolve_fluid_and_z(name)
+            lo, hi, q = 0., 1., x
+            for _ in range(40):
+                r = self._call_rp(fluid, "PQ", "T;H;D;QMASS", pressure * 1000, q, z)
+                t, h, rho, mass = r.Output[:4]
+                if r.ierr > 0 or not (0 <= mass <= 1 and t > 0 and rho > 0 and math.isfinite(h)):
+                    raise RuntimeError(f"REFPROP PQ {name}: {r.ierr} {r.herr}")
+                if abs(mass - x) < 1e-9:
+                    return t - 273.15, h, rho
+                if mass < x:
+                    lo = q
+                else:
+                    hi = q
+                trial = q + x - mass
+                q = trial if lo < trial < hi else (hi + lo) / 2
+            raise RuntimeError(f"REFPROP QMASS inversion failed for {name}")
+
     def molar_mass_g_mol(self, rp_name: str) -> float:
         with self._lock:
             if rp_name in self._molar_cache:
                 return self._molar_cache[rp_name]
             fld, z = self._resolve_fluid_and_z(rp_name)
-            r = self.rp.REFPROPdll(fld, "", "M", self.units, 0, 0, 0.0, 0.0, z)
+            r = self._call_rp(fld, "", "M", 0.0, 0.0, z)
             # In MASS BASE SI, molar mass M is in kg/mol -> multiply by 1000 for g/mol (if < 1)
             val = float(r.Output[0]) if (r.ierr <= 0 and r.Output[0] > 0) else 72.0
             if val < 1.0:
@@ -181,12 +227,169 @@ class _RefpropDriver:
             if rp_name in self._pcrit_cache:
                 return self._pcrit_cache[rp_name]
             fld, z = self._resolve_fluid_and_z(rp_name)
-            r = self.rp.REFPROPdll(fld, "", "PCRIT", self.units, 0, 0, 0.0, 0.0, z)
-            if r.ierr > 0 or r.Output[0] <= 0:
-                raise RuntimeError(f"REFPROP PCRIT failed for {rp_name}: {r.herr}")
+            # Use CRIT (true mixture critical point for .MIX blends; PCRIT with empty ab returns component 1 only!)
+            r = self._call_rp(fld, "CRIT", "P", 0.0, 0.0, z)
+            if r.ierr > 0 or not (math.isfinite(r.Output[0]) and r.Output[0] > 0):
+                r = self._call_rp(fld, "", "PCRIT", 0.0, 0.0, z)
+            if r.ierr > 0 or not (math.isfinite(r.Output[0]) and r.Output[0] > 0):
+                raise RuntimeError(f"REFPROP CRIT/PCRIT failed for {rp_name}: {r.herr}")
             val = float(r.Output[0]) / 1000.0
             self._pcrit_cache[rp_name] = val
             return val
+
+    def _get_mix_2p_table(self, rp_name: str, P_kPa: float):
+        """Build a 17-point exact REFPROP QMASS PCHIP table for fast, high-accuracy 2-phase .MIX HP lookups."""
+        from scipy.interpolate import PchipInterpolator
+
+        p_key = round(float(P_kPa) * 5.0) / 5.0  # 0.2 kPa grid (exact on clean .0/.2/.4/.6/.8 kPa)
+        key = (rp_name, p_key)
+        with self._lock:
+            tab = self._mix_2p_tables.get(key)
+            if tab is not None:
+                self._mix_2p_tables.move_to_end(key)
+                return tab
+            fld, z = self._resolve_fluid_and_z(rp_name)
+            sat = self.saturation_P(rp_name, p_key)
+            p_pa = p_key * 1000.0
+            hs = [sat.h_l]
+            ts = [sat.T_bub_C]
+            vs = [1.0 / max(sat.rho_l, 1e-6)]
+            qs = [0.0]
+            for k_idx in range(1, 16):
+                q_m = k_idx / 16.0
+                r = self._call_rp(fld, "PQ", "T;H;D;QMASS", p_pa, q_m, z)
+                if r.ierr > 0:
+                    return None
+                t_c = float(r.Output[0]) - 273.15
+                h_v = float(r.Output[1])
+                rho_v = float(r.Output[2])
+                qm_v = float(r.Output[3])
+                if not (math.isfinite(h_v) and h_v > hs[-1] and rho_v > 0 and 0.0 <= qm_v <= 1.0):
+                    return None
+                hs.append(h_v)
+                ts.append(t_c)
+                vs.append(1.0 / rho_v)
+                qs.append(qm_v)
+            if sat.h_g <= hs[-1]:
+                return None
+            hs.append(sat.h_g)
+            ts.append(sat.T_dew_C)
+            vs.append(1.0 / max(sat.rho_g, 1e-6))
+            qs.append(1.0)
+            tab = (
+                sat,
+                PchipInterpolator(hs, ts),
+                PchipInterpolator(hs, vs),
+                PchipInterpolator(hs, qs),
+            )
+            self._mix_2p_tables[key] = tab
+            while len(self._mix_2p_tables) > 128:
+                self._mix_2p_tables.popitem(last=False)
+            return tab
+
+    def _get_subcooled_liq_table(self, rp_name: str, P_kPa: float):
+        """Build a 1D PCHIP table for safe subcooled liquid states well below T_sat (e.g. Water in condensers)."""
+        from scipy.interpolate import PchipInterpolator
+
+        p_key = round(float(P_kPa), 0)  # 1 kPa step; subcooled liquid properties vary <1e-6 per kPa
+        key = (rp_name, p_key)
+        with self._lock:
+            tab = self._liq_hp_tables.get(key)
+            if tab is not None:
+                self._liq_hp_tables.move_to_end(key)
+                return tab
+            fld, z = self._resolve_fluid_and_z(rp_name)
+            sat = self.saturation_P(rp_name, p_key)
+            t_hi = sat.T_bub_C - 2.5
+            t_lo = 1.0 if rp_name.upper() == "WATER" else max(-45.0, sat.T_bub_C - 80.0)
+            if t_hi <= t_lo + 4.0:
+                return None
+            n_pts = 18
+            p_pa = p_key * 1000.0
+            hs: list[float] = []
+            ts: list[float] = []
+            rhos: list[float] = []
+            cps: list[float] = []
+            ks: list[float] = []
+            mus: list[float] = []
+            for idx in range(n_pts):
+                tc = t_lo + (t_hi - t_lo) * (idx / (n_pts - 1))
+                r = self._call_rp(fld, "TP", "D;H;CP;TCX;VIS", tc + 273.15, p_pa, z)
+                if r.ierr > 0:
+                    continue
+                rho, h_v, cp, k_v, mu = (float(r.Output[i]) for i in range(5))
+                if not (math.isfinite(h_v) and rho > 0 and cp > 0 and k_v > 0 and mu > 0):
+                    continue
+                if hs and h_v <= hs[-1]:
+                    continue
+                hs.append(h_v)
+                ts.append(tc)
+                rhos.append(rho)
+                cps.append(cp)
+                ks.append(k_v)
+                mus.append(mu)
+            if len(hs) < 6:
+                return None
+            tab = (
+                hs[0],
+                hs[-1],
+                PchipInterpolator(hs, ts),
+                PchipInterpolator(hs, rhos),
+                PchipInterpolator(hs, cps),
+                PchipInterpolator(hs, ks),
+                PchipInterpolator(hs, mus),
+            )
+            self._liq_hp_tables[key] = tab
+            while len(self._liq_hp_tables) > 64:
+                self._liq_hp_tables.popitem(last=False)
+            return tab
+
+    def fast_state_HP(self, rp_name: str, h_J_kg: float, P_kPa: float) -> Optional[FluidState]:
+        """High-accuracy PCHIP lookup for interior 2-phase blends & safe subcooled liquids (avoids fluid-switch I/O).
+
+        Never intercepts states within 2.5 K of saturation or near-critical (P >= 0.90 * P_crit),
+        so cross-phase and pseudocritical queries always execute exact direct REFPROP HP flashes.
+        """
+        try:
+            pcrit = self.p_crit_kPa(rp_name)
+        except Exception:
+            return None
+        if P_kPa >= 0.90 * pcrit or P_kPa < 15.0:
+            return None
+        h_val = float(h_J_kg)
+        # 1. Interior two-phase table for .MIX blends (exact QMASS non-linear curve via 17-pt PCHIP)
+        if rp_name.upper().endswith(".MIX"):
+            tab = self._get_mix_2p_table(rp_name, P_kPa)
+            if tab is not None:
+                sat, f_t, f_v, f_q = tab
+                if sat.h_l + 5.0 <= h_val <= sat.h_g - 5.0:
+                    T_C = float(f_t(h_val))
+                    rho = 1.0 / max(float(f_v(h_val)), 1e-6)
+                    q = max(0.0, min(1.0, float(f_q(h_val))))
+                    cp = (1.0 - q) * sat.cp_l + q * sat.cp_g
+                    k = (1.0 - q) * sat.k_l + q * sat.k_g
+                    mu = 1.0 / (q / max(sat.mu_g, 1e-8) + (1.0 - q) / max(sat.mu_l, 1e-8))
+                    pr = cp * mu / max(k, 1e-6)
+                    return FluidState(
+                        T_C=T_C, P_kPa=P_kPa, rho=rho, h=h_val, cp=cp, k=k, mu=mu, Pr=pr,
+                        phase="two_phase", quality=q, backend_used=f"REFPROP {self.version}",
+                    )
+        # 2. Safe subcooled liquid table (strictly >= 2.5 K below T_bub)
+        ltab = self._get_subcooled_liq_table(rp_name, P_kPa)
+        if ltab is not None:
+            h_lo, h_hi, f_t, f_rho, f_cp, f_k, f_mu = ltab
+            if h_lo <= h_val <= h_hi:
+                T_C = float(f_t(h_val))
+                rho = float(f_rho(h_val))
+                cp = float(f_cp(h_val))
+                k = float(f_k(h_val))
+                mu = float(f_mu(h_val))
+                pr = cp * mu / max(k, 1e-6)
+                return FluidState(
+                    T_C=T_C, P_kPa=P_kPa, rho=rho, h=h_val, cp=cp, k=k, mu=mu, Pr=pr,
+                    phase="liquid", quality=-0.5, backend_used=f"REFPROP {self.version}",
+                )
+        return None
 
     @staticmethod
     def _classify_refprop_phase(r_q: float, q_mass: float = -9999.0) -> tuple[str, float]:
@@ -205,17 +408,15 @@ class _RefpropDriver:
             fld, z = self._resolve_fluid_and_z(rp_name)
             T_K = float(T_C) + 273.15
             P_Pa = float(P_kPa) * 1000.0
-            r = self.rp.REFPROPdll(fld, "TP", "D;H;CP;TCX;VIS;PRANDTL", self.units, 0, 0, T_K, P_Pa, z)
+            r = self._call_rp(fld, "TP", "D;H;CP;TCX;VIS;PRANDTL;QMASS", T_K, P_Pa, z)
             if r.ierr > 0:
                 raise RuntimeError(f"REFPROP TP failed ({rp_name}, T={T_C}, P={P_kPa}): {r.herr}")
             rho, h, cp, k, mu, pr = (float(r.Output[i]) for i in range(6))
             if not (math.isfinite(rho) and rho > 0 and math.isfinite(h)):
                 raise RuntimeError(f"REFPROP TP non-finite output for {rp_name}")
-            q_mass = -9999.0
-            if 0.0 <= r.q <= 1.0:
-                rq = self.rp.REFPROPdll(fld, "TP", "QMASS", self.units, 0, 0, T_K, P_Pa, z)
-                if rq.ierr <= 0 and 0.0 <= rq.Output[0] <= 1.0:
-                    q_mass = float(rq.Output[0])
+            q_mass = float(r.Output[6])
+            if len(z) > 1 and 0 < r.q < 1 and not 0 <= q_mass <= 1:
+                raise RuntimeError(f"REFPROP returned no mass quality for {rp_name}")
             phase, q = self._classify_refprop_phase(float(r.q), q_mass)
             if phase == "two_phase":
                 sat = self.saturation_P(rp_name, P_kPa)
@@ -246,16 +447,14 @@ class _RefpropDriver:
         with self._lock:
             fld, z = self._resolve_fluid_and_z(rp_name)
             P_Pa = float(P_kPa) * 1000.0
-            r = self.rp.REFPROPdll(fld, "HP", "T;D;CP;TCX;VIS;PRANDTL", self.units, 0, 0, float(h_J_kg), P_Pa, z)
+            r = self._call_rp(fld, "HP", "T;D;CP;TCX;VIS;PRANDTL;QMASS", float(h_J_kg), P_Pa, z)
             if r.ierr > 0:
                 raise RuntimeError(f"REFPROP HP failed ({rp_name}, h={h_J_kg}, P={P_kPa}): {r.herr}")
             T_K, rho, cp, k, mu, pr = (float(r.Output[i]) for i in range(6))
             T_C = T_K - 273.15
-            q_mass = -9999.0
-            if 0.0 <= r.q <= 1.0:
-                rq = self.rp.REFPROPdll(fld, "HP", "QMASS", self.units, 0, 0, float(h_J_kg), P_Pa, z)
-                if rq.ierr <= 0 and 0.0 <= rq.Output[0] <= 1.0:
-                    q_mass = float(rq.Output[0])
+            q_mass = float(r.Output[6])
+            if len(z) > 1 and 0 < r.q < 1 and not 0 <= q_mass <= 1:
+                raise RuntimeError(f"REFPROP returned no mass quality for {rp_name}")
             phase, q = self._classify_refprop_phase(float(r.q), q_mass)
             if phase == "two_phase":
                 sat = self.saturation_P(rp_name, P_kPa)
@@ -282,12 +481,13 @@ class _RefpropDriver:
                 domain_note=("REFPROP HP 传输物性异常，已启用兜底替代值" if substituted else ""),
             )
 
+    @lru_cache(maxsize=1024)
     def saturation_P(self, rp_name: str, P_kPa: float) -> SaturationState:
         with self._lock:
             fld, z = self._resolve_fluid_and_z(rp_name)
             P_Pa = float(P_kPa) * 1000.0
-            rl = self.rp.REFPROPdll(fld, "PQ", "T;D;H;CP;TCX;VIS;PRANDTL;STN", self.units, 0, 0, P_Pa, 0.0, z)
-            rg = self.rp.REFPROPdll(fld, "PQ", "T;D;H;CP;TCX;VIS;PRANDTL", self.units, 0, 0, P_Pa, 1.0, z)
+            rl = self._call_rp(fld, "PQ", "T;D;H;CP;TCX;VIS;PRANDTL;STN", P_Pa, 0.0, z)
+            rg = self._call_rp(fld, "PQ", "T;D;H;CP;TCX;VIS;PRANDTL", P_Pa, 1.0, z)
             if rl.ierr > 0 or rg.ierr > 0:
                 raise RuntimeError(f"REFPROP PQ failed ({rp_name}, P={P_kPa}): {rl.herr} | {rg.herr}")
             T_bub = float(rl.Output[0]) - 273.15
@@ -314,10 +514,19 @@ class _RefpropDriver:
         """Saturation pressure (kPa) at temperature T_C and vapor quality q (0=bubble, 1=dew)."""
         with self._lock:
             fld, z = self._resolve_fluid_and_z(rp_name)
-            r = self.rp.REFPROPdll(fld, "TQ", "P", self.units, 0, 0, float(T_C) + 273.15, float(q), z)
+            r = self._call_rp(fld, "TQ", "P", float(T_C) + 273.15, float(q), z)
             if r.ierr > 0 or r.Output[0] <= 0:
                 raise RuntimeError(f"REFPROP TQ failed ({rp_name}, T={T_C}, q={q}): {r.herr}")
             return float(r.Output[0]) / 1000.0
+
+
+def _wrap_cp_error(fluid_id: str, exc: Exception) -> Exception:
+    msg = str(exc).lower()
+    if "not found in string_to_index_map" in msg or "is not valid" in msg or "key [" in msg:
+        return ValueError(
+            f"工质 {fluid_id} 在当前仅 CoolProp 模式下不受支持（需本机安装 NIST REFPROP 10 或改选 CoolProp 支持工质）"
+        )
+    return exc
 
 
 class PropertyEngine:
@@ -336,6 +545,7 @@ class PropertyEngine:
         # Per-thread fallback warning isolation so concurrent solves never cross-contaminate (#23)
         self._tls = threading.local()
         self._cache_lock = threading.RLock()
+        self._hp_cache: OrderedDict[tuple, FluidState] = OrderedDict()
         self._tp_cache: OrderedDict[tuple, FluidState] = OrderedDict()
         self._sat_cache: OrderedDict[tuple, SaturationState] = OrderedDict()
         self._incomp_bounds_cache: OrderedDict[tuple, tuple[float, float, FluidState, FluidState]] = OrderedDict()
@@ -477,7 +687,7 @@ class PropertyEngine:
                 T_C = T_K - 273.15
                 rho = float(CP.PropsSI("D", "T", T_K, "P", P_Pa, cp_name))
             else:
-                raise
+                raise _wrap_cp_error(cp_name, exc) from exc
         h = float(CP.PropsSI("H", "T", T_K, "P", P_Pa, cp_name))
         cp = float(CP.PropsSI("C", "T", T_K, "P", P_Pa, cp_name))
         phase = "liquid"
@@ -515,7 +725,10 @@ class PropertyEngine:
         import CoolProp.CoolProp as CP
 
         P_Pa = float(P_kPa) * 1000.0
-        T_bub = float(CP.PropsSI("T", "P", P_Pa, "Q", 0, cp_name)) - 273.15
+        try:
+            T_bub = float(CP.PropsSI("T", "P", P_Pa, "Q", 0, cp_name)) - 273.15
+        except Exception as exc:
+            raise _wrap_cp_error(cp_name, exc) from exc
         T_dew = float(CP.PropsSI("T", "P", P_Pa, "Q", 1, cp_name)) - 273.15
         rho_l = float(CP.PropsSI("D", "P", P_Pa, "Q", 0, cp_name))
         rho_g = float(CP.PropsSI("D", "P", P_Pa, "Q", 1, cp_name))
@@ -553,7 +766,7 @@ class PropertyEngine:
 
     def state_TP(self, fluid_id: str, T_C: float, P_kPa: float) -> FluidState:
         """Compute fluid state from temperature (°C) and absolute pressure (kPa)."""
-        key = (fluid_id, round(float(T_C), 3), round(float(P_kPa), 2), self.mode)
+        key = (fluid_id, float(T_C), float(P_kPa), self.mode)
         cached = self._cache_get(self._tp_cache, key)
         if cached is not None:
             return cached
@@ -574,7 +787,7 @@ class PropertyEngine:
 
     def saturation_P(self, fluid_id: str, P_kPa: float) -> SaturationState:
         """Saturation properties at absolute pressure P_kPa (for phase-change fluids)."""
-        key = (fluid_id, round(float(P_kPa), 2), self.mode)
+        key = (fluid_id, float(P_kPa), self.mode)
         cached = self._cache_get(self._sat_cache, key)
         if cached is not None:
             return cached
@@ -612,10 +825,14 @@ class PropertyEngine:
             if self._use_refprop(rp_name, is_incomp):
                 try:
                     return self._rp.saturation_T(rp_name, T_C, q=q_val)  # type: ignore[union-attr]
-                except Exception:
+                except Exception as exc:
                     if self.mode == "refprop":
                         raise
-            return float(CP.PropsSI("P", "T", float(T_C) + 273.15, "Q", q_val, cp_name)) / 1000.0
+                    self._record_fallback(fluid_id, "TQ", exc)
+            try:
+                return float(CP.PropsSI("P", "T", float(T_C) + 273.15, "Q", q_val, cp_name)) / 1000.0
+            except Exception as exc:
+                raise _wrap_cp_error(fluid_id, exc) from exc
 
         if mode_b == "bubble":
             return _p_at_q(0.0)
@@ -646,6 +863,9 @@ class PropertyEngine:
         h = sat.h_l + x * sat.h_fg
         T_C = sat.T_bub_C + x * (sat.T_dew_C - sat.T_bub_C)
         rho = 1.0 / (x / max(sat.rho_g, 1e-6) + (1.0 - x) / max(sat.rho_l, 1e-6))
+        rp_name, _, _ = self._normalize_names(fluid_id)
+        if 0 < x < 1 and sat.backend_used.startswith("REFPROP") and rp_name.upper().endswith(".MIX"):
+            T_C, h, rho = self._rp.mixture_pq(rp_name, P_kPa, x)
         cp = (1.0 - x) * sat.cp_l + x * sat.cp_g
         k = (1.0 - x) * sat.k_l + x * sat.k_g
         mu = 1.0 / (x / max(sat.mu_g, 1e-8) + (1.0 - x) / max(sat.mu_l, 1e-8))
@@ -669,19 +889,29 @@ class PropertyEngine:
             return self._incomp_state_HP(cp_name, h_J_kg, P_kPa, T_guess_C)
 
         if self._use_refprop(rp_name, is_incomp):
-            # Fast-path for near-azeotropic / pure two-phase states using cached REFPROP saturation table
+            # Fast-path: 1) near-azeotropic pure fluid two-phase; 2) exact 17-pt QMASS PCHIP table for .MIX
+            # two-phase interior & safe subcooled liquids (>= 2.5 K below T_bub, P < 0.90 P_crit).
             try:
                 pcrit = self._rp.p_crit_kPa(rp_name)  # type: ignore[union-attr]
-                if P_kPa < 0.96 * pcrit:
+                if not rp_name.upper().endswith(".MIX") and P_kPa < 0.96 * pcrit:
                     sat = self.saturation_P(fluid_id, P_kPa)
                     if sat.h_l <= h_J_kg <= sat.h_g and sat.glide_K < 0.35:
                         x = (h_J_kg - sat.h_l) / max(sat.h_fg, 1.0)
                         return self.state_PQ(fluid_id, P_kPa, x)
+                fast_st = self._rp.fast_state_HP(rp_name, h_J_kg, P_kPa)  # type: ignore[union-attr]
+                if fast_st is not None:
+                    return fast_st
             except Exception:
                 pass
             try:
-                return self._rp.state_HP(rp_name, h_J_kg, P_kPa)  # type: ignore[union-attr]
-            except Exception:
+                key = (rp_name, float(h_J_kg), float(P_kPa), self.mode)
+                state = self._cache_get(self._hp_cache, key)
+                if state is None:
+                    state = self._rp.state_HP(rp_name, h_J_kg, P_kPa)
+                    if state.valid_domain:
+                        self._cache_put(self._hp_cache, key, state, self._MAX_TP_CACHE)
+                return state
+            except Exception as exc:
                 if self.mode == "refprop":
                     ref = self._rp.state_TP(rp_name, max(2.0, T_guess_C), P_kPa)  # type: ignore[union-attr]
                     T_ext = ref.T_C + (h_J_kg - ref.h) / max(ref.cp, 500.0)
@@ -692,6 +922,8 @@ class PropertyEngine:
                         valid_domain=False,
                         domain_note="REFPROP HP 闪蒸失败，采用定比热线性外推",
                     )
+
+                self._record_fallback(fluid_id, "HP", exc)
 
         # CoolProp HP flash
         P_Pa = float(P_kPa) * 1000.0
@@ -704,28 +936,34 @@ class PropertyEngine:
         except Exception:
             pass
         try:
-            T_K = float(CP.PropsSI("T", "H", float(h_J_kg), "P", P_Pa, cp_name))
-            T_C = T_K - 273.15
-            tp_key = (fluid_id, round(T_C, 2), round(P_kPa, 1))
-            cached = self._cache_get(self._tp_cache, tp_key)
-            if cached is not None:
-                return FluidState(
-                    T_C=T_C, P_kPa=P_kPa, rho=cached.rho, h=float(h_J_kg),
-                    cp=cached.cp, k=cached.k, mu=cached.mu, Pr=cached.Pr,
-                    phase=cached.phase, quality=cached.quality,
-                    backend_used=cached.backend_used,
-                    valid_domain=cached.valid_domain,
-                    domain_note=cached.domain_note,
-                )
-            st = self._cp_state_TP(cp_name, T_C, P_kPa, is_incomp=False)
-            self._cache_put(self._tp_cache, tp_key, st, self._MAX_TP_CACHE)
+            # Keep one mutable EOS object per thread. A T,P round-trip can
+            # cross saturation, and even same-phase rounding distorts critical cp.
+            eos = getattr(self._tls, "hp_eos", None)
+            if eos is None or eos[0] != cp_name:
+                eos = (cp_name, CP.AbstractState("HEOS", cp_name.removeprefix("HEOS::")))
+                self._tls.hp_eos = eos
+            state = eos[1]
+            state.update(CP.HmassP_INPUTS, float(h_J_kg), P_Pa)
+            phase_id = state.phase()
+            if phase_id == CP.iphase_twophase:
+                return self.state_PQ(fluid_id, P_kPa, state.Q())
+            phase, q = "liquid", -1.0
+            if phase_id in (CP.iphase_gas, CP.iphase_supercritical_gas):
+                phase, q = "vapor", 1.5
+            elif phase_id == CP.iphase_supercritical:
+                phase, q = "supercritical", 2.0
+            cp = state.cpmass()
+            valid = True
+            try:
+                k, mu = state.conductivity(), state.viscosity()
+            except (ValueError, RuntimeError):
+                valid = False
+                k, mu = (0.075, 2.8e-4) if phase == "liquid" else (0.015, 1.2e-5)
             return FluidState(
-                T_C=T_C, P_kPa=P_kPa, rho=st.rho, h=float(h_J_kg),
-                cp=st.cp, k=st.k, mu=st.mu, Pr=st.Pr,
-                phase=st.phase, quality=st.quality,
-                backend_used=st.backend_used,
-                valid_domain=st.valid_domain,
-                domain_note=st.domain_note,
+                T_C=state.T() - 273.15, P_kPa=P_kPa, rho=state.rhomass(), h=float(h_J_kg),
+                cp=cp, k=k, mu=mu, Pr=cp * mu / k, phase=phase, quality=q,
+                backend_used="CoolProp", valid_domain=valid,
+                domain_note="" if valid else "CoolProp 传输物性缺失，采用估算值",
             )
         except Exception:
             if sat_cp is not None:

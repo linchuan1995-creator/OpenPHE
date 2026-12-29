@@ -142,6 +142,7 @@ def export_result_excel(project: PHEProject, result: SimulationResult, filepath:
         ("两相流型与干涸 (Dryout) 诊断", reg_h_txt, reg_c_txt, "-", (f"热侧: {rgh.dryout_note} | 冷侧: {rgc.dryout_note}" if (rgh.active and rgc.active) else (rgc.dryout_note if rgc.active else (rgh.dryout_note if rgh.active else "单相工况")))),
         ("流道偏流度 m² (最大/最小流速比)", f"{result.maldist_m2_hot:.3f} ({result.flow_ratio_hot:.2f}x)", f"{result.maldist_m2_cold:.3f} ({result.flow_ratio_cold:.2f}x)", "-", "m² < 0.35 分布良好"),
         ("本体水力压降 (摩擦+角孔)", f"{result.dp_hot.hydraulic_kPa:.2f} ({result.dp_hot.friction_kPa:.2f}+{result.dp_hot.port_kPa:.2f})", f"{result.dp_cold.hydraulic_kPa:.2f} ({result.dp_cold.friction_kPa:.2f}+{result.dp_cold.port_kPa:.2f})", "kPa", f"考核上限 {op.hot.dP_allow_kPa:.1f} / {op.cold.dP_allow_kPa:.1f} kPa（不含分液器）"),
+        ("局部阻力分项", str(result.dp_hot.local_losses_kPa or "默认总体系数"), str(result.dp_cold.local_losses_kPa or "默认总体系数"), "kPa", "已包含在角孔压降中"),
         ("含分液器 / 有符号净总压降", f"{result.dp_hot.with_distributor_kPa:.2f} / {result.dp_hot.total_kPa:+.2f}", f"{result.dp_cold.with_distributor_kPa:.2f} / {result.dp_cold.total_kPa:+.2f}", "kPa", f"分液器 {result.dp_hot.distributor_kPa:.1f}/{result.dp_cold.distributor_kPa:.1f} + 加速 {result.dp_hot.accel_kPa:+.2f}/{result.dp_cold.accel_kPa:+.2f} + 静压 {result.dp_hot.gravity_kPa:+.2f}/{result.dp_cold.gravity_kPa:+.2f} kPa"),
         ("",),
         ("四、采用文献关联式、物性引擎与工程校核审计信息",),
@@ -155,6 +156,7 @@ def export_result_excel(project: PHEProject, result: SimulationResult, filepath:
             f"N_req={sv.n_segments}, N_act={len(result.segments)}, {'已收敛' if result.converged else '未收敛'} [{result.solver_method}] ({result.iterations} iter)",
             f"物性域: {'正常' if result.property_domain_valid else '⚠超限/回退'} | 标定倍率 ht={sv.calib_ht_scale:.4f}, dp={sv.calib_dp_scale:.4f}",
         ),
+        ("耦合验收", f"压力残差 {result.pressure_residual_kPa:.4g} kPa", "多流程网络", "通过" if result.multipass_converged else "未通过", "压力/温度/流程检查通过" if result.design_limits_ok else "压力/温度/流程检查未通过"),
         ("承压与设计限值", f"P_des={a.P_design_MPa:.2f} MPa, T_des={a.T_design_C:.1f}°C", "接管布置", f"{ps.nozzle_layout} 型 ({ps.label})", f"壁面黏度修正: {'启用' if sv.enable_wall_viscosity else '关闭'}"),
         ("工程适用边界说明", "本计算书基于公开文献通用关联式，用于热力/水力校核与方案初筛；正式报价建议结合实测板型标定，且不替代 ASME / GB 150 承压强度机械设计。", "", "", ""),
     ]
@@ -186,7 +188,7 @@ def export_result_excel(project: PHEProject, result: SimulationResult, filepath:
         "段号", "位置 z (mm)", "T_hot (°C)", "T_cold (°C)", "T_wall (°C)",
         "热侧相态", "冷侧相态", "热侧干度 x", "冷侧干度 x",
         "h_hot (W/m²K)", "h_cold (W/m²K)", "U (W/m²K)", "热流密度 (kW/m²)",
-        "段换热量 (W)", "热侧累计ΔP (kPa)", "冷侧累计ΔP (kPa)", "Re_hot", "Re_cold",
+        "段换热量 (W)", "热侧累计ΔP (kPa)", "冷侧累计ΔP (kPa)", "Re_hot", "Re_cold", "converged", "domain_valid", "pressure_residual_kPa", "design_limits_ok",
     ]
     ws2.append(headers)
     for c in ws2[1]:
@@ -201,6 +203,8 @@ def export_result_excel(project: PHEProject, result: SimulationResult, filepath:
             round(s.h_hot, 1), round(s.h_cold, 1), round(s.U, 1), round(s.q_flux_kW_m2, 2),
             round(s.Q_seg_W, 1), round(s.dP_hot_cum_kPa, 4), round(s.dP_cold_cum_kPa, 4),
             round(s.Re_hot, 1), round(s.Re_cold, 1),
+            result.converged, result.property_domain_valid,
+            round(result.pressure_residual_kPa, 4), result.design_limits_ok,
         ])
 
     # Sheet 3: Open-Literature Experimental Validation Benchmark (MAPE / Bias / Scope)
@@ -240,7 +244,7 @@ def export_result_csv(result: SimulationResult, filepath: str | Path) -> Path:
             "seg", "z_mm", "T_hot_C", "T_cold_C", "T_wall_C",
             "phase_hot", "phase_cold", "x_hot", "x_cold",
             "h_hot_Wm2K", "h_cold_Wm2K", "U_Wm2K", "q_flux_kWm2",
-            "Q_seg_W", "dP_hot_cum_kPa", "dP_cold_cum_kPa", "Re_hot", "Re_cold",
+            "Q_seg_W", "dP_hot_cum_kPa", "dP_cold_cum_kPa", "Re_hot", "Re_cold", "converged", "domain_valid", "pressure_residual_kPa", "design_limits_ok",
         ])
         for s in result.segments:
             w.writerow([
@@ -248,6 +252,6 @@ def export_result_csv(result: SimulationResult, filepath: str | Path) -> Path:
                 s.phase_hot, s.phase_cold, f"{s.x_hot:.4f}", f"{s.x_cold:.4f}",
                 f"{s.h_hot:.1f}", f"{s.h_cold:.1f}", f"{s.U:.1f}", f"{s.q_flux_kW_m2:.3f}",
                 f"{s.Q_seg_W:.2f}", f"{s.dP_hot_cum_kPa:.4f}", f"{s.dP_cold_cum_kPa:.4f}",
-                f"{s.Re_hot:.1f}", f"{s.Re_cold:.1f}",
+                f"{s.Re_hot:.1f}", f"{s.Re_cold:.1f}", result.converged, result.property_domain_valid, result.pressure_residual_kPa, result.design_limits_ok,
             ])
     return out

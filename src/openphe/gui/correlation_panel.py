@@ -82,7 +82,7 @@ class CorrelationPanel(QWidget):
         grp_n = QGroupBox("分段求解、收敛控制与试验修正")
         nf = QFormLayout(grp_n)
         self.sp_nseg = QSpinBox()
-        self.sp_nseg.setRange(12, 100)
+        self.sp_nseg.setRange(10, 120)
         self.sp_nseg.setValue(40)
         self.sp_max_iter = QSpinBox()
         self.sp_max_iter.setRange(10, 500)

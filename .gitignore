@@ -19,3 +19,5 @@ dist/
 Thumbs.db
 *.corrupt.*.json
 *.log
+
+/data/plate_library.json.lock

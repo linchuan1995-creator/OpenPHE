@@ -201,6 +201,7 @@ def solve_multipass_network_detailed(
     C_cold: float,
     max_iter: int = 300,
     tol: float = 1e-6,
+    *, block_ua: list[float] | None = None,
 ) -> MultiPassNetworkResult:
     """Solve coupled multi-pass capacity-rate network and invert exact LMTD/NTU factor F_mp.
 
@@ -209,26 +210,31 @@ def solve_multipass_network_detailed(
     ``PassBlock`` elements and inverts ``F_mp = NTU_eq / NTU_tot`` against the actual reference
     1D flow arrangement (counter-flow or parallel-flow) WITHOUT any artificial empirical floor.
     """
+    if block_ua is not None:
+        if len(block_ua) != len(topo.blocks) or any(not math.isfinite(v) or v < 0 for v in block_ua):
+            raise ValueError("相邻板换热块 UA 必须逐块给定且为非负有限值")
+        UA_total = math.fsum(block_ua)
     nh = topo.n_pass_hot
     nc = topo.n_pass_cold
-    if (nh == 1 and nc == 1) or not topo.blocks:
-        return MultiPassNetworkResult(
-            F_mp=1.0,
-            T_hot_nodes=[1.0, 0.0],
-            T_cold_nodes=[0.0, 1.0],
-            eps_net=0.0,
-            converged=True,
-            iterations=0,
-            max_node_diff=0.0,
-            q_imbalance_rel=0.0,
-        )
-
     Ch = max(float(C_hot), 1e-3)
     Cc = max(float(C_cold), 1e-3)
     C_min = min(Ch, Cc)
     C_max = max(Ch, Cc)
     Cr_tot = C_min / C_max
     NTU_tot = max(1e-6, float(UA_total) / C_min)
+
+    if (nh == 1 and nc == 1) or not topo.blocks:
+        eps = _cell_effectiveness(max(0.0, UA_total) / C_min, Cr_tot, topo.arrangement != "parallel")
+        return MultiPassNetworkResult(
+            F_mp=1.0,
+            T_hot_nodes=[1.0, 1.0 - eps * C_min / Ch],
+            T_cold_nodes=[0.0, eps * C_min / Cc],
+            eps_net=eps,
+            converged=nh == nc == 1,
+            iterations=0,
+            max_node_diff=0.0,
+            q_imbalance_rel=0.0,
+        )
 
     tot_plates = sum(b.n_plates for b in topo.blocks)
     if tot_plates <= 0:
@@ -273,9 +279,9 @@ def solve_multipass_network_detailed(
         c_out_num = [0.0] * nc
         c_out_den = [0.0] * nc
 
-        for b in topo.blocks:
+        for index, b in enumerate(topo.blocks):
             frac_ua = b.n_plates / tot_plates
-            UA_b = UA_total * frac_ua
+            UA_b = UA_total * frac_ua if block_ua is None else block_ua[index]
             Ch_b = Ch * (b.n_plates / max(h_plates[b.hot_pass], 1))
             Cc_b = Cc * (b.n_plates / max(c_plates[b.cold_pass], 1))
             Cmin_b = min(Ch_b, Cc_b)
@@ -338,13 +344,13 @@ def solve_multipass_network_detailed(
     else:
         # Parallel-flow reference: eps_par(NTU_eq, Cr) = (1 - exp(-NTU_eq*(1+Cr))) / (1+Cr)
         eps_par_lim = 1.0 / (1.0 + Cr_tot)
-        if eps_net >= eps_par_lim * 0.9995:
+        if eps_net >= eps_par_lim:
             # Multi-pass network outperforms pure parallel-flow thermodynamic asymptote
             F_mp = 1.0
             net_converged = False
         else:
             ntu_eq = -math.log(max(1.0 - eps_net * (1.0 + Cr_tot), 1e-9)) / (1.0 + Cr_tot)
-            F_mp = max(1e-4, min(2.0, ntu_eq / max(NTU_tot, 1e-9)))
+            F_mp = ntu_eq / NTU_tot
 
     return MultiPassNetworkResult(
         F_mp=F_mp,

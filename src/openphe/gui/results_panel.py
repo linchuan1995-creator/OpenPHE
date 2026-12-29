@@ -271,6 +271,16 @@ class ResultsPanel(QWidget):
             ("角孔流速 / 动能 ρv² (TEMA 防冲刷)", f"{res.v_port_hot:.2f} m/s | {mh.erosion_status_hot}", f"{res.v_port_cold:.2f} m/s | {mh.erosion_status_cold}", f"偏流 m²={res.maldist_m2_hot:.3f}/{res.maldist_m2_cold:.3f} ({res.flow_ratio_hot:.2f}x/{res.flow_ratio_cold:.2f}x)"),
             ("本体水力压降 (摩擦+角孔)", f"{res.dp_hot.hydraulic_kPa:.2f} ({res.dp_hot.friction_kPa:.2f} + {res.dp_hot.port_kPa:.2f})", f"{res.dp_cold.hydraulic_kPa:.2f} ({res.dp_cold.friction_kPa:.2f} + {res.dp_cold.port_kPa:.2f})", "kPa（不含分液器，用于考核允许压降）"),
             ("含分液器 / 有符号净总压降", f"{res.dp_hot.with_distributor_kPa:.2f} / {res.dp_hot.total_kPa:+.2f}", f"{res.dp_cold.with_distributor_kPa:.2f} / {res.dp_cold.total_kPa:+.2f}", f"kPa（分液器 {res.dp_hot.distributor_kPa:.1f}/{res.dp_cold.distributor_kPa:.1f} + 加速 {res.dp_hot.accel_kPa:+.2f}/{res.dp_cold.accel_kPa:+.2f} + 静压 {res.dp_hot.gravity_kPa:+.2f}/{res.dp_cold.gravity_kPa:+.2f}）"),
+            *(
+                [(
+                    "实测局部压降分解 (kPa)",
+                    ", ".join(f"{k}:{v:.2f}" for k, v in res.dp_hot.local_losses_kPa.items()) or "默认角孔关联式",
+                    ", ".join(f"{k}:{v:.2f}" for k, v in res.dp_cold.local_losses_kPa.items()) or "默认角孔关联式",
+                    "按实测五项局部 K 系数核算",
+                )]
+                if (res.dp_hot.local_losses_kPa or res.dp_cold.local_losses_kPa)
+                else []
+            ),
             ("内部容积 / 充注量", f"{res.vol_internal_hot_L:.2f} L / {res.charge_hot_kg:.3f} kg", f"{res.vol_internal_cold_L:.2f} L / {res.charge_cold_kg:.3f} kg", f"干重 {res.weight_dry_kg:.1f} / 湿重 {res.weight_wet_kg:.1f} kg"),
             ("进出口绝压", f"{res.P_hot_in_kPa:.1f} → {res.P_hot_out_kPa:.1f}", f"{res.P_cold_in_kPa:.1f} → {res.P_cold_out_kPa:.1f}", f"独立焓差平衡误差 {res.energy_balance_err_pct:.4f}%"),
         ]

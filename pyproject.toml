@@ -1,6 +1,6 @@
 [project]
 name = "openphe"
-version = "0.1.3"
+version = "0.1.4"
 description = "Open-source Plate Heat Exchanger (BPHE/GPHE) Thermal-Hydraulic Design & Simulation Studio with NIST REFPROP & CoolProp"
 readme = "README.md"
 license = { text = "MIT" }
@@ -28,3 +28,7 @@ build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/openphe"]
+
+[tool.hatch.build.targets.wheel.force-include]
+"data/experimental_benchmarks.json" = "openphe/data/experimental_benchmarks.json"
+"data/plate_library.json" = "openphe/data/plate_library.json"

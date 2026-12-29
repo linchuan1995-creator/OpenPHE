@@ -14,6 +14,7 @@ from PySide6.QtWidgets import (
     QGroupBox,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QMessageBox,
     QPushButton,
     QScrollArea,
@@ -140,6 +141,10 @@ class StreamEditorWidget(QWidget):
         self.btn_psat.setToolTip("根据进口温度调用 REFPROP/CoolProp 填入饱和压力")
         self.btn_psat.clicked.connect(self._fill_psat)
         pl.addWidget(self.sp_Pin, 1)
+        self.psat_basis = QComboBox()
+        for label, value in (("泡点", "bubble"), ("露点", "dew"), ("中点", "midpoint")):
+            self.psat_basis.addItem(label, value)
+        pl.addWidget(self.psat_basis)
         pl.addWidget(self.btn_psat)
         form.addRow("进口绝压 (kPa):", p_row)
 
@@ -163,6 +168,14 @@ class StreamEditorWidget(QWidget):
         ol.addWidget(self.cmb_oil_mode, 2)
         ol.addWidget(self.sp_oil_pct, 1)
         form.addRow(self.lbl_oil_mode, self.oil_row)
+        self.losses = QLineEdit()
+        self.losses.setPlaceholderText("进口,分配,每次转弯,汇流,出口")
+        self.losses.setToolTip("以角孔总质量通量为基准，逗号分隔。留空沿用默认关联式")
+        form.addRow("实测局部 K", self.losses)
+        self.inventory = QComboBox()
+        self.inventory.addItem("均相", "homogeneous")
+        self.inventory.addItem("Zivi 滑移（估算）", "zivi")
+        form.addRow("流道充注量模型", self.inventory)
 
         self.sp_dp_allow = _dspin(1.0, 2000.0, 1, 5.0, 50.0)
         self.sp_rfoul = _dspin(0.0, 0.002, 6, 0.00001, 0.00002)
@@ -182,6 +195,8 @@ class StreamEditorWidget(QWidget):
         for w in (self.sp_flow, self.sp_Tin, self.sp_xin, self.sp_Tliq, self.sp_Pin, self.sp_dp_dist, self.sp_oil_pct, self.sp_dp_allow, self.sp_rfoul):
             w.valueChanged.connect(self._on_value_changed)
         self.cmb_phase.currentIndexChanged.connect(self._on_value_changed)
+        self.losses.editingFinished.connect(self._on_value_changed)
+        self.inventory.currentIndexChanged.connect(self._on_value_changed)
 
         self._sync_solution_visibility()
         self._sync_inlet_mode()
@@ -302,6 +317,7 @@ class StreamEditorWidget(QWidget):
             self.lbl_inlet_mode.setVisible(allow_two_phase)
             self.cmb_inlet_mode.setVisible(allow_two_phase)
             self.btn_psat.setVisible(allow_two_phase)
+            self.psat_basis.setVisible(allow_two_phase)
             self.lbl_dp_dist.setVisible(allow_distributor)
             self.sp_dp_dist.setVisible(allow_distributor)
             self.lbl_oil_mode.setVisible(allow_two_phase)
@@ -392,7 +408,7 @@ class StreamEditorWidget(QWidget):
             QMessageBox.information(self, "提示", "不可压缩载冷剂无饱和蒸汽压曲线。")
             return
         try:
-            psat = eng.saturation_pressure_at_T(fid, self.sp_Tin.value())
+            psat = eng.saturation_pressure_at_T(fid, self.sp_Tin.value(), basis=self.psat_basis.currentData())
             self.sp_Pin.setValue(psat)
         except Exception as exc:
             QMessageBox.warning(self, "饱和压力查询失败", str(exc))
@@ -400,6 +416,16 @@ class StreamEditorWidget(QWidget):
     def get_spec(self) -> FluidStreamSpec:
         mode = str(self.cmb_inlet_mode.currentData() or "temp")
         is_oil_free = (self.cmb_oil_mode.currentData() == "oil_free")
+        raw_losses = self.losses.text().strip()
+        local_loss_k: Optional[list[float]] = None
+        if raw_losses:
+            tokens = [t.strip() for t in raw_losses.replace("，", ",").split(",")]
+            if len(tokens) != 5 or any(not t for t in tokens):
+                raise ValueError("实测局部 K 须输入 5 个逗号分隔的非负数值（进口,分配,转弯,汇流,出口）")
+            try:
+                local_loss_k = [float(t) for t in tokens]
+            except ValueError as exc:
+                raise ValueError("实测局部 K 包含非数字项，请输入 5 个逗号分隔的非负数值") from exc
         return FluidStreamSpec(
             fluid_id=self._canonical_fluid_id(),
             concentration_pct=self.sp_conc.value(),
@@ -414,6 +440,8 @@ class StreamEditorWidget(QWidget):
             use_subcooled_liq_inlet=(mode == "txv_liq"),
             T_liq_before_txv_C=self.sp_Tliq.value(),
             dP_distributor_kPa=self.sp_dp_dist.value(),
+            local_loss_k=local_loss_k,
+            inventory_model=str(self.inventory.currentData() or "homogeneous"),
             oil_free=is_oil_free,
             oil_conc_pct=0.0 if is_oil_free else self.sp_oil_pct.value(),
             dP_allow_kPa=self.sp_dp_allow.value(),
@@ -461,6 +489,8 @@ class StreamEditorWidget(QWidget):
             self.sp_Tliq.setValue(spec.T_liq_before_txv_C)
             self.sp_Pin.setValue(spec.P_in_kPa)
             self.sp_dp_dist.setValue(spec.dP_distributor_kPa)
+            self.losses.setText(",".join(map(str, spec.local_loss_k or [])))
+            self.inventory.setCurrentIndex(max(0, self.inventory.findData(spec.inventory_model)))
             self.cmb_oil_mode.setCurrentIndex(0 if (spec.oil_free or spec.oil_conc_pct <= 0) else 1)
             self.sp_oil_pct.setValue(0.0 if spec.oil_free else spec.oil_conc_pct)
             self.sp_dp_allow.setValue(spec.dP_allow_kPa)

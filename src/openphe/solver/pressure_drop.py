@@ -22,6 +22,8 @@ class PressureDropBreakdown:
     distributor_kPa: float = 0.0
     accel_kPa: float = 0.0
     gravity_kPa: float = 0.0
+    # Optional breakdown of port_kPa, already included in hydraulic_kPa.
+    local_losses_kPa: dict[str, float] | None = None
 
     @property
     def hydraulic_kPa(self) -> float:
@@ -63,6 +65,23 @@ def estimate_dry_weight_kg(plate: PlateGeometry, asm: AssemblyConfig) -> float:
     m_bolts = 4.0 * (0.00045 * (bundle_m + 0.15) * 7850.0) + 1.8 * bundle_m * 7.85
     m_gaskets = asm.n_thermal_plates * 0.08
     return max(2.0, m_plates + m_frames + m_bolts + m_gaskets)
+
+
+def local_losses(k, mass_flux, rho_in, rho_out, turn_densities):
+    """Measured K times dynamic pressure. Result in kPa, G in kg/(m² s)."""
+    import math
+    if not isinstance(k, list) or len(k) != 5 or not all(
+        type(v) in (int, float) and math.isfinite(v) and v >= 0 for v in k
+    ):
+        raise ValueError("须提供五个非负有限的局部阻力系数 K")
+    head = mass_flux ** 2 / 2000
+    return {
+        "inlet_port": k[0] * head / rho_in,
+        "distribution": k[1] * head / rho_in,
+        **{f"turn_{i}": k[2] * head / rho for i, rho in enumerate(turn_densities, 1)},
+        "collection": k[3] * head / rho_out,
+        "outlet_port": k[4] * head / rho_out,
+    }
 
 
 def port_pressure_drop_Pa(

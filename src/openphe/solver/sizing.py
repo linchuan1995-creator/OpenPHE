@@ -32,6 +32,7 @@ class SizingRequest:
     enforce_dp_limit: bool = True
     dp_hot_max_kPa: float = 50.0
     dp_cold_max_kPa: float = 50.0
+    strict_minimum: bool = False  # Exhaustive even for large catalogues
 
 
 @dataclass
@@ -165,16 +166,23 @@ def size_single_plate(
 
     def _dp_passes_final(res: SimulationResult) -> bool:
         return (not req.enforce_dp_limit) or (
-            res.dp_hot.hydraulic_kPa <= req.dp_hot_max_kPa * 1.005
-            and res.dp_cold.hydraulic_kPa <= req.dp_cold_max_kPa * 1.005
+            res.dp_hot.hydraulic_kPa <= req.dp_hot_max_kPa
+            and res.dp_cold.hydraulic_kPa <= req.dp_cold_max_kPa
         )
+
+    def _temperature_ok(res: SimulationResult) -> bool:
+        if req.target_mode == "T_hot_out":
+            return res.T_hot_out_C <= req.target_value
+        if req.target_mode == "T_cold_out":
+            return res.T_cold_out_C >= req.target_value
+        return True
 
     def _is_final_feasible(res: SimulationResult) -> bool:
         return (
-            bool(res.converged)
+            res.design_limits_ok and bool(res.converged)
             and bool(getattr(res, "property_domain_valid", True))
-            and (res.Q_total_kW >= Q_req * 0.999)
-            and _dp_passes_final(res)
+            and (res.Q_total_kW >= Q_req)
+            and _temperature_ok(res) and _dp_passes_final(res)
         )
 
     def _build_cand(n_val: int, res: SimulationResult) -> SizingCandidate:
@@ -182,15 +190,19 @@ def size_single_plate(
         conv_ok = bool(res.converged)
         prop_ok = bool(getattr(res, "property_domain_valid", True))
         dp_ok_f = _dp_passes_final(res)
-        q_meets_req = res.Q_total_kW >= Q_req * 0.999
-        q_meets_tgt = res.Q_total_kW >= Q_target * 0.999
-        feasible = conv_ok and prop_ok and dp_ok_f and q_meets_req
+        q_meets_req = res.Q_total_kW >= Q_req
+        q_meets_tgt = res.Q_total_kW >= Q_target
+        feasible = _is_final_feasible(res)
         if feasible:
             status = "满足设计"
+        elif not res.design_limits_ok:
+            status = "设计压力、温度或流程不符合要求"
         elif not conv_ok:
             status = "未收敛/夹点"
         elif not prop_ok:
             status = "物性越界/压力无效"
+        elif not _temperature_ok(res):
+            status = "实际出口温度未达标"
         elif not dp_ok_f:
             status = "压降超限"
         elif q_meets_tgt and not q_meets_req:
@@ -207,6 +219,15 @@ def size_single_plate(
             v_port_hot=res.v_port_hot, v_port_cold=res.v_port_cold,
             result=res,
         )
+
+    # Small grids are cheap to certify. Large searches can explicitly request
+    # a proof of minimality instead of assuming a monotone response.
+    if req.strict_minimum or len(n_grid) <= 8:
+        for n in n_grid:
+            candidate = _build_cand(n, _eval_n(n, fast=False))
+            if candidate.feasible:
+                return candidate
+        return candidate
 
     # Check upper bound on coarse grid first; if coarse undershoots, verify full-res before rejecting (#19)
     r_max_fast = _eval_n(n_grid[-1], fast=True)
@@ -324,6 +345,10 @@ def screen_plate_library(
         sub_req.n_max = n_end
         try:
             proj_entry = copy.deepcopy(base_project)
+            if entry.exchanger_type == base_project.assembly.exchanger_type:
+                proj_entry.assembly.P_design_MPa = min(proj_entry.assembly.P_design_MPa, entry.P_design_MPa)
+            else:
+                proj_entry.assembly.P_design_MPa = entry.P_design_MPa
             if entry.is_calibrated:
                 entry.apply_calibration_to_solver(proj_entry.solver)
             cand = size_single_plate(
@@ -333,6 +358,8 @@ def screen_plate_library(
             )
             cand.source_entry = copy.deepcopy(entry)
             candidates.append(cand)
+        except InterruptedError:
+            raise
         except Exception as exc:
             err_short = str(exc).splitlines()[0][:40]
             candidates.append(SizingCandidate(

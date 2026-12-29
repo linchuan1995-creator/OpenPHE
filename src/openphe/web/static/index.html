@@ -104,10 +104,10 @@
             <div id="asym-box" style="display:none;margin-top:9px;padding-top:9px;border-top:1px dashed var(--border-strong)">
               <div style="font-size:11.5px;font-weight:700;color:var(--cold);margin-bottom:6px">冷侧独立通道几何（非对称板）</div>
               <div class="form-grid">
-                <div class="field"><label>冷侧波高 h_c (mm)</label><input type="number" step="0.05" id="p-h-c" /></div>
+                <div class="field"><label>冷侧波高 h_c (mm)</label><input type="number" step="0.05" id="p-h-c" placeholder="继承热侧" /></div>
                 <div class="field"><label>冷侧节距 P_c (mm)</label><input type="number" step="0.1" id="p-pitch-c" /></div>
                 <div class="field"><label>冷侧波角 β_c (°)</label><input type="number" step="1" id="p-beta-c" /></div>
-                <div class="field"><label>冷侧间隙系数 kb_c</label><input type="number" step="0.05" id="p-kb-c" /></div>
+                <div class="field"><label>冷侧间隙系数 kb_c</label><input type="number" step="0.05" id="p-kb-c" placeholder="继承热侧" /></div>
               </div>
             </div>
 
@@ -119,6 +119,7 @@
               <div class="field"><label>硬板 β_H (°)</label><input type="number" step="1" id="p-betaH" /></div>
               <div class="field"><label>软板 β_L (°)</label><input type="number" step="1" id="p-betaL" /></div>
               <div class="field"><label>H通道占比</label><input type="number" step="0.05" min="0" max="1" id="p-fH" /></div>
+              <div class="field"><label>M通道占比</label><input type="number" step="0.05" min="0" max="1" id="p-fM" /></div>
             </div>
           </div>
 
@@ -216,7 +217,7 @@
               <div class="field">
                 <label>
                   <span>进口压力 (kPa)</span>
-                  <button class="btn btn-sm btn-ghost" id="btn-h-psat" type="button" style="padding:0 4px">取Psat</button>
+                  <select id="h-psat-basis" aria-label="饱和温度基准"><option value="bubble">泡点</option><option value="dew">露点</option><option value="midpoint">中点</option></select><button class="btn btn-sm btn-ghost" id="btn-h-psat" type="button" style="padding:0 4px">取Psat</button>
                 </label>
                 <input type="number" step="10" id="h-Pin" />
               </div>
@@ -233,7 +234,10 @@
               </div>
               <div class="field">
                 <label>润滑油比例 (% 无油=0)</label>
-                <input type="number" step="0.5" min="0" max="10" id="h-oil" />
+                <input type="number" step="0.5" min="0" max="5" id="h-oil" />
+                <label>实测局部 K（角孔通量基准）</label>
+                <input type="text" id="h-losses" placeholder="进口,分配,每次转弯,汇流,出口" />
+                <label>流道充注量模型</label><select id="h-inventory"><option value="homogeneous">均相</option><option value="zivi">Zivi 滑移（估算）</option></select>
               </div>
               <div class="field">
                 <label>允许压降 ΔP_max (kPa)</label>
@@ -284,7 +288,7 @@
               <div class="field">
                 <label>
                   <span>进口压力 (kPa)</span>
-                  <button class="btn btn-sm btn-ghost" id="btn-c-psat" type="button" style="padding:0 4px">取Psat</button>
+                  <select id="c-psat-basis" aria-label="饱和温度基准"><option value="bubble">泡点</option><option value="dew">露点</option><option value="midpoint">中点</option></select><button class="btn btn-sm btn-ghost" id="btn-c-psat" type="button" style="padding:0 4px">取Psat</button>
                 </label>
                 <input type="number" step="10" id="c-Pin" />
               </div>
@@ -301,7 +305,10 @@
               </div>
               <div class="field">
                 <label>润滑油比例 (% 无油=0)</label>
-                <input type="number" step="0.5" min="0" max="10" id="c-oil" />
+                <input type="number" step="0.5" min="0" max="5" id="c-oil" />
+                <label>实测局部 K（角孔通量基准）</label>
+                <input type="text" id="c-losses" placeholder="进口,分配,每次转弯,汇流,出口" />
+                <label>流道充注量模型</label><select id="c-inventory"><option value="homogeneous">均相</option><option value="zivi">Zivi 滑移（估算）</option></select>
               </div>
               <div class="field">
                 <label>允许压降 ΔP_max (kPa)</label>
@@ -344,7 +351,7 @@
           <div class="card">
             <div class="card-title"><span>离散求解与标定修正</span></div>
             <div class="form-grid">
-              <div class="field"><label>轴向分段数 N</label><input type="number" min="8" max="120" id="s-nseg" /></div>
+              <div class="field"><label>轴向分段数 N</label><input type="number" min="10" max="120" id="s-nseg" /></div>
               <div class="field"><label>收敛容差 tol</label><input type="number" step="0.0001" id="s-tol" /></div>
               <div class="field"><label>传热标定倍率</label><input type="number" step="0.02" id="s-htscale" /></div>
               <div class="field"><label>压降标定倍率</label><input type="number" step="0.02" id="s-dpscale" /></div>
@@ -507,6 +514,7 @@
                   <option value="gasketed">仅可拆式 GPHE</option>
                 </select>
               </div>
+              <div class="field"><label>片数步长</label><input type="number" min="1" max="10" id="sz-step" value="2" /></div>
               <div class="field"><label>最小板片数 N_min</label><input type="number" step="2" id="sz-nmin" value="10" /></div>
               <div class="field"><label>最大板片数 N_max</label><input type="number" step="2" id="sz-nmax" value="160" /></div>
               <div class="field"><label>热侧压降上限 (kPa)</label><input type="number" step="5" id="sz-dph" value="50" /></div>
@@ -516,6 +524,7 @@
               <button class="btn btn-primary" id="btn-size-single">单板反算最少板片数</button>
               <button class="btn" id="btn-size-library">全板片库自动批量选型</button>
               <label class="checkbox-row" style="margin-left:10px"><input type="checkbox" id="sz-enforcedp" checked />严格约束本体压降上限</label>
+              <label class="checkbox-row"><input type="checkbox" id="sz-strict" />逐片数验算（较慢）</label>
             </div>
           </div>
 
@@ -667,6 +676,6 @@
   <div id="chart-tooltip" class="chart-tooltip"></div>
   <div id="toast" class="toast"></div>
 
-  <script type="module" src="/static/app.js"></script>
+  <script type="module" src="/static/app.js?v=0.1.4rc1"></script>
 </body>
 </html>

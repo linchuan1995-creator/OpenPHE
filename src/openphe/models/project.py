@@ -72,12 +72,20 @@ class PHEProject:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "PHEProject":
+        passes = dict(data.get("passes", {}))
+        # Earlier Studio versions persisted these overrides alongside stale defaults.
+        if "flow_arrangement" in passes:
+            passes["arrangement"] = passes.pop("flow_arrangement")
+        if "nozzle_layout" in data.get("assembly", {}):
+            passes["nozzle_layout"] = data["assembly"]["nozzle_layout"]
+        if passes.get("arrangement", "counter") not in ("counter", "parallel") or passes.get("nozzle_layout", "U") not in ("U", "Z"):
+            raise ValueError("无效的流向或接管布置")
         return cls(
             name=data.get("name", "未命名板换项目"),
             notes=data.get("notes", ""),
             plate=PlateGeometry.from_dict(data.get("plate", {})),
             assembly=AssemblyConfig.from_dict(data.get("assembly", {})),
-            passes=PassConfig.from_dict(data.get("passes", {})),
+            passes=PassConfig.from_dict(passes),
             operating=OperatingConditions.from_dict(data.get("operating", {})),
             solver=SolverSettings.from_dict(data.get("solver", {})),
         )

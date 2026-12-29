@@ -17,6 +17,13 @@ def _run_self_test() -> int:
     from openphe.properties.backend import PropertyEngine
     from openphe.solver.segmented import solve_project
 
+    from openphe.correlations.validation import load_benchmark_datasets
+    if not load_benchmark_datasets():
+        return 1
+    if getattr(sys, "frozen", False):
+        data_dir = Path(getattr(sys, "_MEIPASS", Path(sys.executable).parent)) / "data"
+        if not all((data_dir / file).is_file() for file in ("plate_library.json", "experimental_benchmarks.json")):
+            return 1
     with tempfile.TemporaryDirectory(prefix="openphe_selftest_") as td:
         td_path = Path(td)
         lib = PlateLibrary(td_path / "plate_library.json")
@@ -79,6 +86,36 @@ def main() -> int:
 
     win = MainWindow()
     win.show()
+    if "--gui-smoke" in sys.argv:
+        from PySide6.QtCore import QTimer
+        from openphe.models.project import make_template_project
+
+        def smoke():
+            try:
+                project = make_template_project("glycol_chiller")
+                project.solver.property_backend = "refprop"
+                win.load_project(project)
+                engine = win._get_engine()
+                water = engine.state_TP("Water", 25, 300)
+                if not water.backend_used.startswith("REFPROP") or engine.mode != "refprop":
+                    raise RuntimeError("Expected native REFPROP")
+                result = win.run_simulation_sync()
+                if not result.converged or result.Q_total_kW <= 0:
+                    raise RuntimeError(str(result.warnings))
+                win.run_simulation_async()
+                worker = win._worker
+                worker.requestInterruption()
+                win.close()
+                if worker.isRunning():
+                    raise RuntimeError("Worker did not stop")
+                print(water.backend_used, result.Q_total_kW, win.devicePixelRatioF())
+                app.exit(0)
+            except Exception:
+                import traceback
+                traceback.print_exc()
+                app.exit(1)
+
+        QTimer.singleShot(0, smoke)
     return app.exec()
 
 

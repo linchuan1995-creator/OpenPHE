@@ -93,13 +93,21 @@ class FluidStreamSpec:
     dP_allow_kPa: float = 50.0         # Allowable pressure drop (kPa)
     R_fouling: float = 0.00002         # Fouling thermal resistance (m²·K/W)
 
+    # Measured K values based on full port mass flux, replacing legacy port K.
+    local_loss_k: list[float] | None = None  # inlet port, distribution, turn, collection, outlet port
+    inventory_model: str = "homogeneous"  # Channel inventory only: homogeneous or zivi
+
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "FluidStreamSpec":
         valid = {f.name for f in cls.__dataclass_fields__.values()}
-        return cls(**{k: v for k, v in data.items() if k in valid})
+        stream = cls(**{k: v for k, v in data.items() if k in valid})
+        if stream.fluid_id.startswith("SOL::"):
+            from ..properties.catalog import checked_solution_id
+            stream.fluid_id = checked_solution_id(stream.fluid_id[5:], stream.concentration_pct, stream.conc_basis)
+        return stream
 
 
 @dataclass

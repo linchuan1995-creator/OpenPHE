@@ -140,6 +140,17 @@ def _equiv_mass_flux(G: float, x: float, sat: SaturationState) -> float:
     return max(G * ((1.0 - xc) + xc * math.sqrt(max(sat.rho_l / max(sat.rho_g, 1e-4), 1.0))), 1e-3)
 
 
+def _endpoint_htc(value, plate, sat, G, settings, side, x):
+    """Interpolate only across the existing clipped quality intervals."""
+    if .01 <= x <= .99:
+        return value
+    corr = settings.sp_corr_hot if side == "hot" else settings.sp_corr_cold
+    state = _liquid_only_state(sat) if x < .01 else _vapor_only_state(sat)
+    limit = eval_single_phase(corr, plate, state, G, settings, side=side).h
+    weight = max(0., min(x, 1. - x)) / .01
+    return limit + weight * (value - limit)
+
+
 def eval_evaporation(
     corr_name: str,
     plate: PlateGeometry,
@@ -235,12 +246,12 @@ def eval_evaporation(
     # Smooth dryout attenuation near x -> 1 toward unscaled pure vapor convection (avoids double calib scaling!)
     if x > 0.88:
         st_g = _vapor_only_state(sat)
-        h_g = eval_single_phase("Martin1996", plate, st_g, G_kg_m2s, settings, side=side, apply_calib=False).h
+        h_g = eval_single_phase(settings.sp_corr_hot if side == "hot" else settings.sp_corr_cold, plate, st_g, G_kg_m2s, settings, side=side, apply_calib=False).h
         w = min(1.0, max(0.0, (x - 0.88) / 0.12))
         h_tp = (1.0 - w) * h_tp + w * h_g
 
     h_tp *= max(0.2, min(5.0, float(settings.calib_ht_scale)))
-    return max(300.0, min(65000.0, h_tp))
+    return _endpoint_htc(max(300.0, min(65000.0, h_tp)), plate, sat, G_kg_m2s, settings, side, x)
 
 
 def eval_condensation(
@@ -309,7 +320,7 @@ def eval_condensation(
 
     h_tp = max(h_tp, h_nusselt)
     h_tp *= max(0.2, min(5.0, float(settings.calib_ht_scale)))
-    return max(400.0, min(65000.0, h_tp))
+    return _endpoint_htc(max(400.0, min(65000.0, h_tp)), plate, sat, G_kg_m2s, settings, side, x)
 
 
 def eval_two_phase_dp_multiplier(
@@ -328,8 +339,9 @@ def eval_two_phase_dp_multiplier(
     x_raw = float(x)
     st_l = _liquid_only_state(sat)
     st_g = _vapor_only_state(sat)
-    f_lo = eval_single_phase("Martin1996", plate, st_l, G_kg_m2s, settings, side=side, apply_calib=True).f_darcy
-    f_go = eval_single_phase("Martin1996", plate, st_g, G_kg_m2s, settings, side=side, apply_calib=True).f_darcy
+    corr_sp = settings.sp_corr_hot if side == "hot" else settings.sp_corr_cold
+    f_lo = eval_single_phase(corr_sp, plate, st_l, G_kg_m2s, settings, side=side, apply_calib=True).f_darcy
+    f_go = eval_single_phase(corr_sp, plate, st_g, G_kg_m2s, settings, side=side, apply_calib=True).f_darcy
 
     rho_ratio = sat.rho_l / max(sat.rho_g, 1e-4)
     mu_ratio = sat.mu_g / max(sat.mu_l, 1e-8)
@@ -340,10 +352,17 @@ def eval_two_phase_dp_multiplier(
         raise ValueError(f"未知两相压降关联式: {name}")
 
     # Exact single-phase endpoint limits: pure liquid (x<=0) -> phi_lo2=1, pure vapor (x>=1) -> r_ba
+    # Extrapolate the interior gradient continuously to the pure phase
+    # values over the same 2% end bands as the Amalfi model.
+    def endpoint_gradient(value: float) -> float:
+        weight = min(1.0, 50.0 * min(x_raw, 1.0 - x_raw))
+        limit = 1.0 if x_raw < 0.5 else r_ba
+        return limit + weight * (max(1.0, value) - limit)
+
     if x_raw <= 1e-6:
         return 1.0, f_lo
     if x_raw >= 1.0 - 1e-6:
-        return max(1.0, min(r_ba, 500.0)), f_lo
+        return max(1.0, r_ba), f_lo
 
     xc = max(1e-6, min(1.0 - 1e-6, x_raw))
     rho_h = 1.0 / (xc / max(sat.rho_g, 1e-4) + (1.0 - xc) / max(sat.rho_l, 1e-4))
@@ -359,30 +378,30 @@ def eval_two_phase_dp_multiplier(
         f_tp = 15.698 * C_tp * (We_m ** (-0.475)) * (Bd ** 0.255) * (rho_ratio ** (-0.571))
         f_tp_darcy = max(0.04, min(200.0, 2.0 * f_tp)) * max(0.2, min(5.0, float(settings.calib_dp_scale)))
         # Convert f_tp_darcy * G^2/(2*rho_h) into equivalent phi_lo2 * f_lo * G^2/(2*rho_l)
-        phi_core = max(1.0, min((f_tp_darcy / max(f_lo, 1e-4)) * (sat.rho_l / max(rho_h, 1e-4)), 500.0))
+        phi_core = max(1.0, (f_tp_darcy / max(f_lo, 1e-4)) * (sat.rho_l / max(rho_h, 1e-4)))
         # Narrow smooth blend into single-phase limits outside Amalfi correlation's interior domain
         if xc < 0.02:
             w = xc / 0.02
             phi_lo2 = (1.0 - w) * 1.0 + w * phi_core
         elif xc > 0.98:
             w = (1.0 - xc) / 0.02
-            phi_lo2 = (1.0 - w) * min(r_ba, 500.0) + w * phi_core
+            phi_lo2 = (1.0 - w) * r_ba + w * phi_core
         else:
             phi_lo2 = phi_core
-        return max(1.0, min(phi_lo2, 500.0)), f_lo
+        return max(1.0, phi_lo2), f_lo
     if name == "MSH1986":
         # Müller-Steinhagen & Heck (1986), Chem. Eng. Process. 20, 297-308
         # Smooth interpolation between all-liquid (A) and all-vapor (B) frictional gradients:
         # (dP/dz)_tp / A = [1 + 2 * (B/A - 1) * x] * (1 - x)^(1/3) + (B/A) * x^3
         phi_lo2 = (1.0 + 2.0 * (r_ba - 1.0) * xc) * ((1.0 - xc) ** (1.0 / 3.0)) + r_ba * (xc ** 3)
-        return max(1.0, min(phi_lo2, 500.0)), f_lo
+        return endpoint_gradient(phi_lo2), f_lo
     if name == "Homogeneous":
         mu_h = 1.0 / (xc / max(sat.mu_g, 1e-8) + (1.0 - xc) / max(sat.mu_l, 1e-8))
         phi_lo2 = (sat.rho_l / max(rho_h, 1e-4)) * ((mu_h / max(sat.mu_l, 1e-8)) ** 0.25)
     elif name == "LockhartMartinelli":
         # Chisholm C=8 (well-established for chevron BPHE two-phase channels)
         X_tt = (((1.0 - xc) / xc) ** 0.9) * ((sat.rho_g / max(sat.rho_l, 1e-4)) ** 0.5) * ((sat.mu_l / max(sat.mu_g, 1e-8)) ** 0.1)
-        phi_l2 = 1.0 + 8.0 / max(X_tt, 1e-4) + 1.0 / max(X_tt * X_tt, 1e-6)
+        phi_l2 = 1.0 + 8.0 / X_tt + 1.0 / (X_tt * X_tt)
         phi_lo2 = phi_l2 * ((1.0 - xc) ** 1.75)
     else:
         # Friedel (1979)
@@ -393,4 +412,4 @@ def eval_two_phase_dp_multiplier(
         We_l = (G_kg_m2s * G_kg_m2s * De_m) / max(sat.sigma * rho_h, 1e-6)
         phi_lo2 = E + (3.24 * F * H) / max((Fr_h ** 0.045) * (We_l ** 0.035), 1e-4)
 
-    return max(1.0, min(phi_lo2, 500.0)), f_lo
+    return endpoint_gradient(phi_lo2), f_lo

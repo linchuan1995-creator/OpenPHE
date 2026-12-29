@@ -117,6 +117,7 @@ FLUID_CATALOG: tuple[FluidEntry, ...] = (
     FluidEntry("R452A (需REFPROP)", "R452A", "R452A.MIX", "R452A", "混合制冷剂"),
     FluidEntry("R452B (需REFPROP)", "R452B", "R452B.MIX", "R452B", "混合制冷剂"),
     FluidEntry("R454A (需REFPROP)", "R454A", "R454A.MIX", "R454A", "混合制冷剂"),
+    FluidEntry("R515B (需REFPROP，缺MIX时为估算)", "R515B", "R515B.MIX", "R515B", "混合制冷剂"),
     FluidEntry("R454B (需REFPROP)", "R454B", "R454B.MIX", "R454B", "混合制冷剂"),
     FluidEntry("R454C (需REFPROP)", "R454C", "R454C.MIX", "R454C", "混合制冷剂"),
     FluidEntry("R513A (需REFPROP)", "R513A", "R513A.MIX", "R513A", "混合制冷剂"),
@@ -130,6 +131,18 @@ FLUID_BY_ID: dict[str, FluidEntry] = {f.fluid_id: f for f in FLUID_CATALOG}
 
 _RE_INCOMP = re.compile(r"^INCOMP::([A-Za-z0-9]+)-([0-9]+(?:\.[0-9]+)?)%$", re.IGNORECASE)
 _RE_SOL = re.compile(r"^SOL::([A-Za-z0-9]+)$", re.IGNORECASE)
+
+
+def checked_solution_id(key: str, value: float, basis: str) -> str:
+    spec = AQUEOUS_SOLUTIONS.get(key.upper())
+    if spec is None or basis not in ("wt%", "vol%") or not 0 <= value <= 100:
+        raise ValueError("无效的溶液、浓度或浓度基准")
+    if basis == "vol%" and not spec.supports_vol_pct:
+        raise ValueError(f"{spec.label_cn} 仅支持质量分数 wt%，不支持体积分数 vol%")
+    wt = vol_to_wt_pct(key.upper(), value) if basis == "vol%" else value
+    if not spec.min_wt_pct <= round(wt, 2) <= spec.max_wt_pct:
+        raise ValueError(f"{key} 浓度须在 {spec.min_wt_pct}–{spec.max_wt_pct} wt% 内")
+    return build_solution_id(key.upper(), wt)
 
 
 def build_solution_id(sol_key: str, wt_pct: float) -> str:

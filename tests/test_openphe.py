@@ -1145,6 +1145,12 @@ class TestPySide6HeadlessGUI(unittest.TestCase):
         p_uneven = make_template_project("glycol_chiller")
         p_uneven.assembly.n_total = 7  # 3 hot channels -> [2, 1] across 2 passes
         p_uneven.passes = PassConfig(2, 1, "counter")
+        # The original 12 m³/h case exceeds the available 300 kPa absolute pressure.
+        invalid = solve_project(p_uneven, eng)
+        self.assertGreater(invalid.dp_hot.total_kPa, p_uneven.operating.hot.P_in_kPa)
+        self.assertFalse(invalid.property_domain_valid)
+        self.assertFalse(invalid.converged)
+        p_uneven.operating.hot.flow_value = p_uneven.operating.cold.flow_value = 1.5
         r_uneven = solve_project(p_uneven, eng)
         self.assertTrue(r_uneven.converged)
         p_even = copy.deepcopy(p_uneven)

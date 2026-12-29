@@ -53,11 +53,13 @@ def run_part_load_matrix(
         refprop_path=base_project.solver.refprop_path,
     )
     out: list[PartLoadPoint] = []
+    if control_mode not in ("both_variable", "hot_variable", "cold_variable"):
+        raise ValueError("未知部分负荷控制模式")
     for pct in load_percents:
         if cancel_check is not None and cancel_check():
             raise InterruptedError("计算已取消")
         pct_val = float(pct)
-        if pct_val <= 0.0 or pct_val > 150.0:
+        if not 0.0 < pct_val <= 150.0:
             raise ValueError(f"部分负荷流量比例必须在 (0%, 150%] 范围内（当前 {pct_val:.1f}%；0% 停机工况不可按 5% 替代）")
         frac = pct_val / 100.0
         proj = copy.deepcopy(base_project)
@@ -65,10 +67,10 @@ def run_part_load_matrix(
         if abs(pct_val - 100.0) > 1e-6:
             proj.solver.n_segments = min(24, max(16, proj.solver.n_segments))
         if control_mode in ("both_variable", "hot_variable"):
-            proj.operating.hot.flow_value = max(1e-5, proj.operating.hot.flow_value * frac)
+            proj.operating.hot.flow_value = proj.operating.hot.flow_value * frac
             proj.operating.hot.dP_distributor_kPa *= frac * frac
         if control_mode in ("both_variable", "cold_variable"):
-            proj.operating.cold.flow_value = max(1e-5, proj.operating.cold.flow_value * frac)
+            proj.operating.cold.flow_value = proj.operating.cold.flow_value * frac
             proj.operating.cold.dP_distributor_kPa *= frac * frac
 
         res = solve_project(proj, eng, cancel_check=cancel_check)

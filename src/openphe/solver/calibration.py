@@ -20,7 +20,7 @@ from typing import Callable, Optional
 from openpyxl import load_workbook
 from scipy.optimize import least_squares
 
-from ..models.fluid_case import FLOW_UNITS
+from ..models.fluid_case import FLOW_UNITS, unit_to_kgs
 from ..models.project import PHEProject
 from ..properties.backend import PropertyEngine
 from .segmented import solve_project
@@ -210,6 +210,11 @@ def run_calibration(
     if not (has_q or has_dp):
         return CalibrationResult(False, "实测点中缺少有效的换热量 Q 或压降 ΔP（均 ≤ 0），无法执行标定拟合")
 
+    eng = engine or PropertyEngine(
+        mode=base_project.solver.property_backend,
+        refprop_path=base_project.solver.refprop_path,
+    )
+
     if fit_mode == "power_law":
         if len(points) < 2:
             return CalibrationResult(
@@ -217,8 +222,14 @@ def run_calibration(
                 "自定义幂律拟合 (C, m, K1, n1) 至少需要 2 组不同工况的实测点；单点数据请改用双倍率 (scale) 标定",
                 fit_mode="power_law",
             )
+        def normalized_flow(point, side):
+            spec = getattr(base_project.operating, side)
+            temperature = getattr(point, f"T_{side}_in_C")
+            rho = eng.state_TP(spec.fluid_id, temperature, spec.P_in_kPa).rho
+            return round(unit_to_kgs(getattr(point, side + "_flow"), getattr(point, side + "_unit"), rho), 8)
+
         distinct_flows = {
-            (round(float(p.hot_flow), 4), str(p.hot_unit), round(float(p.cold_flow), 4), str(p.cold_unit))
+            (normalized_flow(p, "hot"), normalized_flow(p, "cold"))
             for p in points
         }
         if len(distinct_flows) < 2:
@@ -227,11 +238,6 @@ def run_calibration(
                 "幂律拟合要求至少 2 组不同流量的实测点才能独立辨识系数 C 与雷诺数指数 m（重复同一流量请改用双倍率 scale 标定）",
                 fit_mode="power_law",
             )
-
-    eng = engine or PropertyEngine(
-        mode=base_project.solver.property_backend,
-        refprop_path=base_project.solver.refprop_path,
-    )
 
     def _jac_ill_conditioned(jac) -> bool:
         try:

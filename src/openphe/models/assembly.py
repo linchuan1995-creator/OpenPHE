@@ -27,6 +27,21 @@ BRAZE_MAX_TEMP_C: dict[str, float] = {
 }
 
 
+def normalize_braze_filler(value: str) -> str:
+    """Normalize legacy display strings (e.g. 'Copper (纯铜钎焊)') to canonical codes ('Cu'/'Ni'/'SS'/'Al')."""
+    s = str(value or "Cu").strip()
+    if s in BRAZE_MAX_TEMP_C:
+        return s
+    su = s.upper()
+    if "NI" in su or "镍" in s:
+        return "Ni"
+    if "SS" in su or "STAINLESS" in su or "不锈钢" in s:
+        return "SS"
+    if "AL" in su or "铝" in s:
+        return "Al"
+    return "Cu"
+
+
 @dataclass
 class AssemblyConfig:
     """Exchanger structural assembly supporting native BPHE and GPHE modes."""
@@ -49,6 +64,9 @@ class AssemblyConfig:
     orientation: str = "vertical"      # "vertical" (立式) | "horizontal" (卧式)
     hot_flow_dir: str = "down"         # "down" (顺重力向下) | "up" (逆重力向上)
     cold_flow_dir: str = "up"          # "up" (逆重力向上) | "down" (顺重力向下)
+
+    def __post_init__(self) -> None:
+        self.braze_filler = normalize_braze_filler(self.braze_filler)
 
     @property
     def is_brazed(self) -> bool:

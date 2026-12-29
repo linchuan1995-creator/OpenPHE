@@ -316,13 +316,13 @@ class MainWindow(QMainWindow):
 
     def _on_plate_calibration_loaded(self, entry: PlateLibraryEntry) -> None:
         """Apply stored per-plate calibration parameters onto CorrelationPanel (or clear stale library calibration)."""
-        if entry.calib_mode == "power_law":
+        if entry.is_calibrated and entry.calib_mode == "power_law":
             self.corr_panel.apply_power_law_params(
                 entry.custom_C, entry.custom_m, entry.custom_K1, entry.custom_n1, n=entry.custom_n,
             )
             self._library_calib_mode = "power_law"
             self.lbl_status.setText(f"已自动载入板型「{entry.plate.name}」的专属幂律标定参数 ({entry.calibration_badge})")
-        elif entry.calib_mode == "scale":
+        elif entry.is_calibrated and entry.calib_mode == "scale":
             self.corr_panel.apply_scale_with_base_corr(
                 entry.calib_ht_scale,
                 entry.calib_dp_scale,
@@ -359,6 +359,9 @@ class MainWindow(QMainWindow):
         if from_library:
             entry = copy.deepcopy(cand.source_entry)
             assert entry is not None
+            cur_type = str(self.struct_panel.cmb_type.currentData() or "brazed")
+            if entry.exchanger_type == cur_type:
+                entry.P_design_MPa = min(self.struct_panel.sp_Pdes.value(), entry.P_design_MPa)
             entry.plate = copy.deepcopy(cand.plate)
             entry.exchanger_type = cand.exchanger_type
         else:
@@ -497,6 +500,14 @@ class MainWindow(QMainWindow):
         self.sizing_panel.shutdown_worker()
         self.sweep_panel.shutdown_worker()
         self.calib_panel.shutdown_worker()
+        workers = (self._worker, self.sizing_panel._worker, self.sweep_panel._sweep_worker,
+                   self.sweep_panel._pl_worker, self.calib_panel._worker)
+        if any(worker is not None and worker.isRunning() for worker in workers):
+            from PySide6.QtCore import QTimer
+            event.ignore()
+            self.setEnabled(False)
+            QTimer.singleShot(250, self.close)
+            return
         super().closeEvent(event)
 
     def _show_literature(self) -> None:

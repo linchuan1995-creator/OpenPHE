@@ -132,24 +132,33 @@ function projectToForm(proj) {
 
   $('p-asym').checked = !!p.asymmetric;
   $('asym-box').style.display = p.asymmetric ? '' : 'none';
-  $('p-h-c').value = p.b_press_cold || p.b_press;
+  $('p-h-c').value = p.b_press_cold || '';
   $('p-pitch-c').value = p.pitch_cold || p.pitch;
   $('p-beta-c').value = p.beta_cold || p.beta;
-  $('p-kb-c').value = p.kb_cold || p.kb;
+  $('p-kb-c').value = p.kb_cold || '';
 
   $('p-tmix').checked = !!p.thermal_mixing;
   $('tmix-box').style.display = p.thermal_mixing ? '' : 'none';
   $('p-betaH').value = p.beta_H || 65;
   $('p-betaL').value = p.beta_L || 30;
+  $('p-fM').value = p.frac_M ?? 0;
   $('p-fH').value = p.frac_H ?? 0.5;
 
   $('a-ntotal').value = a.n_total;
-  $('ps-arr').value = ps.flow_arrangement || 'counter';
+  if (ps.flow_arrangement) { ps.arrangement = ps.flow_arrangement; delete ps.flow_arrangement; }
+  if (a.nozzle_layout) { ps.nozzle_layout = a.nozzle_layout; delete a.nozzle_layout; }
+  $('ps-arr').value = ps.arrangement || 'counter';
   $('ps-nh').value = ps.n_pass_hot || 1;
   $('ps-nc').value = ps.n_pass_cold || 1;
-  $('a-nozzle').value = a.nozzle_layout || 'U';
+  $('a-nozzle').value = ps.nozzle_layout || 'U';
   $('a-orient').value = a.orientation || 'vertical';
-  $('a-braze').value = a.braze_filler || 'Copper (纯铜钎焊)';
+  const bfRaw = String(a.braze_filler || 'Cu').trim();
+  const bfUpper = bfRaw.toUpperCase();
+  const bfCode = ['Cu', 'Ni', 'SS', 'Al'].includes(bfRaw) ? bfRaw
+    : (bfUpper.includes('NI') || bfRaw.includes('镍')) ? 'Ni'
+    : (bfUpper.includes('SS') || bfUpper.includes('STAINLESS') || bfRaw.includes('不锈钢')) ? 'SS'
+    : (bfUpper.includes('AL') || bfRaw.includes('铝')) ? 'Al' : 'Cu';
+  $('a-braze').value = bfCode;
   $('a-gasket').value = a.gasket_material || 'EPDM';
   $('a-pdes').value = a.P_design_MPa;
   $('a-tdes').value = a.T_design_C;
@@ -188,9 +197,15 @@ function loadSideToForm(side, stream) {
   if (side === 'h') { state.hotSolKey = isSol ? fm.sol_key : ''; state.hotBasis = 'wt%'; }
   else { state.coldSolKey = isSol ? fm.sol_key : ''; state.coldBasis = 'wt%'; }
   if (isSol) {
-    const wt = parseConcFromId(stream.fluid_id) ?? stream.concentration_pct ?? 35;
+    const solMeta = state.meta?.solutions?.[fm.sol_key];
+    const basisSel = $(`${side}-basis`);
+    const volOpt = basisSel?.querySelector('option[value="vol%"]');
+    if (volOpt) volOpt.disabled = solMeta ? !solMeta.supports_vol_pct : false;
+    const basis = (solMeta && !solMeta.supports_vol_pct) ? 'wt%' : (stream.conc_basis || 'wt%');
+    if (side === 'h') state.hotBasis = basis; else state.coldBasis = basis;
+    const wt = basis === 'vol%' ? stream.concentration_pct : parseConcFromId(stream.fluid_id) ?? stream.concentration_pct ?? 35;
     $(`${side}-conc`).value = wt;
-    $(`${side}-basis`).value = 'wt%';
+    basisSel.value = basis;
   }
 
   $(`${side}-flow`).value = stream.flow_value;
@@ -199,6 +214,8 @@ function loadSideToForm(side, stream) {
   $(`${side}-Pin`).value = stream.P_in_kPa;
   $(`${side}-spec`).value = stream.use_inlet_quality ? 'PQ' : 'TP';
   $(`${side}-qin`).value = stream.x_in ?? 0.2;
+  $(`${side}-losses`).value = (stream.local_loss_k || []).join(",");
+  $(`${side}-inventory`).value = stream.inventory_model || "homogeneous";
   $(`${side}-oil`).value = stream.oil_free ? 0 : (stream.oil_conc_pct ?? 0);
   $(`${side}-dpmax`).value = stream.dP_allow_kPa ?? 50;
   $(`${side}-foul`).value = ((stream.R_fouling ?? 0) * 1e5).toFixed(2);
@@ -232,28 +249,29 @@ function formToProject() {
   p.material = $('p-material').value;
 
   p.asymmetric = $('p-asym').checked;
-  p.b_press_cold = parseFloat($('p-h-c').value) || p.b_press;
+  p.b_press_cold = numOr($('p-h-c').value, 0);
   p.pitch_cold = parseFloat($('p-pitch-c').value) || p.pitch;
   p.beta_cold = parseFloat($('p-beta-c').value) || p.beta;
-  p.kb_cold = parseFloat($('p-kb-c').value) || p.kb;
+  p.kb_cold = numOr($('p-kb-c').value, 0);
 
   p.thermal_mixing = $('p-tmix').checked;
   p.beta_H = numOr($('p-betaH').value, 65);
   p.beta_L = numOr($('p-betaL').value, 30);
   p.frac_H = Math.max(0, Math.min(1, numOr($('p-fH').value, 0.5)));
-  p.frac_M = 0;
-  p.frac_L = Math.max(0, 1 - p.frac_H);
+  p.frac_M = numOr($('p-fM').value, 0);
+  if (p.thermal_mixing && (p.frac_M < 0 || p.frac_M + p.frac_H > 1+1e-9)) throw new Error('H、M 比例之和须 ≤ 1');
+  p.frac_L = Math.max(0, 1 - p.frac_H - p.frac_M);
 
   a.exchanger_type = $('a-type').value;
   a.n_total = Math.max(4, parseInt($('a-ntotal').value, 10) || 40);
-  a.nozzle_layout = $('a-nozzle').value;
+  ps.nozzle_layout = $('a-nozzle').value;
   a.orientation = $('a-orient').value;
-  a.braze_filler = $('a-braze').value;
+  a.braze_filler = $('a-braze').value || 'Cu';
   a.gasket_material = $('a-gasket').value;
   a.P_design_MPa = numOr($('a-pdes').value, 3.0);
   a.T_design_C = numOr($('a-tdes').value, 150);
 
-  ps.flow_arrangement = $('ps-arr').value;
+  ps.arrangement = $('ps-arr').value;
   ps.n_pass_hot = Math.max(1, parseInt($('ps-nh').value, 10) || 1);
   ps.n_pass_cold = Math.max(1, parseInt($('ps-nc').value, 10) || 1);
 
@@ -267,7 +285,7 @@ function formToProject() {
   sv.evap_corr = $('s-evap').value;
   sv.cond_corr = $('s-cond').value;
   sv.tp_dp_corr = $('s-tpdp').value;
-  sv.n_segments = Math.max(8, Math.min(120, parseInt($('s-nseg').value, 10) || 40));
+  sv.n_segments = Math.max(10, Math.min(120, parseInt($('s-nseg').value, 10) || 40));
   sv.tolerance = numOr($('s-tol').value, 1e-4);
   sv.calib_ht_scale = numOr($('s-htscale').value, 1.0);
   sv.calib_dp_scale = numOr($('s-dpscale').value, 1.0);
@@ -286,7 +304,9 @@ function readSideFromForm(side, stream) {
   const selVal = $(`${side}-fluid`).value;
   const solKey = side === 'h' ? state.hotSolKey : state.coldSolKey;
   if (solKey) {
-    stream.fluid_id = stream._resolved_fluid_id || selVal;
+    stream.fluid_id = 'SOL::' + solKey;
+    stream.conc_basis = (side === 'h' ? state.hotBasis : state.coldBasis) || 'wt%';
+    delete stream._resolved_fluid_id;
     stream.concentration_pct = numOr($(`${side}-conc`).value, 35);
   } else {
     stream.fluid_id = selVal;
@@ -297,6 +317,11 @@ function readSideFromForm(side, stream) {
   stream.P_in_kPa = numOr($(`${side}-Pin`).value, 300);
   stream.use_inlet_quality = $(`${side}-spec`).value === 'PQ';
   stream.x_in = numOr($(`${side}-qin`).value, 0.2);
+  const lossText = $(`${side}-losses`).value.trim();
+  const fields = lossText.split(/[,，]/);
+  if (lossText && (fields.length !== 5 || fields.some(v => !v.trim() || !Number.isFinite(Number(v)) || Number(v) < 0))) throw new Error('须提供五个非负有限的局部阻力系数 K');
+  stream.local_loss_k = lossText ? fields.map(Number) : null;
+  stream.inventory_model = $(`${side}-inventory`).value;
   const oilVal = numOr($(`${side}-oil`).value, 0);
   stream.oil_conc_pct = oilVal;
   stream.oil_free = oilVal <= 0;
@@ -392,12 +417,14 @@ function renderResults(res) {
 
   // Warnings Banner
   const wb = $('warnings-banner');
+  $('kpi-LMTD-sub').textContent += ' · ΔP残差 ' + res.pressure_residual_kPa.toFixed(3) + ' kPa · ' +
+    (res.property_domain_valid ? '物性域正常' : '物性域无效');
   if (!res.converged) {
     wb.className = 'banner banner-err';
-    wb.innerHTML = `<strong>⚠ 求解未完全收敛 (${res.solver_method})</strong>` + (res.warnings || []).map((w) => `<div>• ${w}</div>`).join('');
+    wb.innerHTML = `<strong>⚠ 求解未完全收敛 (${res.solver_method})</strong>` + (res.warnings || []).map((w) => `<div>• ${escapeHtml(w)}</div>`).join('');
   } else if (res.warnings && res.warnings.length) {
     wb.className = 'banner banner-warn';
-    wb.innerHTML = `<strong>工程校核提示 (${res.warnings.length} 项)：</strong>` + res.warnings.map((w) => `<div>• ${w}</div>`).join('');
+    wb.innerHTML = `<strong>工程校核提示 (${res.warnings.length} 项)：</strong>` + res.warnings.map((w) => `<div>• ${escapeHtml(w)}</div>`).join('');
   } else {
     wb.className = 'banner banner-ok';
     wb.textContent = `✓ 计算完全收敛 [${res.solver_method}，${res.iterations} 步] · 能量守恒、防冻裕度与压降全部达标。`;
@@ -429,6 +456,17 @@ function renderResults(res) {
     ['流速 / 质量流速 G', `${res.v_ch_hot.toFixed(2)} m/s (${res.G_hot.toFixed(1)} kg/m²s)`, `${res.v_ch_cold.toFixed(2)} m/s (${res.G_cold.toFixed(1)} kg/m²s)`, `角孔流速: ${res.v_port_hot.toFixed(2)} / ${res.v_port_cold.toFixed(2)} m/s`],
     ['本体水力压降 (摩擦+角孔)', `${res.dp_hot.hydraulic_kPa.toFixed(2)} (${res.dp_hot.friction_kPa.toFixed(2)}+${res.dp_hot.port_kPa.toFixed(2)}) kPa`, `${res.dp_cold.hydraulic_kPa.toFixed(2)} (${res.dp_cold.friction_kPa.toFixed(2)}+${res.dp_cold.port_kPa.toFixed(2)}) kPa`, '用于校核允许压降'],
     ['含分液器与静压总压降', `${res.dp_hot.total_kPa.toFixed(2)} kPa (静压 ${res.dp_hot.gravity_kPa.toFixed(2)})`, `${res.dp_cold.total_kPa.toFixed(2)} kPa (分液 ${res.dp_cold.distributor_kPa.toFixed(1)}, 静压 ${res.dp_cold.gravity_kPa.toFixed(2)})`, '选泵 / 系统阻力口径'],
+    ...(
+      (res.dp_hot.local_losses_kPa && Object.keys(res.dp_hot.local_losses_kPa).length) ||
+      (res.dp_cold.local_losses_kPa && Object.keys(res.dp_cold.local_losses_kPa).length)
+        ? [[
+            '实测局部压降分解 (kPa)',
+            Object.entries(res.dp_hot.local_losses_kPa || {}).map(([k, v]) => `${k}:${Number(v).toFixed(2)}`).join(', ') || '默认角孔关联式',
+            Object.entries(res.dp_cold.local_losses_kPa || {}).map(([k, v]) => `${k}:${Number(v).toFixed(2)}`).join(', ') || '默认角孔关联式',
+            '按实测五项局部 K 系数核算',
+          ]]
+        : []
+    ),
     ['壁面剪切 / 偏流 m²', `${(mh.wall_shear_hot_Pa ?? 0).toFixed(1)} Pa · m²=${res.maldist_m2_hot.toFixed(3)}`, `${(mh.wall_shear_cold_Pa ?? 0).toFixed(1)} Pa · m²=${res.maldist_m2_cold.toFixed(3)}`, `多流程 F_mp=${res.F_multipass.toFixed(3)} · 端板=${res.end_plate_factor.toFixed(3)}`],
     ['内部容积 / 充注量', `${res.vol_internal_hot_L.toFixed(2)} L / ${res.charge_hot_kg.toFixed(3)} kg`, `${res.vol_internal_cold_L.toFixed(2)} L / ${res.charge_cold_kg.toFixed(3)} kg`, `干重 ${res.weight_dry_kg.toFixed(1)} kg / 湿重 ${res.weight_wet_kg.toFixed(1)} kg`],
     ['公开文献实测精度基准', auditParts.slice(0, 2).join(' ; ') || '-', auditParts.slice(2).join(' ; ') || '可前往「文献实验验证」查看 Parity 图', '实测 (h, ΔP) 基准自动核算'],
@@ -471,6 +509,7 @@ async function loadTemplate(key) {
   document.querySelectorAll('.tpl-btn').forEach((b) => b.classList.toggle('active', b.dataset.tpl === key));
   const data = await api(`/api/template/${key}`);
   state.project = data.project;
+  state.beforePlateCalibration = null;
   projectToForm(state.project);
   renderDerivedGeometry(data.derived_geometry);
   await runSolve();
@@ -519,13 +558,20 @@ function applyLibraryEntry(entry, opts = {}) {
   if (nTotal !== null && nTotal >= 4) {
     proj.assembly.n_total = nTotal;
   }
-  const isCalib = Boolean(entry.is_calibrated || (entry.calib_mode && entry.calib_mode !== 'generic'));
+  if (state.beforePlateCalibration) {
+    Object.assign(proj.solver, state.beforePlateCalibration);
+    state.beforePlateCalibration = null;
+  }
+  const isCalib = Boolean(!entry.calibration_stale && (entry.is_calibrated || (entry.calib_mode && entry.calib_mode !== 'generic')));
   const cC = entry.custom_C ?? entry.calib_custom_C;
   const cm = entry.custom_m ?? entry.calib_custom_m;
   const cn = entry.custom_n ?? entry.calib_custom_n;
   const cK1 = entry.custom_K1 ?? entry.calib_custom_K1;
   const cn1 = entry.custom_n1 ?? entry.calib_custom_n1;
   if (isCalib) {
+    state.beforePlateCalibration = Object.fromEntries(
+      ['sp_corr_hot','sp_corr_cold','calib_ht_scale','calib_dp_scale','custom_C','custom_m','custom_n','custom_K1','custom_n1']
+        .map(k => [k,proj.solver[k]]));
     if (entry.calib_mode === 'scale') {
       proj.solver.calib_ht_scale = numOr(entry.calib_ht_scale, 1.0);
       proj.solver.calib_dp_scale = numOr(entry.calib_dp_scale, 1.0);
@@ -557,7 +603,8 @@ function applyLibraryEntry(entry, opts = {}) {
 }
 
 async function runSizing(mode) {
-  const proj = formToProject();
+  let proj;
+  try { proj = formToProject(); } catch (err) { toast(err.message); return; }
   const payload = {
     project: proj,
     mode,
@@ -565,10 +612,12 @@ async function runSizing(mode) {
     target_mode: $('sz-mode').value,
     target_value: numOr($('sz-target').value, 180),
     safety_margin_pct: numOr($('sz-margin').value, 10),
+    n_step: Number($('sz-step').value),
     n_min: parseInt($('sz-nmin').value, 10) || 10,
     n_max: parseInt($('sz-nmax').value, 10) || 160,
     dp_hot_max_kPa: numOr($('sz-dph').value, 50),
     dp_cold_max_kPa: numOr($('sz-dpc').value, 50),
+    strict_minimum: $('sz-strict').checked,
     enforce_dp_limit: $('sz-enforcedp').checked,
   };
   $('sizing-tbody').innerHTML = '<tr><td colspan="10" style="text-align:center;padding:18px">正在进行反算寻优，请稍候...</td></tr>';
@@ -587,7 +636,7 @@ async function runSizing(mode) {
         <td class="mono">${c.A_total_m2.toFixed(2)}</td>
         <td class="mono">${c.U_avg.toFixed(0)}</td>
         <td class="mono">${c.dP_hot_kPa.toFixed(1)} / ${c.dP_cold_kPa.toFixed(1)}</td>
-        <td><button class="btn btn-sm btn-primary" data-adopt-sz="${idx}" ${c.n_total_opt < 4 ? 'disabled' : ''}>采用并校核</button></td>
+        <td><button class="btn btn-sm btn-primary" data-adopt-sz="${idx}" ${!c.feasible || c.n_total_opt < 4 ? 'disabled' : ''}>采用并校核</button></td>
       </tr>
     `).join('');
     $('sizing-tbody').querySelectorAll('[data-adopt-sz]').forEach((b) => {
@@ -595,6 +644,7 @@ async function runSizing(mode) {
         const c = state.sizingCandidates[parseInt(b.dataset.adoptSz, 10)];
         if (c.adopted_project) {
           state.project = structuredClone(c.adopted_project);
+          state.beforePlateCalibration = null;
           projectToForm(state.project);
         } else if (c.source_entry) {
           applyLibraryEntry(c.source_entry, { autoSolve: false, nTotal: c.n_total_opt });
@@ -624,7 +674,7 @@ async function loadValidation(force = false) {
     $('val-meta').textContent = `引擎: ${data.backend} · 共 ${data.stats.length} 项基准`;
     renderValidation();
   } catch (err) {
-    $('val-tbody').innerHTML = `<tr><td colspan="8" style="color:var(--err);padding:14px">加载失败：${err.message}</td></tr>`;
+    $('val-tbody').innerHTML = `<tr><td colspan="8" style="color:var(--err);padding:14px">加载失败：${escapeHtml(err.message)}</td></tr>`;
   }
 }
 
@@ -674,7 +724,8 @@ function renderValidation() {
 }
 
 async function runSweep() {
-  const proj = formToProject();
+  let proj;
+  try { proj = formToProject(); } catch (err) { toast(err.message); return; }
   const varCode = $('sw-var').value;
   state.sweepVarLabel = $('sw-var').selectedOptions[0].textContent;
   $('sw-col-x').textContent = state.sweepVarLabel;
@@ -705,12 +756,13 @@ async function runSweep() {
       </tr>
     `).join('');
   } catch (err) {
-    $('sweep-tbody').innerHTML = `<tr><td colspan="8" style="color:var(--err);padding:12px">扫描失败：${err.message}</td></tr>`;
+    $('sweep-tbody').innerHTML = `<tr><td colspan="8" style="color:var(--err);padding:12px">扫描失败：${escapeHtml(err.message)}</td></tr>`;
   }
 }
 
 async function runPartLoad() {
-  const proj = formToProject();
+  let proj;
+  try { proj = formToProject(); } catch (err) { toast(err.message); return; }
   $('pl-tbody').innerHTML = '<tr><td colspan="11" style="text-align:center;padding:14px">正在计算 25/50/75/100% 四工况...</td></tr>';
   try {
     const res = await api('/api/partload', {
@@ -733,7 +785,7 @@ async function runPartLoad() {
       </tr>
     `).join('');
   } catch (err) {
-    $('pl-tbody').innerHTML = `<tr><td colspan="11" style="color:var(--err);padding:12px">计算失败：${err.message}</td></tr>`;
+    $('pl-tbody').innerHTML = `<tr><td colspan="11" style="color:var(--err);padding:12px">计算失败：${escapeHtml(err.message)}</td></tr>`;
   }
 }
 
@@ -785,7 +837,10 @@ function bindEvents() {
     b.onclick = () => loadTemplate(b.dataset.tpl);
   });
 
-  $('a-type').onchange = () => { updateTypeVisibility(); formToProject(); viewer?.setState({ project: state.project }); };
+  $('a-type').onchange = () => {
+    updateTypeVisibility();
+    try { formToProject(); viewer?.setState({ project: state.project }); } catch (err) { toast(err.message); }
+  };
   $('p-asym').onchange = () => { $('asym-box').style.display = $('p-asym').checked ? '' : 'none'; };
   $('p-tmix').onchange = () => { $('tmix-box').style.display = $('p-tmix').checked ? '' : 'none'; };
   $('h-spec').onchange = () => updateSpecVisibility('h');
@@ -800,8 +855,12 @@ function bindEvents() {
       if (side === 'h') { state.hotSolKey = isSol ? fm.sol_key : ''; state.hotBasis = 'wt%'; }
       else { state.coldSolKey = isSol ? fm.sol_key : ''; state.coldBasis = 'wt%'; }
       if (isSol && state.meta.solutions[fm.sol_key]) {
-        $(`${side}-conc`).value = state.meta.solutions[fm.sol_key].default_wt_pct;
-        $(`${side}-basis`).value = 'wt%';
+        const solMeta = state.meta.solutions[fm.sol_key];
+        $(`${side}-conc`).value = solMeta.default_wt_pct;
+        const basisSel = $(`${side}-basis`);
+        const volOpt = basisSel?.querySelector('option[value="vol%"]');
+        if (volOpt) volOpt.disabled = !solMeta.supports_vol_pct;
+        basisSel.value = 'wt%';
       }
       refreshFluidPreview(side);
     };
@@ -817,7 +876,7 @@ function bindEvents() {
         const fid = $(`${side}-fluid`).value;
         const r = await api('/api/fluid/psat', {
           method: 'POST',
-          body: JSON.stringify({ fluid_id: fid, T_C: parseFloat($(`${side}-Tin`).value) || 5, backend: $('s-backend').value }),
+          body: JSON.stringify({ fluid_id: fid, T_C: numOr($(`${side}-Tin`).value, 5), basis: $(`${side}-psat-basis`).value, backend: $('s-backend').value }),
         });
         $(`${side}-Pin`).value = r.P_sat_kPa;
         toast(`已填入饱和压力 Psat = ${r.P_sat_kPa} kPa`);
@@ -835,7 +894,8 @@ function bindEvents() {
   $('lib-modal').onclick = (e) => { if (e.target === $('lib-modal')) $('lib-modal').classList.remove('open'); };
 
   $('btn-save-to-lib').onclick = async () => {
-    const proj = formToProject();
+    let proj;
+    try { proj = formToProject(); } catch (err) { toast(`保存失败：${err.message}`); return; }
     try {
       await api('/api/plates/upsert', {
         method: 'POST',
@@ -855,12 +915,14 @@ function bindEvents() {
   $('btn-export-xlsx').onclick = async () => {
     try {
       toast('正在生成 3-Sheet Excel 计算书...');
-      await downloadFile('/api/export/excel', formToProject(), `OpenPHE_${state.project.plate.name}.xlsx`);
+      if (!state.result?.run_id) throw new Error('请先完成计算');
+      await downloadFile('/api/export/excel', {run_id: state.result.run_id}, 'OpenPHE_Report.xlsx');
     } catch (err) { toast(err.message); }
   };
   $('btn-export-csv').onclick = async () => {
     try {
-      await downloadFile('/api/export/csv', formToProject(), `OpenPHE_Segments.csv`);
+      if (!state.result?.run_id) throw new Error('请先完成计算');
+      await downloadFile('/api/export/csv', {run_id: state.result.run_id}, `OpenPHE_Segments.csv`);
     } catch (err) { toast(err.message); }
   };
   $('btn-val-csv').onclick = async () => {
@@ -871,7 +933,8 @@ function bindEvents() {
 
   // Save / Open project JSON
   $('btn-save-proj').onclick = () => {
-    const proj = formToProject();
+    let proj;
+    try { proj = formToProject(); } catch (err) { toast(`保存失败：${err.message}`); return; }
     const blob = new Blob([JSON.stringify(proj, null, 2)], { type: 'application/json' });
     const a = document.createElement('a');
     a.href = URL.createObjectURL(blob);
@@ -887,6 +950,7 @@ function bindEvents() {
     try {
       const parsed = JSON.parse(await f.text());
       state.project = parsed;
+      state.beforePlateCalibration = null;
       projectToForm(parsed);
       toast(`已载入工程：${f.name}`);
       await runSolve();
@@ -954,7 +1018,7 @@ async function init() {
   populateSelect($('h-unit'), meta.flow_units.map((u) => [u, u]));
   populateSelect($('c-unit'), meta.flow_units.map((u) => [u, u]));
   populateSelect($('p-material'), Object.keys(meta.plate_materials).map((m) => [m, `${m} (k=${meta.plate_materials[m].k})`]));
-  populateSelect($('a-braze'), meta.braze_fillers.map((x) => [x, x]));
+  populateSelect($('a-braze'), meta.braze_fillers.map(([label, code]) => [code, label]));
   populateSelect($('a-gasket'), meta.gasket_materials.map((x) => [x, x]));
 
   populateSelect($('s-sph'), meta.correlations.single_phase);

@@ -168,6 +168,8 @@ class SizingPanel(QWidget):
 
         # Action row
         act_row = QHBoxLayout()
+        self.chk_strict = QCheckBox("逐片数验算（较慢）")
+        act_row.addWidget(self.chk_strict)
         self.btn_single = QPushButton("当前板型反算板片数")
         self.btn_single.setStyleSheet("background: #0f766e; color: white; font-weight: bold; padding: 6px 14px;")
         self.btn_single.clicked.connect(self._run_single_async)
@@ -243,6 +245,7 @@ class SizingPanel(QWidget):
             n_max=self.sp_nmax.value(),
             n_step=self.sp_nstep.value(),
             enforce_dp_limit=self.chk_dp.isChecked(),
+            strict_minimum=self.chk_strict.isChecked(),
             dp_hot_max_kPa=self.sp_dph.value(),
             dp_cold_max_kPa=self.sp_dpc.value(),
         )
@@ -370,7 +373,7 @@ class SizingPanel(QWidget):
 
         if cands:
             self.tbl.selectRow(0)
-            self.btn_apply.setEnabled(True)
+            self.btn_apply.setEnabled(bool(n_ok))
         else:
             self.btn_apply.setEnabled(False)
 
@@ -378,4 +381,5 @@ class SizingPanel(QWidget):
         row = self.tbl.currentRow()
         if row < 0 or row >= len(self._candidates):
             return
-        self.candidateApplied.emit(self._candidates[row])
+        if self._candidates[row].feasible:
+            self.candidateApplied.emit(self._candidates[row])

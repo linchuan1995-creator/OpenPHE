@@ -396,16 +396,17 @@ export class PHEViewer {
     }
 
     // 4 Corner Nozzles (U or Z layout)
-    const isZ = (a.nozzle_layout || 'U') === 'Z';
+    const isZ = (this.project.passes.nozzle_layout || 'U') === 'Z';
     const px = W * 0.31;
     const py = H * 0.38;
     const nr = Math.min(W * 0.14, 0.11);
     const nLen = 0.24;
+    const coldInY = this.project.passes.arrangement === "parallel" ? py : -py;
     const nozzles = [
       { x: -px, y: py, z0: zEnd + coverThick, z1: zEnd + coverThick + nLen, c: '#ef4444', lbl: 'H-in' },
       { x: -px, y: -py, z0: isZ ? zStart - coverThick : zEnd + coverThick, z1: isZ ? zStart - coverThick - nLen : zEnd + coverThick + nLen, c: '#f97316', lbl: 'H-out' },
-      { x: px, y: -py, z0: zEnd + coverThick, z1: zEnd + coverThick + nLen, c: '#2563eb', lbl: 'C-in' },
-      { x: px, y: py, z0: isZ ? zStart - coverThick : zEnd + coverThick, z1: isZ ? zStart - coverThick - nLen : zEnd + coverThick + nLen, c: '#38bdf8', lbl: 'C-out' },
+      { x: px, y: coldInY, z0: zEnd + coverThick, z1: zEnd + coverThick + nLen, c: '#2563eb', lbl: 'C-in' },
+      { x: px, y: -coldInY, z0: isZ ? zStart - coverThick : zEnd + coverThick, z1: isZ ? zStart - coverThick - nLen : zEnd + coverThick + nLen, c: '#38bdf8', lbl: 'C-out' },
     ];
     nozzles.forEach((n) => {
       items.push({
@@ -430,7 +431,7 @@ export class PHEViewer {
     if (this.hudEl) {
       const typ = isBrazed ? '钎焊式 BPHE' : '可拆垫片式 GPHE';
       const L_b = this.derived ? `${this.derived.bundle_length_mm} mm` : '-';
-      this.hudEl.textContent = `${typ} | ${p.name} | N=${a.n_total}片 | 板束厚 ${L_b} | ${a.nozzle_layout}型接管 | 拖拽旋转 · 滚轮缩放`;
+      this.hudEl.textContent = `${typ} | ${p.name} | N=${a.n_total}片 | 板束厚 ${L_b} | ${this.project.passes.nozzle_layout}型接管 | 拖拽旋转 · 滚轮缩放`;
     }
   }
 
@@ -705,7 +706,7 @@ export class PHEViewer {
     const d = this.derived || {};
     const nPh = Math.max(1, ps.n_pass_hot || 1);
     const nPc = Math.max(1, ps.n_pass_cold || 1);
-    const isCounter = (ps.flow_arrangement || 'counter') === 'counter';
+    const isCounter = (ps.arrangement || 'counter') === 'counter';
 
     const padX = 76, padY = 58;
     const W = this.w - padX * 2;
@@ -716,7 +717,7 @@ export class PHEViewer {
     ctx.font = '700 14px "Segoe UI", sans-serif';
     ctx.textAlign = 'left';
     ctx.fillText(
-      `流路拓扑图 · ${nPh}H / ${nPc}C (${isCounter ? '逆流 Counter-flow' : '并流 Parallel-flow'}) · 接管 ${a.nozzle_layout || 'U'}型`,
+      `流路拓扑图 · ${nPh}H / ${nPc}C (${isCounter ? '逆流 Counter-flow' : '并流 Parallel-flow'}) · 接管 ${this.project.passes.nozzle_layout || 'U'}型`,
       padX, 30
     );
 

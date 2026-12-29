@@ -74,6 +74,8 @@ jobs:
         run: |
           $env:QT_QPA_PLATFORM = 'offscreen'
           $env:OPENPHE_DISABLE_REFPROP = '1'
+          $check = Start-Process -FilePath 'dist\OpenPHE\OpenPHE.exe' -ArgumentList '--self-test' -PassThru -Wait
+          if ($check.ExitCode -ne 0) { throw "Frozen self-test failed ($($check.ExitCode))" }
           $p = Start-Process -FilePath 'dist\OpenPHE\OpenPHE.exe' -PassThru -NoNewWindow
           Start-Sleep -Seconds 6
           if ($p.HasExited) {
