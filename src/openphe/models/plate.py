@@ -114,6 +114,7 @@ class PlateGeometry:
     # Optional overrides from manufacturer datasheet (0 = auto-compute)
     A_plate_override: float = 0.0
     L_eff_override: float = 0.0
+    W_eff_override: float = 0.0
     # Optional Catalog Direct Mode (compressed plate pitch p = b + delta, avoids guessing pitch/kb)
     comp_pitch_mm: float = 0.0
     # Chevron angle reference axis:
@@ -226,6 +227,8 @@ class PlateGeometry:
 
     @property
     def W_eff_mm(self) -> float:
+        if self.W_eff_override > 0:
+            return float(self.W_eff_override)
         return max(float(self.W_p) - 2.0 * float(self.w_edge), 0.5 * float(self.W_p))
 
     @property
@@ -314,6 +317,10 @@ class PlateGeometry:
                 warns.append(f"{prefix}垂直孔距+角孔直径 ({self.L_v_port + cg.D_port:.1f} mm) 超过板长 L_p ({self.L_p:.1f} mm)")
             if cg.Phi > 1.60:
                 warns.append(f"{prefix}波纹展开系数 Φ={cg.Phi:.3f} 偏高，请核对波深与波纹节距")
+        if self.L_eff_override > self.L_p * 1.02:
+            warns.append(f"指定有效长度 L_eff={self.L_eff_override:.1f} mm 超过板片总长 L_p ({self.L_p:.1f} mm)")
+        if self.W_eff_override > self.W_p * 1.02:
+            warns.append(f"指定有效宽度 W_eff={self.W_eff_override:.1f} mm 超过板片总宽 W_p ({self.W_p:.1f} mm)")
         if self.A_plate_override > 0 and self.A_proj_m2 > 1e-6:
             a_ratio = self.A_plate_override / self.A_proj_m2
             if a_ratio < 0.65 or a_ratio > 1.55:

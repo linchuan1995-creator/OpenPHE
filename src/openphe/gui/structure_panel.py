@@ -108,6 +108,8 @@ class StructurePanel(QWidget):
         self.sp_A_ovr.setSpecialValueText("自动计算")
         self.sp_L_ovr = _dspin(0.0, 3500.0, 1, 10.0, 0.0)
         self.sp_L_ovr.setSpecialValueText("自动计算")
+        self.sp_W_ovr = _dspin(0.0, 2000.0, 1, 5.0, 0.0)
+        self.sp_W_ovr.setSpecialValueText("自动计算")
         self.sp_Lv = _dspin(0.0, 3400.0, 1, 10.0, 0.0)
         self.sp_Lv.setSpecialValueText("自动估算")
         self.sp_Lh = _dspin(0.0, 1400.0, 1, 5.0, 0.0)
@@ -139,7 +141,8 @@ class StructurePanel(QWidget):
         pf.addRow("垂直角孔中心距 L_v (mm):", self.sp_Lv)
         pf.addRow("水平角孔中心距 L_h (mm):", self.sp_Lh)
         pf.addRow("单片面积覆盖 (m²):", self.sp_A_ovr)
-        pf.addRow("有效长度覆盖 (mm):", self.sp_L_ovr)
+        pf.addRow("有效长度指定 L_eff (mm):", self.sp_L_ovr)
+        pf.addRow("有效宽度指定 W_eff (mm):", self.sp_W_ovr)
         pl.addWidget(grp_p)
 
         # Thermal Mixing H/M/L Group
@@ -290,7 +293,7 @@ class StructurePanel(QWidget):
         # Connect signals
         for w in (
             self.sp_Lp, self.sp_Wp, self.sp_bpress, self.sp_pitch, self.sp_beta, self.sp_comp_pitch,
-            self.sp_delta, self.sp_Dport, self.sp_wedge, self.sp_kb, self.sp_A_ovr, self.sp_L_ovr,
+            self.sp_delta, self.sp_Dport, self.sp_wedge, self.sp_kb, self.sp_A_ovr, self.sp_L_ovr, self.sp_W_ovr,
             self.sp_Lv, self.sp_Lh, self.sp_betaH, self.sp_betaL, self.sp_fH, self.sp_fM, self.sp_fL,
             self.sp_bpress_c, self.sp_pitch_c, self.sp_beta_c, self.sp_kb_c, self.sp_Dport_c,
             self.sp_ntotal, self.sp_tcover, self.sp_tbraze, self.sp_tgasket,
@@ -427,6 +430,7 @@ class StructurePanel(QWidget):
                 self.cmb_mat.setCurrentIndex(idx_m)
             self.sp_A_ovr.setValue(p.A_plate_override)
             self.sp_L_ovr.setValue(p.L_eff_override)
+            self.sp_W_ovr.setValue(p.W_eff_override)
             self.sp_Lv.setValue(p.L_v_port)
             self.sp_Lh.setValue(p.L_h_port)
 
@@ -535,6 +539,7 @@ class StructurePanel(QWidget):
             material=self.cmb_mat.currentText(),
             A_plate_override=self.sp_A_ovr.value(),
             L_eff_override=self.sp_L_ovr.value(),
+            W_eff_override=self.sp_W_ovr.value(),
             L_v_port=self.sp_Lv.value(),
             L_h_port=self.sp_Lh.value(),
             asymmetric=asym,
@@ -599,6 +604,7 @@ class StructurePanel(QWidget):
                 self.cmb_mat.setCurrentIndex(idx_m)
             self.sp_A_ovr.setValue(p.A_plate_override)
             self.sp_L_ovr.setValue(p.L_eff_override)
+            self.sp_W_ovr.setValue(p.W_eff_override)
             self.sp_Lv.setValue(p.L_v_port)
             self.sp_Lh.setValue(p.L_h_port)
 

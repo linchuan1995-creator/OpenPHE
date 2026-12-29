@@ -102,6 +102,8 @@ function projectToForm(proj) {
   $('a-type').value = a.exchanger_type || 'brazed';
   $('p-Lp').value = p.L_p;
   $('p-Wp').value = p.W_p;
+  $('p-Leff').value = p.L_eff_override > 0 ? p.L_eff_override : '';
+  $('p-Weff').value = p.W_eff_override > 0 ? p.W_eff_override : '';
   $('p-h').value = p.b_press;
   $('p-pitch').value = p.pitch;
   $('p-beta').value = p.beta;
@@ -199,6 +201,10 @@ function formToProject() {
   p.name = $('p-name').value.trim() || 'OpenPHE-Plate';
   p.L_p = parseFloat($('p-Lp').value) || 500;
   p.W_p = parseFloat($('p-Wp').value) || 200;
+  const leffVal = parseFloat($('p-Leff').value);
+  p.L_eff_override = (Number.isFinite(leffVal) && leffVal > 0) ? leffVal : 0.0;
+  const weffVal = parseFloat($('p-Weff').value);
+  p.W_eff_override = (Number.isFinite(weffVal) && weffVal > 0) ? weffVal : 0.0;
   p.b_press = parseFloat($('p-h').value) || 2.0;
   p.pitch = parseFloat($('p-pitch').value) || 8.0;
   p.beta = parseFloat($('p-beta').value) || 45;
@@ -318,8 +324,11 @@ async function refreshFluidPreview(side, targetBasis = null) {
 function renderDerivedGeometry(d) {
   if (!d) return;
   state.derived = d;
+  if ($('p-Leff') && d.L_eff_mm) $('p-Leff').placeholder = `自动: ${d.L_eff_mm} mm`;
+  if ($('p-Weff') && d.W_eff_mm) $('p-Weff').placeholder = `自动: ${d.W_eff_mm} mm`;
   $('derived-geo-box').innerHTML = `
     <div>净间隙 b: ${d.b_hot_mm}${d.b_cold_mm !== d.b_hot_mm ? '/' + d.b_cold_mm : ''} mm</div>
+    <div>有效流道: ${d.L_eff_mm}×${d.W_eff_mm} mm</div>
     <div>当量直径 De: ${d.De_hot_mm} mm</div>
     <div>扩展系数 Φ: ${d.Phi_hot}</div>
     <div>单片面积: ${d.A_plate_m2} m²</div>

@@ -952,6 +952,55 @@ class TestPySide6HeadlessGUI(unittest.TestCase):
         finally:
             win.close()
 
+    def test_explicit_effective_length_and_width(self) -> None:
+        """Explicit L_eff_override and W_eff_override control effective channel geometry, area, CSV, and warnings."""
+        auto_plate = PlateGeometry(L_p=526.0, W_p=246.0, D_port=54.0, w_edge=3.5, b_press=2.2, kb=0.92)
+        self.assertAlmostEqual(auto_plate.W_eff_mm, 239.0, places=3)
+        self.assertAlmostEqual(auto_plate.L_eff_mm, 526.0 - 1.8 * 54.0, places=3)
+
+        custom = PlateGeometry(
+            name="CustomEffPlate",
+            L_p=526.0,
+            W_p=246.0,
+            D_port=54.0,
+            w_edge=3.5,
+            b_press=2.2,
+            kb=0.92,
+            L_eff_override=400.0,
+            W_eff_override=210.0,
+        )
+        self.assertAlmostEqual(custom.L_eff_mm, 400.0, places=3)
+        self.assertAlmostEqual(custom.W_eff_mm, 210.0, places=3)
+        self.assertAlmostEqual(custom.hot_channel.W_eff_mm, 210.0, places=3)
+        self.assertAlmostEqual(custom.hot_channel.L_eff_mm, 400.0, places=3)
+        self.assertAlmostEqual(custom.A_channel_m2, (2.2 * 0.92 * 210.0) * 1e-6, places=9)
+        self.assertAlmostEqual(custom.A_proj_m2, 400.0 * 210.0 * 1e-6, places=9)
+
+        # Round-trip dict & CSV
+        reloaded = PlateGeometry.from_dict(custom.to_dict())
+        self.assertAlmostEqual(reloaded.L_eff_override, 400.0, places=3)
+        self.assertAlmostEqual(reloaded.W_eff_override, 210.0, places=3)
+
+        with tempfile.TemporaryDirectory() as td:
+            lib_path = Path(td) / "lib.json"
+            csv_path = Path(td) / "lib.csv"
+            lib = PlateLibrary(lib_path)
+            lib.upsert(PlateLibraryEntry(plate=custom, exchanger_type="brazed"))
+            lib.export_csv(csv_path)
+            lib2 = PlateLibrary(Path(td) / "lib2.json")
+            lib2.import_csv(csv_path)
+            matched = [e for e in lib2.entries if e.plate.name == "CustomEffPlate"]
+            self.assertEqual(len(matched), 1)
+            self.assertAlmostEqual(matched[0].plate.L_eff_override, 400.0, places=3)
+            self.assertAlmostEqual(matched[0].plate.W_eff_override, 210.0, places=3)
+
+        # Sanity validation when specified effective dims exceed outer plate dims
+        oversized = PlateGeometry(L_p=500.0, W_p=200.0, L_eff_override=550.0, W_eff_override=230.0)
+        warns = oversized.validate()
+        self.assertTrue(any("指定有效长度" in w for w in warns))
+        self.assertTrue(any("指定有效宽度" in w for w in warns))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+

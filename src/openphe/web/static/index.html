@@ -12,7 +12,7 @@
     <div class="brand">
       <div class="brand-logo">PHE</div>
       <div>
-        <div class="brand-title">OpenPHE Web Studio <span id="app-version" class="badge badge-teal">v0.1.0</span></div>
+        <div class="brand-title">OpenPHE Web Studio <span id="app-version" class="badge badge-teal">v0.1.1</span></div>
         <div class="brand-sub" id="backend-status">正在连接本地计算引擎...</div>
       </div>
     </div>
@@ -82,6 +82,8 @@
             <div class="form-grid">
               <div class="field"><label>板长 L_p (mm)</label><input type="number" step="1" id="p-Lp" /></div>
               <div class="field"><label>板宽 W_p (mm)</label><input type="number" step="1" id="p-Wp" /></div>
+              <div class="field"><label>有效长度 L_eff (mm)</label><input type="number" step="1" min="0" id="p-Leff" placeholder="留空自动计算" title="留空或填 0 时按板长自动扣除角孔区估算；填入正数则直接按指定有效长度计算" /></div>
+              <div class="field"><label>有效宽度 W_eff (mm)</label><input type="number" step="1" min="0" id="p-Weff" placeholder="留空自动计算" title="留空或填 0 时按 W_p − 2×封边宽自动计算；填入正数则直接按指定有效宽度计算" /></div>
               <div class="field"><label>波纹高 h (mm)</label><input type="number" step="0.05" id="p-h" /></div>
               <div class="field"><label>波纹节距 P (mm)</label><input type="number" step="0.1" id="p-pitch" /></div>
               <div class="field"><label>人字波纹角 β (°)</label><input type="number" step="1" id="p-beta" /></div>
