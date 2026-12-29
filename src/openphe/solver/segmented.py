@@ -196,6 +196,7 @@ class SimulationResult:
     overdesign_clean_pct: float = 0.0
     solver_method: str = "shooting"     # "shooting" | "bvp" | "parallel"
     cell_residual_pct: float = 0.0      # BVP cell-wise ε-NTU residual (%)
+    property_domain_valid: bool = True  # False if final states used extrapolated/out-of-domain properties or invalid pressure
 
     @property
     def Q_total_kW(self) -> float:
@@ -204,7 +205,16 @@ class SimulationResult:
 
 def _resolve_inlet_state(spec: FluidStreamSpec, eng: PropertyEngine) -> FluidState:
     """Evaluate inlet FluidState from (T_in, P_in), (P_in, x_in), or TXV subcooled liquid expansion."""
-    P_ch_in = max(20.0, float(spec.P_in_kPa) - max(0.0, float(spec.dP_distributor_kPa)))
+    P_in = float(spec.P_in_kPa)
+    dp_dist = max(0.0, float(spec.dP_distributor_kPa))
+    if not math.isfinite(P_in) or P_in <= 0.0:
+        raise ValueError(f"介质 {friendly_fluid_label(spec.fluid_id)} 进口绝对压力必须为正 (当前 {spec.P_in_kPa} kPa)")
+    P_ch_in = P_in - dp_dist
+    if not math.isfinite(P_ch_in) or P_ch_in < 10.0:
+        raise ValueError(
+            f"介质 {friendly_fluid_label(spec.fluid_id)} 入口压力不可实现："
+            f"进口绝压 {P_in:.2f} kPa 扣除分液器压降 {dp_dist:.2f} kPa 后为 {P_ch_in:.2f} kPa (< 10 kPa)"
+        )
     if not eng.is_incompressible(spec.fluid_id):
         if spec.use_subcooled_liq_inlet:
             # Isenthalpic expansion from subcooled liquid at T_liq_before_txv_C into channel pressure P_ch_in
@@ -212,17 +222,26 @@ def _resolve_inlet_state(spec: FluidStreamSpec, eng: PropertyEngine) -> FluidSta
                 P_sat_liq = eng.saturation_pressure_at_T(spec.fluid_id, spec.T_liq_before_txv_C)
                 st_liq = eng.state_TP(spec.fluid_id, spec.T_liq_before_txv_C, max(P_sat_liq * 1.05, P_ch_in + 50.0))
                 return eng.state_HP(spec.fluid_id, st_liq.h, P_ch_in, T_guess_C=spec.T_in_C)
-            except Exception:
-                pass
+            except Exception as exc:
+                raise ValueError(
+                    f"介质 {friendly_fluid_label(spec.fluid_id)} 膨胀阀 (TXV) 入口闪蒸失败"
+                    f"（阀前液温 {spec.T_liq_before_txv_C:.2f}°C → 通道压力 {P_ch_in:.1f} kPa）: {exc}"
+                ) from exc
         if spec.use_inlet_quality:
-            return eng.state_PQ(spec.fluid_id, P_ch_in, spec.x_in)
+            x_in = float(spec.x_in)
+            if not math.isfinite(x_in) or x_in < 0.0 or x_in > 1.0:
+                raise ValueError(f"介质 {friendly_fluid_label(spec.fluid_id)} 进口干度 x_in={spec.x_in} 超出 [0, 1] 范围")
+            return eng.state_PQ(spec.fluid_id, P_ch_in, x_in)
+    T_in = float(spec.T_in_C)
+    if not math.isfinite(T_in):
+        raise ValueError(f"介质 {friendly_fluid_label(spec.fluid_id)} 进口温度无效: {spec.T_in_C}")
     T_frz = eng.freezing_point_C(spec.fluid_id)
-    if T_frz is not None and spec.T_in_C <= T_frz + 0.05:
+    if T_frz is not None and T_in <= T_frz + 0.05:
         raise ValueError(
-            f"介质 {friendly_fluid_label(spec.fluid_id)} 进口温度 {spec.T_in_C:.2f}°C 低于冰点/最低物性下限 ({T_frz:.2f}°C)，"
+            f"介质 {friendly_fluid_label(spec.fluid_id)} 进口温度 {T_in:.2f}°C 低于冰点/最低物性下限 ({T_frz:.2f}°C)，"
             f"请提高进口温度或调整溶液浓度"
         )
-    return eng.state_TP(spec.fluid_id, spec.T_in_C, P_ch_in)
+    return eng.state_TP(spec.fluid_id, T_in, P_ch_in)
 
 
 def _local_htc_and_dp(
@@ -337,6 +356,10 @@ def solve_project(project: PHEProject, engine: Optional[PropertyEngine] = None) 
     st_h_in = _resolve_inlet_state(op.hot, eng)
     st_c_in = _resolve_inlet_state(op.cold, eng)
 
+    if not math.isfinite(float(op.hot.flow_value)) or float(op.hot.flow_value) <= 0.0:
+        raise ValueError(f"热侧流量必须严格大于 0 (当前 {op.hot.flow_value} {op.hot.flow_unit})")
+    if not math.isfinite(float(op.cold.flow_value)) or float(op.cold.flow_value) <= 0.0:
+        raise ValueError(f"冷侧流量必须严格大于 0 (当前 {op.cold.flow_value} {op.cold.flow_unit})")
     m_h = max(1e-5, unit_to_kgs(op.hot.flow_value, op.hot.flow_unit, st_h_in.rho))
     m_c = max(1e-5, unit_to_kgs(op.cold.flow_value, op.cold.flow_unit, st_c_in.rho))
 
@@ -1486,6 +1509,29 @@ def solve_project(project: PHEProject, engine: Optional[PropertyEngine] = None) 
             f"建议改用 LongoCond2015 或结合实测标定"
         )
 
+    # Final property-domain & achievable outlet pressure audit
+    prop_domain_ok = True
+    for side_label, st_chk in (
+        ("热侧进口", st_h_in), ("热侧出口", st_h_out),
+        ("冷侧进口", st_c_in), ("冷侧出口", st_c_out),
+    ):
+        if not getattr(st_chk, "valid_domain", True):
+            prop_domain_ok = False
+            note = getattr(st_chk, "domain_note", "") or "物性超出有效域"
+            warnings.append(f"物性域越界告警：{side_label}状态无效（{note}），结果不可作为正常设计依据")
+    raw_p_h_out = op.hot.P_in_kPa - dp_hot.total_kPa
+    raw_p_c_out = op.cold.P_in_kPa - dp_cold.total_kPa
+    if raw_p_h_out < 10.0:
+        prop_domain_ok = False
+        warnings.append(
+            f"压力不可实现告警：热侧进口绝压 {op.hot.P_in_kPa:.1f} kPa 小于总压降 {dp_hot.total_kPa:.1f} kPa（出口压力 {raw_p_h_out:.1f} kPa < 10 kPa）"
+        )
+    if raw_p_c_out < 10.0:
+        prop_domain_ok = False
+        warnings.append(
+            f"压力不可实现告警：冷侧进口绝压 {op.cold.P_in_kPa:.1f} kPa 小于总压降 {dp_cold.total_kPa:.1f} kPa（出口压力 {raw_p_c_out:.1f} kPa < 10 kPa）"
+        )
+
     return SimulationResult(
         project_name=project.name,
         duty_mode=op.duty_mode,
@@ -1503,7 +1549,7 @@ def solve_project(project: PHEProject, engine: Optional[PropertyEngine] = None) 
         T_hot_in_C=st_h_in.T_C,
         T_hot_out_C=st_h_out.T_C,
         P_hot_in_kPa=op.hot.P_in_kPa,
-        P_hot_out_kPa=max(10.0, op.hot.P_in_kPa - dp_hot.total_kPa),
+        P_hot_out_kPa=max(10.0, raw_p_h_out),
         x_hot_in=st_h_in.quality,
         x_hot_out=st_h_out.quality,
         phase_hot_in=st_h_in.phase,
@@ -1523,7 +1569,7 @@ def solve_project(project: PHEProject, engine: Optional[PropertyEngine] = None) 
         T_cold_in_C=st_c_in.T_C,
         T_cold_out_C=st_c_out.T_C,
         P_cold_in_kPa=op.cold.P_in_kPa,
-        P_cold_out_kPa=max(10.0, op.cold.P_in_kPa - dp_cold.total_kPa),
+        P_cold_out_kPa=max(10.0, raw_p_c_out),
         x_cold_in=st_c_in.quality,
         x_cold_out=st_c_out.quality,
         phase_cold_in=st_c_in.phase,
@@ -1576,4 +1622,5 @@ def solve_project(project: PHEProject, engine: Optional[PropertyEngine] = None) 
         overdesign_clean_pct=overdesign_clean_pct,
         solver_method=solver_method,
         cell_residual_pct=cell_res_pct,
+        property_domain_valid=prop_domain_ok,
     )

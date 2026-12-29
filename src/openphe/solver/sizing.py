@@ -111,15 +111,38 @@ def size_single_plate(
     Q_target = resolve_target_Q_kW(proj, req, eng)
     Q_req = Q_target * (1.0 + max(0.0, float(req.safety_margin_pct)) / 100.0)
 
+    # Block physically impossible / interfering plate geometry up front
+    geo_errs = proj.plate.hard_errors()
+    if geo_errs:
+        return SizingCandidate(
+            plate=proj.plate, exchanger_type=proj.assembly.exchanger_type,
+            feasible=False, status=f"几何干涉: {geo_errs[0][:36]}", n_total_opt=max(6, int(req.n_min)),
+            Q_target_kW=Q_target, Q_achieved_kW=0.0, margin_pct=-100.0,
+            A_total_m2=0.0, U_avg=0.0,
+            T_hot_out_C=0.0, T_cold_out_C=0.0,
+            dP_hot_kPa=0.0, dP_cold_kPa=0.0,
+            v_port_hot=0.0, v_port_cold=0.0,
+            result=None,
+        )
+
     # Use faster discretization during bisection search, then verify final N at full resolution
     orig_nseg = proj.solver.n_segments
     step = max(1, int(req.n_step))
     n_lo = max(6, int(req.n_min))
-    n_hi = max(n_lo, int(req.n_max))
-    # Build discrete candidate N grid respecting step
+    n_hi = int(req.n_max)
+    if n_hi < n_lo:
+        return SizingCandidate(
+            plate=proj.plate, exchanger_type=proj.assembly.exchanger_type,
+            feasible=False, status="片数区间无效", n_total_opt=0,
+            Q_target_kW=Q_target, Q_achieved_kW=0.0, margin_pct=-100.0,
+            A_total_m2=0.0, U_avg=0.0,
+            T_hot_out_C=0.0, T_cold_out_C=0.0,
+            dP_hot_kPa=0.0, dP_cold_kPa=0.0,
+            v_port_hot=0.0, v_port_cold=0.0,
+            result=None,
+        )
+    # Build discrete candidate N grid strictly respecting step (do not append off-grid n_hi)
     n_grid = list(range(n_lo, n_hi + 1, step))
-    if not n_grid or n_grid[-1] != n_hi:
-        n_grid.append(n_hi)
 
     cache: dict[int, SimulationResult] = {}
 
@@ -141,6 +164,8 @@ def size_single_plate(
         margin = 100.0 * (r_final.Q_total_kW - Q_target) / max(Q_target, 0.1)
         if not r_final.converged:
             status = "未收敛/夹点"
+        elif not getattr(r_final, "property_domain_valid", True):
+            status = "物性越界/压力无效"
         else:
             status = "面积不足" if r_final.Q_total_kW < Q_target else "余量不足"
         return SizingCandidate(
@@ -159,7 +184,7 @@ def size_single_plate(
     while lo_i < hi_i:
         mid = (lo_i + hi_i) // 2
         r_mid = _eval_n(n_grid[mid], fast=True)
-        if r_mid.converged and r_mid.Q_total_kW >= Q_req:
+        if r_mid.converged and getattr(r_mid, "property_domain_valid", True) and r_mid.Q_total_kW >= Q_req:
             hi_i = mid
         else:
             lo_i = mid + 1
@@ -200,13 +225,16 @@ def size_single_plate(
         and r_final.dp_cold.hydraulic_kPa <= req.dp_cold_max_kPa * 1.005
     )
     conv_ok = bool(r_final.converged)
+    prop_ok = bool(getattr(r_final, "property_domain_valid", True))
     q_meets_req = r_final.Q_total_kW >= Q_req * 0.999
     q_meets_tgt = r_final.Q_total_kW >= Q_target * 0.999
-    feasible = conv_ok and dp_ok and dp_actually_ok and q_meets_req
+    feasible = conv_ok and prop_ok and dp_ok and dp_actually_ok and q_meets_req
     if feasible:
         status = "满足设计"
     elif not conv_ok:
         status = "未收敛/夹点"
+    elif not prop_ok:
+        status = "物性越界/压力无效"
     elif not dp_actually_ok:
         status = "压降超限"
     elif q_meets_tgt and not q_meets_req:
@@ -243,16 +271,36 @@ def screen_plate_library(
     target_entries = [e for e in entries if (type_filter == "all" or e.exchanger_type == type_filter)]
     total = len(target_entries)
     candidates: list[SizingCandidate] = []
+    step = max(1, int(req.n_step))
+    user_min = max(6, int(req.n_min))
+    user_max = int(req.n_max)
     for idx, entry in enumerate(target_entries, start=1):
         if cancel_check is not None and cancel_check():
             break
         if progress_cb is not None:
             progress_cb(idx, total, f"正在评估 ({idx}/{total}): {entry.plate.name}")
+        # Strict intersection anchored on user_min with user step
+        eff_min_raw = max(user_min, int(entry.n_min))
+        if eff_min_raw > user_min:
+            rem = (eff_min_raw - user_min) % step
+            n_start = eff_min_raw if rem == 0 else eff_min_raw + (step - rem)
+        else:
+            n_start = user_min
+        n_end = min(user_max, int(entry.n_max))
+        if n_start > n_end:
+            candidates.append(SizingCandidate(
+                plate=entry.plate, exchanger_type=entry.exchanger_type,
+                feasible=False, status="片数区间不相交", n_total_opt=0,
+                Q_target_kW=req.target_value if req.target_mode == "Q_kW" else 0.0,
+                Q_achieved_kW=0.0, margin_pct=-100.0, A_total_m2=0.0, U_avg=0.0,
+                T_hot_out_C=0.0, T_cold_out_C=0.0, dP_hot_kPa=0.0, dP_cold_kPa=0.0,
+                v_port_hot=0.0, v_port_cold=0.0, result=None,
+                source_entry=copy.deepcopy(entry),
+            ))
+            continue
         sub_req = copy.deepcopy(req)
-        sub_req.n_min = max(req.n_min, entry.n_min)
-        sub_req.n_max = min(req.n_max, entry.n_max)
-        if sub_req.n_max < sub_req.n_min:
-            sub_req.n_min, sub_req.n_max = entry.n_min, entry.n_max
+        sub_req.n_min = n_start
+        sub_req.n_max = n_end
         try:
             proj_entry = copy.deepcopy(base_project)
             if entry.is_calibrated:

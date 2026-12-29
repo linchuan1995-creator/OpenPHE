@@ -46,10 +46,10 @@ class PressureDropBreakdown:
 def estimate_dry_weight_kg(plate: PlateGeometry, asm: AssemblyConfig) -> float:
     """Estimate metal dry mass (kg) of BPHE or GPHE assembly."""
     A_gross = (plate.L_p * plate.W_p) * 1e-6
-    A_ports = 4.0 * max(plate.hot_channel.A_port_m2, plate.cold_channel.A_port_m2)
+    A_ports = 2.0 * plate.hot_channel.A_port_m2 + 2.0 * plate.cold_channel.A_port_m2
     A_metal = max(0.3 * A_gross, A_gross - A_ports)
-    # Corrugated plates (developed metal volume = Phi * A_metal * delta)
-    m_plates = asm.n_thermal_plates * plate.Phi * A_metal * (plate.delta * 1e-3) * plate.rho_wall
+    # Mass is conserved during chevron stamping: flat blank area * pre-stamp thickness * density
+    m_plates = asm.n_thermal_plates * A_metal * (plate.delta * 1e-3) * plate.rho_wall
     if asm.is_brazed:
         # Front/rear stainless cover plates + braze filler + 4 stub connections
         m_covers = 2.0 * A_gross * (asm.t_cover_mm * 1e-3) * plate.rho_wall

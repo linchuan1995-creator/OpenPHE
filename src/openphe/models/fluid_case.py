@@ -17,36 +17,58 @@ UNIT_SPIN_LIMITS: dict[str, tuple[float, float, int, float]] = {
 }
 
 
+_UNIT_ALIASES: dict[str, str] = {
+    "kg/s": "kg/s",
+    "kg/h": "kg/h",
+    "t/h": "t/h",
+    "m³/h": "m³/h",
+    "m3/h": "m³/h",
+    "l/min": "L/min",
+    "L/min": "L/min",
+}
+
+
+def normalize_flow_unit(unit: str) -> str:
+    """Normalize common ASCII/Unicode flow unit strings or raise ValueError if unknown."""
+    key = (unit or "").strip()
+    norm = _UNIT_ALIASES.get(key) or _UNIT_ALIASES.get(key.lower())
+    if norm is None:
+        raise ValueError(f"不支持的流量单位: {unit!r}（支持: {', '.join(FLOW_UNITS)}）")
+    return norm
+
+
 def kgs_to_unit(m_dot_kgs: float, unit: str, rho: float = 1000.0) -> float:
     m = float(m_dot_kgs)
     r = max(float(rho), 1e-4)
-    if unit == "kg/s":
+    u = normalize_flow_unit(unit)
+    if u == "kg/s":
         return m
-    if unit == "kg/h":
+    if u == "kg/h":
         return m * 3600.0
-    if unit == "t/h":
+    if u == "t/h":
         return m * 3.6
-    if unit == "m³/h":
+    if u == "m³/h":
         return (m / r) * 3600.0
-    if unit == "L/min":
+    if u == "L/min":
         return (m / r) * 60000.0
-    return m
+    raise ValueError(f"不支持的流量单位: {unit!r}")
 
 
 def unit_to_kgs(value: float, unit: str, rho: float = 1000.0) -> float:
     v = float(value)
     r = max(float(rho), 1e-4)
-    if unit == "kg/s":
+    u = normalize_flow_unit(unit)
+    if u == "kg/s":
         return v
-    if unit == "kg/h":
+    if u == "kg/h":
         return v / 3600.0
-    if unit == "t/h":
+    if u == "t/h":
         return v / 3.6
-    if unit == "m³/h":
+    if u == "m³/h":
         return (v / 3600.0) * r
-    if unit == "L/min":
+    if u == "L/min":
         return (v / 60000.0) * r
-    return v
+    raise ValueError(f"不支持的流量单位: {unit!r}")
 
 
 @dataclass

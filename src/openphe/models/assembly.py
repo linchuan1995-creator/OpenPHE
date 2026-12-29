@@ -81,24 +81,20 @@ class AssemblyConfig:
 
     def bundle_length_mm(self, b_mm: float, delta_mm: float, b_cold_mm: float | None = None) -> float:
         """Overall exchanger depth / thickness including end/frame plates (mm)."""
-        if b_cold_mm is None:
-            pitch = self.plate_pitch_mm(b_mm, delta_mm)
-            pack = self.n_thermal_plates * pitch
-        else:
-            if self.is_brazed:
-                pack = (
-                    self.n_channels_hot * float(b_mm)
-                    + self.n_channels_cold * float(b_cold_mm)
-                    + self.n_thermal_plates * (float(delta_mm) + float(self.t_braze_mm))
-                )
-            else:
-                pack = (
-                    self.n_channels_hot * max(float(b_mm), float(self.t_gasket_mm))
-                    + self.n_channels_cold * max(float(b_cold_mm), float(self.t_gasket_mm))
-                    + self.n_thermal_plates * float(delta_mm)
-                )
+        b_h = float(b_mm)
+        b_c = b_h if b_cold_mm is None else float(b_cold_mm)
         if self.is_brazed:
+            pack = (
+                self.n_channels_hot * b_h
+                + self.n_channels_cold * b_c
+                + self.n_thermal_plates * (float(delta_mm) + float(self.t_braze_mm))
+            )
             return pack + 2.0 * float(self.t_cover_mm)
+        pack = (
+            self.n_channels_hot * max(b_h, float(self.t_gasket_mm))
+            + self.n_channels_cold * max(b_c, float(self.t_gasket_mm))
+            + self.n_thermal_plates * float(delta_mm)
+        )
         return pack + float(self.t_frame_fixed_mm) + float(self.t_frame_movable_mm)
 
     def to_dict(self) -> dict[str, Any]:

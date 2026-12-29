@@ -1000,6 +1000,91 @@ class TestPySide6HeadlessGUI(unittest.TestCase):
         self.assertTrue(any("指定有效长度" in w for w in warns))
         self.assertTrue(any("指定有效宽度" in w for w in warns))
 
+    def test_audit_batch1_and_batch2_fixes(self) -> None:
+        """Regression checks for audit findings #02, #03, #04, #05, #10, #15, #17."""
+        from openphe.correlations.single_phase import _eval_sp_single_angle, _muley_manglik_1999
+        from openphe.correlations.two_phase import (
+            eval_condensation,
+            eval_evaporation,
+            eval_two_phase_dp_multiplier,
+        )
+        from openphe.models.fluid_case import unit_to_kgs
+        from openphe.models.project import SolverSettings
+        from openphe.solver.segmented import _resolve_inlet_state
+
+        # #15: Muley-Manglik (1999) Eq. (11) normalized at Phi=1.29 & unknown correlation rejection
+        nu_mm, _ = _muley_manglik_1999(4000.0, 4.3, 45.0, 1.29, 1.0)
+        self.assertAlmostEqual(nu_mm, 86.50, delta=0.5)
+        with self.assertRaises(ValueError):
+            _eval_sp_single_angle("UnknownSPCorr", 2000.0, 4.3, 45.0, 1.2, 1.0, SolverSettings())
+
+        # #10: bundle_length_mm continuity & asymmetric port-only comp_pitch_mm inheritance
+        proj = make_template_project("glycol_chiller")
+        self.assertAlmostEqual(
+            proj.assembly.bundle_length_mm(1.8, 0.45),
+            proj.assembly.bundle_length_mm(1.8, 0.45, 1.8),
+            places=6,
+        )
+        g_asym = copy.deepcopy(proj.plate)
+        g_asym.comp_pitch_mm = 3.0
+        g_asym.delta = 0.4
+        g_asym.asymmetric = True
+        g_asym.D_port_cold = 40.0
+        self.assertAlmostEqual(g_asym.b_mm, 2.6, places=6)
+        self.assertAlmostEqual(g_asym.b_cold_mm, 2.6, places=6)
+
+        # #17 & #15: Two-phase dp multiplier exact pure-liquid limit + unknown correlation rejection
+        eng = PropertyEngine("coolprop")
+        sat = eng.saturation_P("R134a", 400.0)
+        for name in ("MSH1986", "Friedel1979", "Amalfi2016DP", "Homogeneous"):
+            phi0, _ = eval_two_phase_dp_multiplier(name, proj.plate, sat, 50.0, 0.0, proj.solver)
+            self.assertAlmostEqual(phi0, 1.0, places=6, msg=f"{name} failed x=0 limit")
+        with self.assertRaises(ValueError):
+            eval_evaporation("UnknownEvap", proj.plate, sat, 50.0, 0.5, 10000.0, proj.solver)
+        with self.assertRaises(ValueError):
+            eval_condensation("UnknownCond", proj.plate, sat, 50.0, 0.5, proj.solver)
+        with self.assertRaises(ValueError):
+            eval_two_phase_dp_multiplier("UnknownDP", proj.plate, sat, 50.0, 0.5, proj.solver)
+
+        # #03: Extrapolated frozen incompressible state must set valid_domain=False
+        st_frz = eng.state_HP("INCOMP::MPG-35%", -400000.0, 300.0)
+        self.assertFalse(st_frz.valid_domain)
+        self.assertTrue(bool(st_frz.domain_note))
+
+        # #04: Unachievable inlet pressure (distributor dP > P_in) must raise ValueError
+        bad_stream = copy.deepcopy(proj.operating.cold)
+        bad_stream.P_in_kPa = 100.0
+        bad_stream.dP_distributor_kPa = 110.0
+        with self.assertRaises(ValueError):
+            _resolve_inlet_state(bad_stream, eng)
+
+        # #05: ASCII flow unit normalization and unknown unit rejection
+        self.assertAlmostEqual(unit_to_kgs(3.6, "m3/h", 1000.0), 1.0, places=6)
+        with self.assertRaises(ValueError):
+            unit_to_kgs(10.0, "unknown_unit", 1000.0)
+
+        # #02a: Disjoint plate ranges must NOT fall back to manufacturer bounds
+        cands = screen_plate_library(
+            proj,
+            [PlateLibraryEntry(plate=proj.plate, exchanger_type="brazed", n_min=40, n_max=42)],
+            SizingRequest(target_mode="Q_kW", target_value=1.0, n_min=10, n_max=20, enforce_dp_limit=False),
+            eng,
+        )
+        self.assertFalse(cands[0].feasible)
+        self.assertEqual(cands[0].status, "片数区间不相交")
+
+        # #02b: Hard geometric interference (overlapping ports) must block sizing feasibility
+        bad_geo = copy.deepcopy(proj)
+        bad_geo.plate.L_h_port = 50.0
+        bad_geo.plate.D_port = 54.0
+        cand_bad = size_single_plate(
+            bad_geo,
+            SizingRequest(target_mode="Q_kW", target_value=1.0, n_min=50, n_max=50, enforce_dp_limit=False),
+            eng,
+        )
+        self.assertFalse(cand_bad.feasible)
+        self.assertIn("几何干涉", cand_bad.status)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

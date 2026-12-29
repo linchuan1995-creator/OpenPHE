@@ -67,6 +67,8 @@ class FluidState:
     phase: str = "liquid"       # "liquid" | "two_phase" | "vapor"
     quality: float = -1.0       # Vapor mass quality in [0, 1] when two_phase, <0 subcooled, >1 superheated
     backend_used: str = ""      # "REFPROP 10" | "CoolProp" | "Fallback"
+    valid_domain: bool = True   # False when extrapolated outside EOS/incompressible valid range (e.g. frozen)
+    domain_note: str = ""       # Human-readable reason when valid_domain is False
 
 
 @dataclass
@@ -609,6 +611,8 @@ class PropertyEngine:
                         T_C=T_ext, P_kPa=P_kPa, rho=ref.rho, h=h_J_kg, cp=ref.cp,
                         k=ref.k, mu=ref.mu, Pr=ref.Pr, phase=ref.phase,
                         quality=ref.quality, backend_used=ref.backend_used,
+                        valid_domain=False,
+                        domain_note="REFPROP HP 闪蒸失败，采用定比热线性外推",
                     )
 
         # CoolProp HP flash
@@ -633,6 +637,8 @@ class PropertyEngine:
                         T_C=T_ext, P_kPa=P_kPa, rho=sat_cp.rho_l, h=h_J_kg, cp=sat_cp.cp_l,
                         k=sat_cp.k_l, mu=sat_cp.mu_l, Pr=sat_cp.Pr_l, phase="liquid",
                         quality=-1.0, backend_used=ref.backend_used,
+                        valid_domain=False,
+                        domain_note="过冷液区 HP 闪蒸失败，采用饱和液定比热外推",
                     )
                 ref = self.state_PQ(fluid_id, P_kPa, 1.0)
                 T_ext = sat_cp.T_dew_C + (h_J_kg - sat_cp.h_g) / max(sat_cp.cp_g, 500.0)
@@ -640,6 +646,8 @@ class PropertyEngine:
                     T_C=T_ext, P_kPa=P_kPa, rho=sat_cp.rho_g, h=h_J_kg, cp=sat_cp.cp_g,
                     k=sat_cp.k_g, mu=sat_cp.mu_g, Pr=sat_cp.Pr_g, phase="vapor",
                     quality=1.5, backend_used=ref.backend_used,
+                    valid_domain=False,
+                    domain_note="过热汽区 HP 闪蒸失败，采用饱和汽定比热外推",
                 )
             ref = self.state_TP(fluid_id, max(5.0, T_guess_C), P_kPa)
             T_ext = ref.T_C + (h_J_kg - ref.h) / max(ref.cp, 500.0)
@@ -647,6 +655,8 @@ class PropertyEngine:
                 T_C=T_ext, P_kPa=P_kPa, rho=ref.rho, h=h_J_kg, cp=ref.cp,
                 k=ref.k, mu=ref.mu, Pr=ref.Pr, phase=ref.phase,
                 quality=ref.quality, backend_used=ref.backend_used,
+                valid_domain=False,
+                domain_note="CoolProp HP 闪蒸失败，采用参考点定比热外推",
             )
 
     def _incomp_state_HP(self, cp_name: str, h_target: float, P_kPa: float, T_guess_C: float) -> FluidState:
@@ -696,6 +706,8 @@ class PropertyEngine:
                 T_C=T_ext, P_kPa=P_kPa, rho=st_lo.rho, h=h_target, cp=st_lo.cp,
                 k=st_lo.k, mu=st_lo.mu, Pr=st_lo.Pr, phase="liquid",
                 quality=-1.0, backend_used=st_lo.backend_used,
+                valid_domain=False,
+                domain_note=f"温度外推至不可压缩流体冰点/下限以下 ({T_ext:.2f}°C < {t_min:.2f}°C)",
             )
         if h_target >= st_hi.h:
             T_ext = t_max + (h_target - st_hi.h) / max(st_hi.cp, 500.0)
@@ -703,6 +715,8 @@ class PropertyEngine:
                 T_C=T_ext, P_kPa=P_kPa, rho=st_hi.rho, h=h_target, cp=st_hi.cp,
                 k=st_hi.k, mu=st_hi.mu, Pr=st_hi.Pr, phase="liquid",
                 quality=-1.0, backend_used=st_hi.backend_used,
+                valid_domain=False,
+                domain_note=f"温度外推至不可压缩流体物性上限以上 ({T_ext:.2f}°C > {t_max:.2f}°C)",
             )
 
         T = max(t_min, min(t_max, float(T_guess_C)))

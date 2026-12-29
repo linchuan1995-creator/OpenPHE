@@ -412,7 +412,7 @@ def run_experimental_validation(
 
                 if regime == "evaporation" and h_exp > 0:
                     for c in evap_corrs:
-                        h_pred = eval_evaporation(c, pl, sat, G, x, q_W, settings)
+                        h_pred = eval_evaporation(c, pl, sat, G, x, q_W, settings, fluid_id=fluid)
                         err = 100.0 * (h_pred - h_exp) / h_exp
                         _add(c, "evaporation", BenchmarkPointResult(
                             str(pt["id"]), ds_id, regime, fluid, c, "h_W_m2K", h_exp, h_pred, err,

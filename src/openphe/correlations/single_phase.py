@@ -66,13 +66,25 @@ def _martin_1996(Re: float, Pr: float, beta_deg: float, visc_ratio: float) -> tu
 
 
 def _muley_manglik_1999(Re: float, Pr: float, beta_deg: float, Phi: float, visc_ratio: float) -> tuple[float, float]:
-    """Muley & Manglik (1999) turbulent/transitional chevron plate correlation."""
+    """Muley & Manglik (1999) turbulent/transitional chevron plate correlation.
+
+    Uses the original Muley & Manglik (1999) ASME J. Heat Transfer 121(1), Eq. (11)
+    enlargement-factor polynomial ``20.78 - 50.94*Phi + 41.16*Phi^2 - 10.51*Phi^3``,
+    which normalizes to ``C_Phi(1.29) = 1.0001`` at the authors' own test plates
+    (Phi=1.29, consistent with ``f_p(1.29) = 0.974``) and achieves ~18.0% MAPE on
+    MM99 experimental data (whereas the ``-10.1507*Phi^3`` variant reported in
+    Palm & Claesson 2005 / ht yields ``C_Phi(1.29) = 1.773`` and +53.9% bias).
+
+    Note: Clamping ``beta in [30, 65]``, ``Phi in [1.0, 1.5]`` and the ``Re < 400``
+    laminar blend are OpenPHE numerical extensions outside the original paper's
+    turbulent validity window (Re >= 1000, 30 <= beta <= 60 deg, 1.0 <= Phi <= 1.5).
+    """
     re = max(Re, 10.0)
     b = max(30.0, min(65.0, beta_deg))
     phi_clamped = max(1.0, min(1.5, Phi))
 
     c_beta = 0.2668 - 0.006967 * b + 7.244e-5 * b * b
-    c_phi = 20.78 - 50.94 * phi_clamped + 41.16 * phi_clamped ** 2 - 10.51 * phi_clamped ** 3
+    c_phi = 20.78 - 50.94 * phi_clamped + 41.16 * (phi_clamped ** 2) - 10.51 * (phi_clamped ** 3)
     m = 0.728 + 0.0543 * math.sin((math.pi * b / 45.0) + 3.7)
     Nu = max(c_beta, 0.05) * max(c_phi, 0.3) * (re ** m) * (Pr ** (1.0 / 3.0)) * (visc_ratio ** 0.14)
 
@@ -82,7 +94,7 @@ def _muley_manglik_1999(Re: float, Pr: float, beta_deg: float, Phi: float, visc_
     n_f = 0.2 + 0.0577 * math.sin((math.pi * b / 45.0) + 2.1)
     f_fanning = max(f_b, 0.05) * max(f_p, 0.2) * (re ** (-n_f))
     if re < 400.0:
-        # Smoothly blend into laminar regime
+        # Smoothly blend into laminar regime (OpenPHE low-Re extension)
         Nu_lam = 0.44 * ((b / 30.0) ** 0.38) * (re ** 0.5) * (Pr ** (1.0 / 3.0)) * (visc_ratio ** 0.14)
         w = re / 400.0
         Nu = w * Nu + (1.0 - w) * Nu_lam
@@ -239,7 +251,9 @@ def _eval_sp_single_angle(
         Nu = max(3.66, settings.custom_C * (Re ** settings.custom_m) * (Pr ** settings.custom_n) * (visc_ratio ** 0.14))
         f_d = max(0.01, settings.custom_K1 * (Re ** settings.custom_n1))
         return Nu, f_d
-    return _martin_1996(Re, Pr, beta_deg, visc_ratio)
+    if name == "Martin1996":
+        return _martin_1996(Re, Pr, beta_deg, visc_ratio)
+    raise ValueError(f"未知单相关联式: {name}")
 
 
 def eval_single_phase(

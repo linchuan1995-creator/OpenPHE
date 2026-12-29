@@ -216,7 +216,7 @@ def eval_evaporation(
             * ((sat.h_fg * d_b * d_b / (alpha_l * alpha_l)) ** 0.31)
             * (sat.Pr_l ** 0.33)
         )
-    else:
+    elif name == "HanLeeKim2003":
         # Han, Lee & Kim (2003), Appl. Therm. Eng. 23, 1209-1225
         # Experimental matrix covers beta_flow in [45, 70] deg (theta = 90 - beta_flow in [20, 45] deg).
         # Outside beta_flow < 45 deg, clamp theta at 45 deg and apply monotonic soft-plate roll-off.
@@ -229,6 +229,8 @@ def eval_evaporation(
         if beta_eff < 45.0:
             Nu *= (max(20.0, beta_eff) / 45.0) ** 0.35
         h_tp = Nu * sat.k_l / max(De_m, 1e-5)
+    else:
+        raise ValueError(f"未知蒸发关联式: {name}")
 
     # Smooth dryout attenuation near x -> 1 toward unscaled pure vapor convection (avoids double calib scaling!)
     if x > 0.88:
@@ -298,10 +300,12 @@ def eval_condensation(
         beta_factor = (max(30.0, min(70.0, beta_eff)) / 60.0) ** 0.35
         Nu = 4.118 * beta_factor * (Re_eq ** 0.4) * (sat.Pr_l ** (1.0 / 3.0))
         h_tp = max(Nu * sat.k_l / max(De_m, 1e-5), h_lo)
-    else:
+    elif name in ("Shah2016", "Shah1979"):
         # Shah (1979/2016) film condensation multiplier applied to unscaled all-liquid plate h_lo
         mult = ((1.0 - xc) ** 0.8) + (3.8 * (xc ** 0.76) * ((1.0 - xc) ** 0.04)) / (p_r ** 0.38)
         h_tp = h_lo * max(mult, 0.2)
+    else:
+        raise ValueError(f"未知冷凝关联式: {name}")
 
     h_tp = max(h_tp, h_nusselt)
     h_tp *= max(0.2, min(5.0, float(settings.calib_ht_scale)))
@@ -321,7 +325,7 @@ def eval_two_phase_dp_multiplier(
     cg = plate.side_geometry(side)
     beta_eff = plate.effective_mixed_beta if plate.thermal_mixing else cg.beta
     De_m = cg.De_mm * 1e-3
-    xc = max(0.005, min(0.995, float(x)))
+    x_raw = float(x)
     st_l = _liquid_only_state(sat)
     st_g = _vapor_only_state(sat)
     f_lo = eval_single_phase("Martin1996", plate, st_l, G_kg_m2s, settings, side=side, apply_calib=True).f_darcy
@@ -329,9 +333,21 @@ def eval_two_phase_dp_multiplier(
 
     rho_ratio = sat.rho_l / max(sat.rho_g, 1e-4)
     mu_ratio = sat.mu_g / max(sat.mu_l, 1e-8)
-    rho_h = 1.0 / (xc / max(sat.rho_g, 1e-4) + (1.0 - xc) / max(sat.rho_l, 1e-4))
+    r_ba = max(1.0, (f_go / max(f_lo, 1e-5)) * rho_ratio)
 
     name = (corr_name or "Amalfi2016DP").strip()
+    if name not in ("Amalfi2016DP", "MSH1986", "Homogeneous", "LockhartMartinelli", "Friedel1979", "Friedel"):
+        raise ValueError(f"未知两相压降关联式: {name}")
+
+    # Exact single-phase endpoint limits: pure liquid (x<=0) -> phi_lo2=1, pure vapor (x>=1) -> r_ba
+    if x_raw <= 1e-6:
+        return 1.0, f_lo
+    if x_raw >= 1.0 - 1e-6:
+        return max(1.0, min(r_ba, 500.0)), f_lo
+
+    xc = max(1e-6, min(1.0 - 1e-6, x_raw))
+    rho_h = 1.0 / (xc / max(sat.rho_g, 1e-4) + (1.0 - xc) / max(sat.rho_l, 1e-4))
+
     if name == "Amalfi2016DP":
         # Amalfi, Vakili-Farahani & Thome (2016, Part 2), Int. J. Refrigeration 61, 185-203
         # f_tp = 15.698 * C * We_m^(-0.475) * Bd^0.255 * (rho_l/rho_g)^(-0.571)
@@ -343,13 +359,21 @@ def eval_two_phase_dp_multiplier(
         f_tp = 15.698 * C_tp * (We_m ** (-0.475)) * (Bd ** 0.255) * (rho_ratio ** (-0.571))
         f_tp_darcy = max(0.04, min(200.0, 2.0 * f_tp)) * max(0.2, min(5.0, float(settings.calib_dp_scale)))
         # Convert f_tp_darcy * G^2/(2*rho_h) into equivalent phi_lo2 * f_lo * G^2/(2*rho_l)
-        phi_lo2 = (f_tp_darcy / max(f_lo, 1e-4)) * (sat.rho_l / max(rho_h, 1e-4))
+        phi_core = max(1.0, min((f_tp_darcy / max(f_lo, 1e-4)) * (sat.rho_l / max(rho_h, 1e-4)), 500.0))
+        # Narrow smooth blend into single-phase limits outside Amalfi correlation's interior domain
+        if xc < 0.02:
+            w = xc / 0.02
+            phi_lo2 = (1.0 - w) * 1.0 + w * phi_core
+        elif xc > 0.98:
+            w = (1.0 - xc) / 0.02
+            phi_lo2 = (1.0 - w) * min(r_ba, 500.0) + w * phi_core
+        else:
+            phi_lo2 = phi_core
         return max(1.0, min(phi_lo2, 500.0)), f_lo
     if name == "MSH1986":
         # Müller-Steinhagen & Heck (1986), Chem. Eng. Process. 20, 297-308
         # Smooth interpolation between all-liquid (A) and all-vapor (B) frictional gradients:
         # (dP/dz)_tp / A = [1 + 2 * (B/A - 1) * x] * (1 - x)^(1/3) + (B/A) * x^3
-        r_ba = max(1.0, (f_go / max(f_lo, 1e-5)) * rho_ratio)
         phi_lo2 = (1.0 + 2.0 * (r_ba - 1.0) * xc) * ((1.0 - xc) ** (1.0 / 3.0)) + r_ba * (xc ** 3)
         return max(1.0, min(phi_lo2, 500.0)), f_lo
     if name == "Homogeneous":
@@ -362,7 +386,7 @@ def eval_two_phase_dp_multiplier(
         phi_lo2 = phi_l2 * ((1.0 - xc) ** 1.75)
     else:
         # Friedel (1979)
-        E = ((1.0 - xc) ** 2) + (xc * xc) * rho_ratio * (f_go / max(f_lo, 1e-5))
+        E = ((1.0 - xc) ** 2) + (xc * xc) * r_ba
         F = (xc ** 0.78) * ((1.0 - xc) ** 0.224)
         H = (rho_ratio ** 0.91) * (mu_ratio ** 0.19) * ((1.0 - mu_ratio) ** 0.7)
         Fr_h = (G_kg_m2s * G_kg_m2s) / max(9.81 * De_m * rho_h * rho_h, 1e-6)

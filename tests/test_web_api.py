@@ -157,6 +157,50 @@ class TestOpenPHEWebAPI(unittest.TestCase):
         self.assertEqual(rvcsv.status_code, 200)
         self.assertIn("MAPE_%", rvcsv.text)
 
+    def test_security_budget_and_sizing_snapshot(self) -> None:
+        import os
+        from unittest.mock import patch
+
+        proj = self.client.get("/api/template/glycol_chiller").json()["project"]
+
+        # Reject excessive plate count budget (#08)
+        bad_proj = dict(proj)
+        bad_proj["assembly"] = dict(proj["assembly"], n_total=5000)
+        r_huge = self.client.post("/api/solve", json=bad_proj)
+        self.assertEqual(r_huge.status_code, 400)
+
+        # Reject zero flow instead of silently clamping (#05)
+        zero_proj = dict(proj)
+        zero_proj["operating"] = dict(proj["operating"], hot=dict(proj["operating"]["hot"], flow_value=0.0))
+        r_zero = self.client.post("/api/solve", json=zero_proj)
+        self.assertEqual(r_zero.status_code, 400)
+
+        # Sizing candidate returns adopted_project snapshot (#06)
+        rsz = self.client.post(
+            "/api/sizing",
+            json={
+                "project": proj,
+                "mode": "library",
+                "target_mode": "Q_kW",
+                "target_value": 120.0,
+                "safety_margin_pct": 0.0,
+                "n_min": 10,
+                "n_max": 120,
+            },
+        )
+        self.assertEqual(rsz.status_code, 200)
+        c0 = rsz.json()["candidates"][0]
+        self.assertIn("adopted_project", c0)
+        if c0["source_entry"] is not None:
+            self.assertIn("is_calibrated", c0["source_entry"])
+
+        # Read-only library mode blocks POST /api/plates/upsert with 403 (#07)
+        with patch.dict(os.environ, {"OPENPHE_READONLY_LIBRARY": "1"}):
+            ro_client = TestClient(create_app())
+            self.assertTrue(ro_client.get("/api/meta").json()["readonly_library"])
+            r_ro = ro_client.post("/api/plates/upsert", json={"plate": proj["plate"], "exchanger_type": "brazed"})
+            self.assertEqual(r_ro.status_code, 403)
+
 
 if __name__ == "__main__":
     unittest.main()

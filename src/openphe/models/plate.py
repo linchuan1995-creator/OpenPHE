@@ -154,7 +154,8 @@ class PlateGeometry:
             bt = self._normalize_beta_flow(self.beta_cold if self.beta_cold > 0 else self.beta)
             kb = float(self.kb_cold) if self.kb_cold > 0 else float(self.kb)
             dp = float(self.D_port_cold) if self.D_port_cold > 0 else float(self.D_port)
-            cp_mm = 0.0  # asymmetric cold side uses explicit b_press_cold * kb_cold
+            # Inherit Catalog Direct Mode compressed pitch when cold channel gap is not explicitly overridden
+            cp_mm = 0.0 if (self.b_press_cold > 0 or self.kb_cold > 0) else float(self.comp_pitch_mm)
         else:
             bp = float(self.b_press)
             pt = float(self.pitch)
@@ -296,6 +297,27 @@ class PlateGeometry:
     def channel_area_ratio(self) -> float:
         """Ratio A_channel_hot / A_channel_cold (>1 means wider hot channel)."""
         return self.A_channel_m2 / max(self.A_channel_cold_m2, 1e-9)
+
+    def hard_errors(self) -> list[str]:
+        """Return blocking geometric/manufacturing interference errors (must fail sizing feasibility)."""
+        errs: list[str] = []
+        if self.L_p <= 0.0 or self.W_p <= 0.0 or self.delta <= 0.0:
+            errs.append(f"严重几何错误：板长/板宽/板厚必须为正 (L_p={self.L_p}, W_p={self.W_p}, δ={self.delta})")
+        if self.comp_pitch_mm > 0.0 and self.comp_pitch_mm <= self.delta + 0.1:
+            errs.append(f"严重几何错误：压紧板间距 p_comp={self.comp_pitch_mm:.2f} mm 未大于板厚 δ={self.delta:.2f} mm")
+        sides = [("热侧", self.hot_channel), ("冷侧", self.cold_channel)] if self.asymmetric else [("", self.hot_channel)]
+        for prefix, cg in sides:
+            if cg.D_port <= 0.0:
+                errs.append(f"严重几何错误：{prefix}角孔直径必须为正 ({cg.D_port})")
+            if self.L_h_port > 0.0 and cg.D_port >= self.L_h_port:
+                errs.append(f"严重几何干涉：{prefix}角孔直径 D_port={cg.D_port:.1f} mm ≥ 水平孔距 L_h={self.L_h_port:.1f} mm，左右角孔相撞")
+            if self.L_v_port > 0.0 and cg.D_port >= self.L_v_port:
+                errs.append(f"严重几何干涉：{prefix}角孔直径 D_port={cg.D_port:.1f} mm ≥ 垂直孔距 L_v={self.L_v_port:.1f} mm，上下角孔相撞")
+            if self.L_h_port > 0.0 and (self.L_h_port + cg.D_port) > self.W_p * 1.02:
+                errs.append(f"严重几何干涉：{prefix}水平孔距+角孔直径 ({self.L_h_port + cg.D_port:.1f} mm) 超过板宽 W_p ({self.W_p:.1f} mm)")
+            if self.L_v_port > 0.0 and (self.L_v_port + cg.D_port) > self.L_p * 1.02:
+                errs.append(f"严重几何干涉：{prefix}垂直孔距+角孔直径 ({self.L_v_port + cg.D_port:.1f} mm) 超过板长 L_p ({self.L_p:.1f} mm)")
+        return errs
 
     def validate(self) -> list[str]:
         warns: list[str] = []
