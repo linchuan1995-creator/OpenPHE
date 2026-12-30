@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from typing import Optional
+import copy
+from typing import Any, Optional
 
 from PySide6.QtCore import Signal
 from PySide6.QtWidgets import (
@@ -47,6 +48,9 @@ class CorrelationPanel(QWidget):
     def __init__(self, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
         self._loading = False
+        self._applying_library_calib = False
+        self._calib_source_plate: str = ""
+        self._calib_base_snapshot: dict[str, Any] = {}
 
         root = QVBoxLayout(self)
         root.setContentsMargins(6, 6, 6, 6)
@@ -128,12 +132,19 @@ class CorrelationPanel(QWidget):
         root.addWidget(grp_p)
         root.addStretch(1)
 
-        for w in (self.cmb_sp_hot, self.cmb_sp_cold, self.cmb_evap, self.cmb_cond, self.cmb_tp_dp):
+        def _on_user_calib_edit() -> None:
+            if not self._loading and not self._applying_library_calib:
+                # Explicit user edit promotes current settings to manual global calibration (P1-1)
+                self._calib_source_plate = ""
+                self._calib_base_snapshot = {}
+
+        for w in (self.cmb_sp_hot, self.cmb_sp_cold):
+            w.currentIndexChanged.connect(lambda: (_on_user_calib_edit(), (not self._loading) and self.settingsChanged.emit()))
+        for w in (self.cmb_evap, self.cmb_cond, self.cmb_tp_dp):
             w.currentIndexChanged.connect(lambda: (not self._loading) and self.settingsChanged.emit())
-        for w in (
-            self.sp_nseg, self.sp_max_iter, self.sp_tol, self.sp_ht_scale, self.sp_dp_scale,
-            self.sp_C, self.sp_m, self.sp_n, self.sp_K1, self.sp_n1,
-        ):
+        for w in (self.sp_ht_scale, self.sp_dp_scale, self.sp_C, self.sp_m, self.sp_n, self.sp_K1, self.sp_n1):
+            w.valueChanged.connect(lambda: (_on_user_calib_edit(), (not self._loading) and self.settingsChanged.emit()))
+        for w in (self.sp_nseg, self.sp_max_iter, self.sp_tol):
             w.valueChanged.connect(lambda: (not self._loading) and self.settingsChanged.emit())
 
     def _browse_refprop_dir(self) -> None:
@@ -149,6 +160,19 @@ class CorrelationPanel(QWidget):
 
     def get_refprop_path(self) -> str:
         return self.ed_refprop_path.text().strip()
+
+    def _capture_calib_snapshot(self) -> dict[str, Any]:
+        return {
+            "sp_corr_hot": str(self.cmb_sp_hot.currentData() or "Martin1996"),
+            "sp_corr_cold": str(self.cmb_sp_cold.currentData() or "Martin1996"),
+            "calib_ht_scale": float(self.sp_ht_scale.value()),
+            "calib_dp_scale": float(self.sp_dp_scale.value()),
+            "custom_C": float(self.sp_C.value()),
+            "custom_m": float(self.sp_m.value()),
+            "custom_n": float(self.sp_n.value()),
+            "custom_K1": float(self.sp_K1.value()),
+            "custom_n1": float(self.sp_n1.value()),
+        }
 
     def get_settings(self, backend_mode: str = "auto") -> SolverSettings:
         return SolverSettings(
@@ -170,7 +194,64 @@ class CorrelationPanel(QWidget):
             custom_n=self.sp_n.value(),
             custom_K1=self.sp_K1.value(),
             custom_n1=self.sp_n1.value(),
+            calib_source_plate=self._calib_source_plate,
+            calib_base_snapshot=copy.deepcopy(self._calib_base_snapshot),
         )
+
+    def apply_library_entry_calibration(self, entry: Any) -> str:
+        """Apply library plate calibration while snapshotting/restoring global user calibration (P1-1)."""
+        self._applying_library_calib = True
+        try:
+            if getattr(entry, "is_calibrated", False) and getattr(entry, "calib_mode", "generic") in ("power_law", "scale"):
+                if not self._calib_source_plate:
+                    self._calib_base_snapshot = self._capture_calib_snapshot()
+                if entry.calib_mode == "power_law":
+                    self.apply_power_law_params(
+                        entry.custom_C, entry.custom_m, entry.custom_K1, entry.custom_n1, n=entry.custom_n,
+                    )
+                    mode_tag = "power_law"
+                else:
+                    self.apply_scale_with_base_corr(
+                        entry.calib_ht_scale,
+                        entry.calib_dp_scale,
+                        base_hot=entry.calib_base_corr_hot,
+                        base_cold=entry.calib_base_corr_cold,
+                        custom_params=(
+                            entry.custom_C, entry.custom_m, entry.custom_n, entry.custom_K1, entry.custom_n1
+                        ),
+                    )
+                    uses_pl = (
+                        entry.calib_base_corr_hot == "CustomPowerLaw"
+                        or entry.calib_base_corr_cold == "CustomPowerLaw"
+                    )
+                    mode_tag = "scale_custom_pl" if uses_pl else "scale"
+                self._calib_source_plate = f"{entry.exchanger_type}:{entry.plate.name}"
+                return mode_tag
+            if self._calib_source_plate:
+                snap = self._calib_base_snapshot or {}
+                if snap:
+                    for cmb, key in ((self.cmb_sp_hot, "sp_corr_hot"), (self.cmb_sp_cold, "sp_corr_cold")):
+                        target_corr = snap.get(key, "Martin1996")
+                        if target_corr == "CustomPowerLaw":
+                            target_corr = "Martin1996"
+                        idx = cmb.findData(target_corr)
+                        if idx >= 0:
+                            cmb.setCurrentIndex(idx)
+                    self.sp_ht_scale.setValue(float(snap.get("calib_ht_scale", 1.0)))
+                    self.sp_dp_scale.setValue(float(snap.get("calib_dp_scale", 1.0)))
+                    self.sp_C.setValue(0.30 if snap.get("sp_corr_hot") == "CustomPowerLaw" else float(snap.get("custom_C", 0.30)))
+                    self.sp_m.setValue(0.68 if snap.get("sp_corr_hot") == "CustomPowerLaw" else float(snap.get("custom_m", 0.68)))
+                    self.sp_n.setValue(0.333 if snap.get("sp_corr_hot") == "CustomPowerLaw" else float(snap.get("custom_n", 0.333)))
+                    self.sp_K1.setValue(1.20 if snap.get("sp_corr_hot") == "CustomPowerLaw" else float(snap.get("custom_K1", 1.20)))
+                    self.sp_n1.setValue(-0.25 if snap.get("sp_corr_hot") == "CustomPowerLaw" else float(snap.get("custom_n1", -0.25)))
+                else:
+                    self.reset_plate_library_calibration(reset_power_law=True)
+                self._calib_source_plate = ""
+                self._calib_base_snapshot = {}
+                return "restored"
+            return ""
+        finally:
+            self._applying_library_calib = False
 
     def apply_calibration_scales(self, ht_scale: float, dp_scale: float) -> None:
         """Apply heat-transfer and pressure-drop scale multipliers without altering active base correlations."""
@@ -269,5 +350,7 @@ class CorrelationPanel(QWidget):
             self.sp_n.setValue(s.custom_n)
             self.sp_K1.setValue(s.custom_K1)
             self.sp_n1.setValue(s.custom_n1)
+            self._calib_source_plate = str(getattr(s, "calib_source_plate", "") or "")
+            self._calib_base_snapshot = copy.deepcopy(getattr(s, "calib_base_snapshot", {}) or {})
         finally:
             self._loading = False

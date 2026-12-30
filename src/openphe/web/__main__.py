@@ -20,12 +20,12 @@ def main() -> None:
     parser.add_argument(
         "--proxy-headers",
         action="store_true",
-        help="Trust X-Forwarded-Proto/For headers from a reverse proxy (off by default)",
+        help="Trust X-Forwarded-Proto/For headers from trusted reverse proxies (explicitly disabled by default)",
     )
     parser.add_argument(
         "--forwarded-allow-ips",
         default="",
-        help="Comma-separated trusted proxy IPs (or '*') when --proxy-headers is enabled",
+        help="Comma-separated trusted proxy IPs when --proxy-headers is enabled (defaults to '127.0.0.1,::1'; pass '*' only behind a controlled proxy)",
     )
     args = parser.parse_args()
 
@@ -42,10 +42,11 @@ def main() -> None:
         "host": args.host,
         "port": args.port,
         "log_level": "info",
+        "proxy_headers": bool(args.proxy_headers),
     }
     if args.proxy_headers:
-        uvicorn_kwargs["proxy_headers"] = True
-        uvicorn_kwargs["forwarded_allow_ips"] = args.forwarded_allow_ips or "*"
+        allow_ips = (args.forwarded_allow_ips or "").strip() or "127.0.0.1,::1"
+        uvicorn_kwargs["forwarded_allow_ips"] = allow_ips
     uvicorn.run(app, **uvicorn_kwargs)
 
 

@@ -264,6 +264,8 @@ class MainWindow(QMainWindow):
         self.struct_panel.load_project(project)
         self.fluid_panel.load_project(project)
         self.corr_panel.load_project(project)
+        if hasattr(self, "calib_panel"):
+            self.calib_panel.invalidate_fit("已切换工程方案，旧标定拟合结果已清除，请重新拟合。")
         self.sweep_panel._set_default_range()
         self._last_snapshot_project = None
         self._last_result = None
@@ -312,39 +314,24 @@ class MainWindow(QMainWindow):
 
     def _on_structure_changed(self) -> None:
         proj = self.collect_project()
+        if hasattr(self, "calib_panel"):
+            self.calib_panel.invalidate_fit("板型几何或结构参数已变更，请重新拟合标定。")
         self._refresh_active_preview(proj, self._last_result)
 
     def _on_plate_calibration_loaded(self, entry: PlateLibraryEntry) -> None:
-        """Apply stored per-plate calibration parameters onto CorrelationPanel (or clear stale library calibration)."""
-        if entry.is_calibrated and entry.calib_mode == "power_law":
-            self.corr_panel.apply_power_law_params(
-                entry.custom_C, entry.custom_m, entry.custom_K1, entry.custom_n1, n=entry.custom_n,
-            )
+        """Apply stored per-plate calibration parameters onto CorrelationPanel (or restore pre-library snapshot, P1-1)."""
+        if hasattr(self, "calib_panel"):
+            self.calib_panel.invalidate_fit("已切换板片库板型，旧标定结果已失效。")
+        mode_tag = self.corr_panel.apply_library_entry_calibration(entry)
+        if mode_tag == "power_law":
             self._library_calib_mode = "power_law"
             self.lbl_status.setText(f"已自动载入板型「{entry.plate.name}」的专属幂律标定参数 ({entry.calibration_badge})")
-        elif entry.is_calibrated and entry.calib_mode == "scale":
-            self.corr_panel.apply_scale_with_base_corr(
-                entry.calib_ht_scale,
-                entry.calib_dp_scale,
-                base_hot=entry.calib_base_corr_hot,
-                base_cold=entry.calib_base_corr_cold,
-                custom_params=(
-                    entry.custom_C, entry.custom_m, entry.custom_n, entry.custom_K1, entry.custom_n1
-                ),
-            )
-            uses_pl = (
-                entry.calib_base_corr_hot == "CustomPowerLaw"
-                or entry.calib_base_corr_cold == "CustomPowerLaw"
-            )
-            self._library_calib_mode = "scale_custom_pl" if uses_pl else "scale"
+        elif mode_tag in ("scale", "scale_custom_pl"):
+            self._library_calib_mode = mode_tag
             self.lbl_status.setText(f"已自动载入板型「{entry.plate.name}」的专属标定倍率 ({entry.calibration_badge})")
-        elif self._library_calib_mode:
-            # Adopting a generic library plate clears stale calibration previously auto-loaded from another plate
-            self.corr_panel.reset_plate_library_calibration(
-                reset_power_law=(self._library_calib_mode in ("power_law", "scale_custom_pl"))
-            )
+        elif mode_tag == "restored":
             self._library_calib_mode = ""
-            self.lbl_status.setText(f"已切换至通用板型「{entry.plate.name}」（已复位先前库板型的专属标定）")
+            self.lbl_status.setText(f"已切换至通用板型「{entry.plate.name}」（已恢复载入库板型前的全局标定设置）")
 
     def _apply_sizing_candidate(self, cand: SizingCandidate) -> None:
         """Apply an inverse-sizing candidate and re-verify via rating.
@@ -371,6 +358,8 @@ class MainWindow(QMainWindow):
                 P_design_MPa=self.struct_panel.sp_Pdes.value(),
             )
         self.struct_panel.apply_library_entry(entry, n_total=cand.n_total_opt, from_library=from_library)
+        if getattr(cand, "actual_n_segments", 0) > 0:
+            self.corr_panel.sp_nseg.setValue(int(cand.actual_n_segments))
         self._solve_seq += 1
         seq = self._solve_seq
         proj = copy.deepcopy(self.collect_project())

@@ -160,25 +160,37 @@ def resolve_flow_directions(
     n_pass_hot: int | None = None,
     n_pass_cold: int | None = None,
 ) -> dict[str, Any]:
-    """Single source of truth for per-pass vertical flow directions and physical port heights.
+    """Single source of truth for per-pass vertical flow directions and physical port topology (P1-2, P2-4).
 
-    Derives the physically consistent cold-side first-pass direction from ``asm.hot_flow_dir``
-    and ``passes.arrangement`` (same direction for parallel flow, opposite for counterflow),
-    flags explicit vertical direction conflicts, and computes exact nozzle heights (top/bottom)
-    accounting for even-pass U-returns returning to the inlet elevation.
+    Convention (shared identically with ``build_multipass_topology``):
+    - Hot pass 0 flows in ``asm.hot_flow_dir`` and alternates direction each turn.
+    - For ``parallel`` flow: cold pass 0 enters the same end as hot pass 0 and flows in the same direction.
+    - For ``counter`` flow: the cold LAST pass (pass ``nc - 1``, adjacent to hot pass 0) flows OPPOSITE
+      to hot pass 0 so the hottest interface is true counterflow; cold pass 0 direction follows by parity
+      (opposite to hot pass 0 when ``nc`` is odd, same direction as hot pass 0 when ``nc`` is even).
+    - Physical nozzles never overlap: odd-pass outlets exit at the opposite elevation (front for U, rear for Z);
+      even-pass outlets return to the inlet elevation on the opposite cover plate (front <-> rear).
     """
     nh = max(1, int(n_pass_hot if n_pass_hot is not None else passes.n_pass_hot))
     nc = max(1, int(n_pass_cold if n_pass_cold is not None else passes.n_pass_cold))
     is_parallel = passes.arrangement == "parallel"
+    is_z = (passes.nozzle_layout or "U") == "Z"
     hot_dir = "up" if asm.hot_flow_dir == "up" else "down"
     raw_cold_dir = "up" if asm.cold_flow_dir == "up" else "down"
-    expected_cold_dir = hot_dir if is_parallel else ("up" if hot_dir == "down" else "down")
-    conflict = (asm.orientation != "horizontal") and (raw_cold_dir != expected_cold_dir)
-    # In vertical installations, enforce physical consistency with flow arrangement so
-    # switching arrangement (counter <-> parallel) cannot leave inverted gravity head.
-    eff_cold_dir = expected_cold_dir if asm.orientation != "horizontal" else raw_cold_dir
 
     s_h0 = 1.0 if hot_dir == "up" else -1.0
+    if is_parallel:
+        s_c0_expected = s_h0
+    else:
+        # Cold last pass (nc - 1) faces hot pass 0 and flows opposite (-s_h0)
+        s_c_last = -s_h0
+        s_c0_expected = s_c_last * (1.0 if ((nc - 1) % 2 == 0) else -1.0)
+    expected_cold_dir = "up" if s_c0_expected > 0 else "down"
+
+    conflict = (asm.orientation != "horizontal") and (raw_cold_dir != expected_cold_dir)
+    # In vertical installations, enforce physical consistency with pass topology & flow arrangement.
+    eff_cold_dir = expected_cold_dir if asm.orientation != "horizontal" else raw_cold_dir
+
     s_c0 = 1.0 if eff_cold_dir == "up" else -1.0
     hot_pass_signs = [s_h0 * (1.0 if (p % 2 == 0) else -1.0) for p in range(nh)]
     cold_pass_signs = [s_c0 * (1.0 if (p % 2 == 0) else -1.0) for p in range(nc)]
@@ -188,6 +200,17 @@ def resolve_flow_directions(
     cold_in_port = "top" if eff_cold_dir == "down" else "bottom"
     cold_out_port = ("bottom" if cold_in_port == "top" else "top") if (nc % 2 == 1) else cold_in_port
 
+    # Non-overlapping cover face assignment (front vs rear) for 3D and mechanical port mapping (P2-4)
+    hot_in_face = "front"
+    hot_out_face = ("rear" if is_z else "front") if (nh % 2 == 1) else "rear"
+    if (not is_parallel) and (nc % 2 == 0):
+        # Counterflow even cold pass: cold pass 0 enters rear end of pack, last pass exits front facing hot inlet
+        cold_in_face = "rear"
+        cold_out_face = "front"
+    else:
+        cold_in_face = "front"
+        cold_out_face = ("rear" if is_z else "front") if (nc % 2 == 1) else "rear"
+
     warning = ""
     if conflict:
         arr_cn = "并流" if is_parallel else "逆流"
@@ -195,8 +218,8 @@ def resolve_flow_directions(
         c_raw_cn = "向上" if raw_cold_dir == "up" else "向下"
         c_eff_cn = "向上" if eff_cold_dir == "up" else "向下"
         warning = (
-            f"立式{arr_cn}配置下热侧首程{h_cn}而冷侧设为{c_raw_cn}，存在流向与静压方向矛盾，"
-            f"已按{arr_cn}几何自动统一冷侧首程为{c_eff_cn}"
+            f"立式{arr_cn}（{nh}/{nc}流程）下热侧首程{h_cn}而冷侧首程设为{c_raw_cn}，存在流向与静压方向矛盾，"
+            f"已按{arr_cn}流程拓扑自动统一冷侧首程为{c_eff_cn}"
         )
 
     return {
@@ -211,4 +234,8 @@ def resolve_flow_directions(
         "hot_out_port": hot_out_port,
         "cold_in_port": cold_in_port,
         "cold_out_port": cold_out_port,
+        "hot_in_face": hot_in_face,
+        "hot_out_face": hot_out_face,
+        "cold_in_face": cold_in_face,
+        "cold_out_face": cold_out_face,
     }

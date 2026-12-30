@@ -58,6 +58,8 @@ def build_multipass_topology(
     arrangement: str = "counter",
     ch_hot_list: list[int] | None = None,
     ch_cold_list: list[int] | None = None,
+    hot_pass_signs: list[float] | None = None,
+    cold_pass_signs: list[float] | None = None,
 ) -> MultiPassTopology:
     """Trace every thermal plate in the stack to map exact hot-pass vs cold-pass pairing.
 
@@ -95,16 +97,18 @@ def build_multipass_topology(
         for q_idx in range(nc_p - 1, -1, -1):
             c_pass_of.extend([q_idx] * max(1, ch_c[q_idx]))
 
-    # Flow direction (+1 = top->bottom, -1 = bottom->top) in each pass
-    # Hot pass 0 always flows top->bottom (+1) and alternates each turn.
-    h_dir = [1 if (p % 2 == 0) else -1 for p in range(nh_p)]
-    if is_par:
-        # Parallel: cold pass 0 enters same top end (+1) and alternates
+    # Flow direction (+1 = top->bottom, -1 = bottom->top) in each pass.
+    # Convert canonical vertical signs (+1 = upward, -1 = downward) via -sign when provided (P1-2).
+    if hot_pass_signs is not None and len(hot_pass_signs) >= nh_p:
+        h_dir = [-1 if s > 0 else 1 for s in hot_pass_signs[:nh_p]]
+    else:
+        h_dir = [1 if (p % 2 == 0) else -1 for p in range(nh_p)]
+
+    if cold_pass_signs is not None and len(cold_pass_signs) >= nc_p:
+        c_dir = [-1 if s > 0 else 1 for s in cold_pass_signs[:nc_p]]
+    elif is_par:
         c_dir = [1 if (q % 2 == 0) else -1 for q in range(nc_p)]
     else:
-        # Counter-flow: cold last pass exits facing hot pass 0 (+1), so cold last pass flows upward (-1),
-        # and cold pass 0 flows opposite to the last hot pass when symmetric!
-        # Specifically: at the cold exit (pass nc_p-1 facing hot pass 0), cold flows -1.
         c_dir = [(-1 if ((nc_p - 1 - q) % 2 == 0) else 1) for q in range(nc_p)]
 
     # Build alternating sequence of channels: H0, C0, H1, C1, ...

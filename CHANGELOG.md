@@ -1,5 +1,26 @@
 # OpenPHE 变更记录
 
+## v0.1.6（第四轮独立审计全量闭环版）
+
+- **标定持久化与板片库安全（`P0-1`、`P1-1`、`P1-6`、`P1-7`）**：
+  - 拟合结果绑定冻结快照（板型名称、换热器类型、几何 SHA-256 指纹与测点版本号），切板型/改几何/改测点立即清空旧拟合结果并拦截过期后台线程；
+  - `PlateLibrary.update_calibration_only` 在文件锁内二次校验板型与几何指纹，**仅更新标定字段**，严禁覆写 `P_design_MPa`、`n_min`、`n_max` 等批准的机械承压限值；
+  - 桌面端 `CorrelationPanel` 往返保留 `calib_source_plate` 与 `calib_base_snapshot`，仅在用户手工编辑标定控件时解除板片库来源，切回通用板片时准确恢复全局用户倍率；
+  - 标定 CSV/Excel 导入区分空白与显式非法值，严格拒收未知流量单位（如 `kg/min`）和坏数值并返回逐行明细；
+  - `run_calibration` 按实测通道分别计数并只优化有观测的参数，要求列归一化雅可比满秩，未测指标误差显式报告为 `N/A`（`NaN`），欠定拟合禁止固化。
+- **物理边界状态、多流程拓扑与物性安全（`P1-2`、`P1-3`、`P2-1`、`P2-4`、`P2-5`）**：
+  - `resolve_flow_directions` 与 `build_multipass_topology` 共享同一套逐程垂直流向定义（立式逆流约束冷末程与热首程反向，彻底统一 2/2、3/2 等偶数冷流程的热网络与静压方向），并同步 3D 前后盖非重叠接管位（杜绝偶数程进出口坐标重合）；
+  - 求解器末段保留精确出口焓并在实际接管出口压力 `P_out` 下重新执行 `(h_out, P_out)` 闪蒸，保证出口 `T_out`/`x_out`/`phase_out`/`P_out` 构成同一热力学状态点，并同步记录通道出口边界诊断值；
+  - 等温/零热流工况在满足绝对瓦特守恒（$\le 0.5\text{ W}$）时报告 `energy_balance_err_pct = 0.0` 并独立记录 `energy_balance_err_W`，告警与 `energy_ok` 共用同一状态位；
+  - REFPROP 直接调用 `SETFLUIDSdll`/`SETMIXTUREdll` 前先清空 `_active_fluid`，仅在调用与组成解析均成功后提交。
+- **选型网格一致性与快照零漂移复算（`P1-4`、`P1-5`、`P2-2`、`P2-3`）**：
+  - 高压降（$\Delta P/P \ge 10\%$）自动网格复核改用基于余量与变化率的自适应步进加密，消除 `47` vs `48` 段硬门槛翻转；
+  - `SizingCandidate` 返回完整 `adopted_project`、`requested_n_segments`、`actual_n_segments` 与 `mesh_warning`，Web 与桌面端采纳候选自动同步加密后的分段数，实现零漂移复算；
+  - 小网格（$\le 32$ 点）非单调补查直接使用终分辨率穷举；出口温度目标的 `0%` 与正余量统一按实际出口边界焓差计算，消除零余量负裕量显示。
+- **Web 代理安全与 CI 质量门禁（`P2-6`、`P2-7`）**：
+  - `openphe-web` CLI 显式默认 `proxy_headers=False`，启用 `--proxy-headers` 时默认仅信任回环 `127.0.0.1,::1`；
+  - `--gui-smoke-coolprop` 强制校验新异步工作线程实例创建、启动与中断退出，CI Windows 打包门禁增加超时上限与输出标记校验；全量 85 项单元测试（新增 `tests/test_round4.py` 15 项专项回归）全部通过。
+
 ## v0.1.5（第三轮独立审计全量闭环版）
 
 - **热力与压力求解器闭环（`#01`、`#02`、`#08`、`#09`）**：

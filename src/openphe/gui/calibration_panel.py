@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
-from typing import Callable, Optional
+import copy
+import hashlib
+import json
+import math
+from typing import Any, Callable, Optional
 
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
 from matplotlib.figure import Figure
 from PySide6.QtCore import Qt, QThread, Signal
 from PySide6.QtWidgets import (
-    QApplication,
     QComboBox,
     QFileDialog,
     QHBoxLayout,
@@ -31,23 +34,64 @@ from ..properties.backend import PropertyEngine
 from ..solver.calibration import (
     CalibrationPoint,
     CalibrationResult,
+    _fmt_err_pct,
+    _fmt_mape_pct,
     _normalize_unit,
+    _parse_strict_float,
     export_calibration_report_csv,
     export_calibration_template_csv,
-    load_calibration_points_from_file,
+    load_calibration_points_with_report,
     run_calibration,
 )
 
 
-class _CalibrationWorker(QThread):
-    finishedOk = Signal(object)
-    failed = Signal(str)
-    cancelled = Signal()
+def _snapshot_fit_context(proj: PHEProject, points: list[CalibrationPoint], mode: str, epoch: int) -> dict[str, Any]:
+    """Freeze plate identity, geometry digest, correlation baseline, and point set at fit start (P0-1)."""
+    entry = PlateLibraryEntry(plate=copy.deepcopy(proj.plate), exchanger_type=proj.assembly.exchanger_type)
+    pts_payload = [
+        (
+            p.label, p.hot_flow, p.hot_unit, p.cold_flow, p.cold_unit,
+            p.T_hot_in_C, p.T_cold_in_C, p.Q_meas_kW, p.dP_hot_meas_kPa, p.dP_cold_meas_kPa,
+        )
+        for p in points
+    ]
+    pts_digest = hashlib.sha256(json.dumps(pts_payload, ensure_ascii=False).encode("utf-8")).hexdigest()
+    return {
+        "epoch": epoch,
+        "plate_name": proj.plate.name,
+        "exchanger_type": proj.assembly.exchanger_type,
+        "geometry_digest": entry.geometry_digest(),
+        "sp_corr_hot": proj.solver.sp_corr_hot,
+        "sp_corr_cold": proj.solver.sp_corr_cold,
+        "fit_mode": mode,
+        "points_digest": pts_digest,
+    }
 
-    def __init__(self, project: PHEProject, pts: list[CalibrationPoint], eng: PropertyEngine, mode: str) -> None:
+
+def _current_geometry_identity(proj: PHEProject) -> tuple[str, str, str]:
+    entry = PlateLibraryEntry(plate=copy.deepcopy(proj.plate), exchanger_type=proj.assembly.exchanger_type)
+    return proj.plate.name, proj.assembly.exchanger_type, entry.geometry_digest()
+
+
+class _CalibrationWorker(QThread):
+    finishedOk = Signal(int, object, object)
+    failed = Signal(int, str)
+    cancelled = Signal(int)
+
+    def __init__(
+        self,
+        epoch: int,
+        fit_ctx: dict[str, Any],
+        project: PHEProject,
+        pts: list[CalibrationPoint],
+        eng: PropertyEngine,
+        mode: str,
+    ) -> None:
         super().__init__()
-        self._project = project
-        self._pts = pts
+        self._epoch = epoch
+        self._fit_ctx = fit_ctx
+        self._project = copy.deepcopy(project)
+        self._pts = copy.deepcopy(pts)
         self._eng = eng
         self._mode = mode
 
@@ -60,11 +104,11 @@ class _CalibrationWorker(QThread):
                 fit_mode=self._mode,
                 cancel_check=self.isInterruptionRequested,
             )
-            self.finishedOk.emit(res)
+            self.finishedOk.emit(self._epoch, self._fit_ctx, res)
         except InterruptedError:
-            self.cancelled.emit()
+            self.cancelled.emit(self._epoch)
         except Exception as exc:
-            self.failed.emit(str(exc))
+            self.failed.emit(self._epoch, str(exc))
 
 
 class CalibrationPanel(QWidget):
@@ -85,6 +129,9 @@ class CalibrationPanel(QWidget):
         self._get_engine = get_engine
         self._library = library
         self._last_fit: Optional[CalibrationResult] = None
+        self._fit_context: Optional[dict[str, Any]] = None
+        self._fit_epoch: int = 0
+        self._updating_table: bool = False
         self._worker: Optional[_CalibrationWorker] = None
 
         root = QVBoxLayout(self)
@@ -151,15 +198,21 @@ class CalibrationPanel(QWidget):
         self.btn_apply.setEnabled(False)
         self.btn_save_lib = QPushButton("固化标定至板片库")
         self.btn_save_lib.setEnabled(False)
-        self.btn_save_lib.setToolTip("将拟合得到的专属修正系数绑定保存到当前板型模板，后续批量选型自动生效")
+        self.btn_save_lib.setToolTip("仅更新板片库中同板型、同几何记录的标定系数，不改写承压与片数限值")
 
         b_add.clicked.connect(self._add_blank_row)
         b_fill.clicked.connect(self._fill_from_current)
         b_del.clicked.connect(self._delete_selected)
-        b_clear.clicked.connect(lambda: self.tbl_in.setRowCount(0))
+        b_clear.clicked.connect(self._clear_points)
         self.btn_fit.clicked.connect(self._run_fit_async)
         self.btn_apply.clicked.connect(self._apply_fit)
         self.btn_save_lib.clicked.connect(self._save_fit_to_library)
+
+        # Any modification to points or mode invalidates previous fit results (P0-1)
+        self.tbl_in.itemChanged.connect(self._on_table_edited)
+        self.cmb_mode.currentIndexChanged.connect(lambda: self.invalidate_fit("拟合模式已变更，请重新拟合标定"))
+        self.cmb_u_hot.currentIndexChanged.connect(lambda: self.invalidate_fit())
+        self.cmb_u_cold.currentIndexChanged.connect(lambda: self.invalidate_fit())
 
         for b in (b_add, b_fill, b_del, b_clear, self.btn_fit, self.pbar_fit, self.btn_apply, self.btn_save_lib):
             btns.addWidget(b)
@@ -187,26 +240,46 @@ class CalibrationPanel(QWidget):
         bot_split.setSizes([520, 380])
         root.addWidget(bot_split, 2)
 
+    def invalidate_fit(self, reason: str = "") -> None:
+        """Clear bound fit state and bump epoch so late worker results or stale saves are rejected (P0-1)."""
+        self._fit_epoch += 1
+        had_fit = self._last_fit is not None or self._fit_context is not None
+        self._last_fit = None
+        self._fit_context = None
+        self.btn_apply.setEnabled(False)
+        self.btn_save_lib.setEnabled(False)
+        if had_fit and reason:
+            self.lbl_status.setText(reason)
+
+    def _on_table_edited(self, _item: QTableWidgetItem) -> None:
+        if not self._updating_table:
+            self.invalidate_fit("测点数据已修改，请重新运行标定拟合")
+
     def _append_point_row(self, pt: CalibrationPoint) -> None:
-        r = self.tbl_in.rowCount()
-        self.tbl_in.insertRow(r)
-        vals = [
-            pt.label,
-            f"{pt.hot_flow:.4g}",
-            pt.hot_unit,
-            f"{pt.cold_flow:.4g}",
-            pt.cold_unit,
-            f"{pt.T_hot_in_C:.2f}",
-            f"{pt.T_cold_in_C:.2f}",
-            f"{pt.Q_meas_kW:.2f}",
-            f"{pt.dP_hot_meas_kPa:.2f}",
-            f"{pt.dP_cold_meas_kPa:.2f}",
-            pt.notes,
-        ]
-        for c, val in enumerate(vals):
-            self.tbl_in.setItem(r, c, QTableWidgetItem(val))
+        self._updating_table = True
+        try:
+            r = self.tbl_in.rowCount()
+            self.tbl_in.insertRow(r)
+            vals = [
+                pt.label,
+                f"{pt.hot_flow:.4g}",
+                pt.hot_unit,
+                f"{pt.cold_flow:.4g}",
+                pt.cold_unit,
+                f"{pt.T_hot_in_C:.2f}",
+                f"{pt.T_cold_in_C:.2f}",
+                f"{pt.Q_meas_kW:.2f}",
+                f"{pt.dP_hot_meas_kPa:.2f}",
+                f"{pt.dP_cold_meas_kPa:.2f}",
+                pt.notes,
+            ]
+            for c, val in enumerate(vals):
+                self.tbl_in.setItem(r, c, QTableWidgetItem(val))
+        finally:
+            self._updating_table = False
 
     def _add_blank_row(self) -> None:
+        self.invalidate_fit("测点列表已变更，请重新拟合标定")
         r = self.tbl_in.rowCount()
         self._append_point_row(CalibrationPoint(
             label=f"P{r+1}",
@@ -222,6 +295,7 @@ class CalibrationPanel(QWidget):
         ))
 
     def _fill_from_current(self) -> None:
+        self.invalidate_fit("测点列表已变更，请重新拟合标定")
         proj = self._get_project()
         self.cmb_u_hot.setCurrentText(proj.operating.hot.flow_unit)
         self.cmb_u_cold.setCurrentText(proj.operating.cold.flow_unit)
@@ -242,6 +316,11 @@ class CalibrationPanel(QWidget):
         row = self.tbl_in.currentRow()
         if row >= 0:
             self.tbl_in.removeRow(row)
+            self.invalidate_fit("已删除测点，请重新拟合标定")
+
+    def _clear_points(self) -> None:
+        self.tbl_in.setRowCount(0)
+        self.invalidate_fit("已清空测点列表")
 
     def _download_template(self) -> None:
         fp, _ = QFileDialog.getSaveFileName(self, "保存标准标定 CSV 模板", "openphe_calibration_template.csv", "CSV 文件 (*.csv)")
@@ -254,14 +333,22 @@ class CalibrationPanel(QWidget):
             QMessageBox.warning(self, "保存失败", str(exc))
 
     def import_points_from_path(self, fp: str) -> int:
-        """Programmatic or UI-triggered batch import from CSV/Excel (preserves per-row units)."""
-        pts = load_calibration_points_from_file(fp, self.cmb_u_hot.currentText(), self.cmb_u_cold.currentText())
-        if not pts:
+        """Programmatic or UI-triggered batch import from CSV/Excel with strict error rejection (P1-6)."""
+        report = load_calibration_points_with_report(fp, self.cmb_u_hot.currentText(), self.cmb_u_cold.currentText())
+        if report.error_rows:
+            preview = "\n".join(report.error_rows[:8])
+            more = f"\n... 另有 {len(report.error_rows) - 8} 行错误" if len(report.error_rows) > 8 else ""
+            raise ValueError(
+                f"导入已中止：共检测到 {len(report.error_rows)}/{report.total_rows} 行非法数据或未知单位，"
+                f"禁止未确认数据参与拟合：\n{preview}{more}"
+            )
+        if not report.points:
             return 0
-        for pt in pts:
+        self.invalidate_fit("已导入新测点，请重新拟合标定")
+        for pt in report.points:
             self._append_point_row(pt)
-        self.lbl_status.setText(f"已从文件批量导入 {len(pts)} 组实测标定点（保留逐行流量单位），可直接点击「一键批量拟合标定」。")
-        return len(pts)
+        self.lbl_status.setText(f"已从文件批量导入 {len(report.points)} 组实测标定点（保留逐行流量单位），可直接点击「一键批量拟合标定」。")
+        return len(report.points)
 
     def _import_batch_file(self) -> None:
         fp, _ = QFileDialog.getOpenFileName(
@@ -292,33 +379,45 @@ class CalibrationPanel(QWidget):
             QMessageBox.warning(self, "导出失败", str(exc))
 
     def _collect_points(self) -> list[CalibrationPoint]:
+        """Collect and strictly validate table rows (no silent fallback on explicit malformed cells, P1-6)."""
         def_uh = self.cmb_u_hot.currentText()
         def_uc = self.cmb_u_cold.currentText()
         pts: list[CalibrationPoint] = []
         for r in range(self.tbl_in.rowCount()):
-            def _f(col: int, default: float = 0.0) -> float:
+            def _raw(col: int) -> str:
                 it = self.tbl_in.item(r, col)
-                try:
-                    return float(it.text()) if it and it.text().strip() else default
-                except ValueError:
-                    return default
+                return it.text().strip() if it else ""
 
-            def _s(col: int, default: str = "") -> str:
-                it = self.tbl_in.item(r, col)
-                return it.text().strip() if it and it.text().strip() else default
-
+            lbl = _raw(0) or f"P{r+1}"
+            row_prefix = f"第 {r+1} 行 ({lbl})"
+            try:
+                hf = _parse_strict_float(_raw(1), "热侧流量", required=True)
+                hu = _normalize_unit(_raw(2), def_uh, strict=True)
+                cf = _parse_strict_float(_raw(3), "冷侧流量", required=True)
+                cu = _normalize_unit(_raw(4), def_uc, strict=True)
+                th = _parse_strict_float(_raw(5), "热侧 T_in", required=True)
+                tc = _parse_strict_float(_raw(6), "冷侧 T_in", required=True)
+                qm = _parse_strict_float(_raw(7), "实测 Q", required=False, default=0.0)
+                dph = _parse_strict_float(_raw(8), "实测 ΔP_热", required=False, default=0.0)
+                dpc = _parse_strict_float(_raw(9), "实测 ΔP_冷", required=False, default=0.0)
+            except ValueError as exc:
+                raise ValueError(f"{row_prefix}: {exc}") from exc
+            if hf <= 0.0 or cf <= 0.0:
+                raise ValueError(f"{row_prefix}: 冷热侧流量必须均大于 0")
+            if qm < 0.0 or dph < 0.0 or dpc < 0.0:
+                raise ValueError(f"{row_prefix}: 实测 Q / ΔP 不能为负")
             pts.append(CalibrationPoint(
-                label=_s(0, f"P{r+1}"),
-                hot_flow=_f(1, 1.0),
-                hot_unit=_normalize_unit(_s(2, def_uh), def_uh),
-                cold_flow=_f(3, 1.0),
-                cold_unit=_normalize_unit(_s(4, def_uc), def_uc),
-                T_hot_in_C=_f(5, 50.0),
-                T_cold_in_C=_f(6, 15.0),
-                Q_meas_kW=_f(7, 0.0),
-                dP_hot_meas_kPa=_f(8, 0.0),
-                dP_cold_meas_kPa=_f(9, 0.0),
-                notes=_s(10, ""),
+                label=lbl,
+                hot_flow=hf,
+                hot_unit=hu,
+                cold_flow=cf,
+                cold_unit=cu,
+                T_hot_in_C=th,
+                T_cold_in_C=tc,
+                Q_meas_kW=qm,
+                dP_hot_meas_kPa=dph,
+                dP_cold_meas_kPa=dpc,
+                notes=_raw(10),
             ))
         return pts
 
@@ -335,38 +434,54 @@ class CalibrationPanel(QWidget):
     def _run_fit_async(self) -> None:
         if self._worker is not None and self._worker.isRunning():
             return
-        pts = self._collect_points()
+        try:
+            pts = self._collect_points()
+        except ValueError as exc:
+            QMessageBox.warning(self, "测点数据校验失败", str(exc))
+            return
         if not pts:
             QMessageBox.information(self, "提示", "请先添加或导入至少 1 个试验测点。")
             return
         mode = str(self.cmb_mode.currentData() or "scale")
-        if mode == "power_law" and len(pts) < 2:
-            QMessageBox.information(self, "提示", "自定义幂律拟合需要至少 2 组不同流速的实测点，已自动切换为双倍率标定。")
-            mode = "scale"
+        self.invalidate_fit()
+        epoch = self._fit_epoch
+        proj = copy.deepcopy(self._get_project())
+        fit_ctx = _snapshot_fit_context(proj, pts, mode, epoch)
         self.btn_fit.setEnabled(False)
         self.pbar_fit.setRange(0, 0)
         self.pbar_fit.setVisible(True)
         self.lbl_status.setText("正在后台执行非线性最小二乘标定拟合，请稍候...")
-        self._worker = _CalibrationWorker(self._get_project(), pts, self._get_engine(), mode)
+        self._worker = _CalibrationWorker(epoch, fit_ctx, proj, pts, self._get_engine(), mode)
         self._worker.finishedOk.connect(self._on_fit_done)
         self._worker.failed.connect(self._on_fit_failed)
         self._worker.cancelled.connect(self._on_fit_cancelled)
         self._worker.start()
 
-    def _on_fit_done(self, res: CalibrationResult) -> None:
+    def _on_fit_done(self, epoch: int, fit_ctx: dict[str, Any], res: CalibrationResult) -> None:
         self.btn_fit.setEnabled(True)
         self.pbar_fit.setVisible(False)
-        self._display_fit_result(res)
+        if epoch != self._fit_epoch:
+            self.lbl_status.setText("标定拟合期间方案或测点已变更，已忽略过期后台结果。")
+            return
+        cur_id = _current_geometry_identity(self._get_project())
+        if cur_id != (fit_ctx["plate_name"], fit_ctx["exchanger_type"], fit_ctx["geometry_digest"]):
+            self.invalidate_fit("标定拟合期间板型几何已变更，已丢弃过期拟合结果。")
+            return
+        self._display_fit_result(res, fit_context=fit_ctx)
 
-    def _on_fit_failed(self, err: str) -> None:
+    def _on_fit_failed(self, epoch: int, err: str) -> None:
         self.btn_fit.setEnabled(True)
         self.pbar_fit.setVisible(False)
+        if epoch != self._fit_epoch:
+            return
         self.lbl_status.setText("标定拟合失败")
         QMessageBox.warning(self, "标定拟合失败", err)
 
-    def _on_fit_cancelled(self) -> None:
+    def _on_fit_cancelled(self, epoch: int) -> None:
         self.btn_fit.setEnabled(True)
         self.pbar_fit.setVisible(False)
+        if epoch != self._fit_epoch:
+            return
         self.lbl_status.setText("标定拟合已取消")
 
     def _run_fit(self) -> None:
@@ -375,28 +490,46 @@ class CalibrationPanel(QWidget):
         if not pts:
             return
         mode = str(self.cmb_mode.currentData() or "scale")
-        if mode == "power_law" and len(pts) < 2:
-            mode = "scale"
-        res = run_calibration(self._get_project(), pts, self._get_engine(), fit_mode=mode)
-        self._display_fit_result(res)
+        self.invalidate_fit()
+        epoch = self._fit_epoch
+        proj = copy.deepcopy(self._get_project())
+        fit_ctx = _snapshot_fit_context(proj, pts, mode, epoch)
+        res = run_calibration(proj, pts, self._get_engine(), fit_mode=mode)
+        self._display_fit_result(res, fit_context=fit_ctx)
 
-    def _display_fit_result(self, res: CalibrationResult) -> None:
+    def _display_fit_result(
+        self,
+        res: CalibrationResult,
+        fit_context: Optional[dict[str, Any]] = None,
+    ) -> None:
         self._last_fit = res
+        if fit_context is not None:
+            self._fit_context = dict(fit_context)
+        else:
+            # Bind to current project identity even when caller invokes _display_fit_result directly (P0-1)
+            cur = copy.deepcopy(self._get_project())
+            self._fit_context = _snapshot_fit_context(cur, [], res.fit_mode, self._fit_epoch)
         self.lbl_status.setText(res.message)
-        self.btn_apply.setEnabled(res.success)
-        self.btn_save_lib.setEnabled(res.success and self._library is not None)
+        can_commit = bool(res.success and getattr(res, "identifiable", True))
+        self.btn_apply.setEnabled(can_commit)
+        self.btn_save_lib.setEnabled(can_commit and self._library is not None)
 
         self.tbl_out.setRowCount(len(res.comparisons))
         for r, c in enumerate(res.comparisons):
-            dp_max_e = max(abs(c.dP_hot_err_pct), abs(c.dP_cold_err_pct))
+            dp_errs = [abs(v) for v, m in ((c.dP_hot_err_pct, c.dP_hot_measured), (c.dP_cold_err_pct, c.dP_cold_measured)) if m and math.isfinite(v)]
+            dp_max_str = f"{max(dp_errs):.2f}%" if dp_errs else "N/A"
+            q_meas_str = f"{c.Q_meas_kW:.2f}" if c.Q_measured else "N/A"
+            q_err_str = f"{_fmt_err_pct(c.Q_err_pct, c.Q_measured)}%" if c.Q_measured else "N/A"
+            dph_str = f"{c.dP_hot_meas_kPa:.2f} / {c.dP_hot_pred_kPa:.2f}" if c.dP_hot_measured else f"N/A / {c.dP_hot_pred_kPa:.2f}"
+            dpc_str = f"{c.dP_cold_meas_kPa:.2f} / {c.dP_cold_pred_kPa:.2f}" if c.dP_cold_measured else f"N/A / {c.dP_cold_pred_kPa:.2f}"
             vals = [
                 c.label,
-                f"{c.Q_meas_kW:.2f}",
+                q_meas_str,
                 f"{c.Q_pred_kW:.2f}",
-                f"{c.Q_err_pct:+.2f}%",
-                f"{c.dP_hot_meas_kPa:.2f} / {c.dP_hot_pred_kPa:.2f}",
-                f"{c.dP_cold_meas_kPa:.2f} / {c.dP_cold_pred_kPa:.2f}",
-                f"{dp_max_e:.2f}%",
+                q_err_str,
+                dph_str,
+                dpc_str,
+                dp_max_str,
             ]
             for col, txt in enumerate(vals):
                 it = QTableWidgetItem(txt)
@@ -408,9 +541,11 @@ class CalibrationPanel(QWidget):
     def _plot_parity(self, res: CalibrationResult) -> None:
         self.fig.clear()
         ax = self.fig.add_subplot(111)
-        qm = [c.Q_meas_kW for c in res.comparisons if c.Q_meas_kW > 0]
-        qp = [c.Q_pred_kW for c in res.comparisons if c.Q_meas_kW > 0]
+        qm = [c.Q_meas_kW for c in res.comparisons if c.Q_measured and c.Q_meas_kW > 0]
+        qp = [c.Q_pred_kW for c in res.comparisons if c.Q_measured and c.Q_meas_kW > 0]
         if not qm:
+            ax.text(0.5, 0.5, "无有效实测换热量 Q（Parity 图不适用）", ha="center", va="center", fontsize=9, color="#64748b")
+            ax.set_axis_off()
             self.canvas.draw_idle()
             return
         lo = min(min(qm), min(qp)) * 0.85
@@ -425,53 +560,80 @@ class CalibrationPanel(QWidget):
         ax.set_ylim(lo, hi)
         ax.set_xlabel("实测换热量 Q_meas (kW)")
         ax.set_ylabel("模型预测 Q_pred (kW)")
-        ax.set_title(f"标定精度 Parity 图 (MAPE={res.Q_mape_pct:.2f}%)", fontsize=9)
+        ax.set_title(f"标定精度 Parity 图 (MAPE={_fmt_mape_pct(res.Q_mape_pct, res.has_Q_obs)})", fontsize=9)
         ax.grid(True, alpha=0.25)
         ax.legend(loc="upper left", fontsize=7)
         self.fig.tight_layout()
         self.canvas.draw_idle()
 
     def _save_fit_to_library(self) -> None:
-        if not (self._last_fit and self._last_fit.success and self._library is not None):
+        if not (
+            self._last_fit
+            and self._last_fit.success
+            and getattr(self._last_fit, "identifiable", True)
+            and self._fit_context is not None
+            and self._library is not None
+        ):
             return
-        proj = self._get_project()
+        cur_proj = self._get_project()
+        cur_id = _current_geometry_identity(cur_proj)
+        ctx = self._fit_context
+        if cur_id != (ctx["plate_name"], ctx["exchanger_type"], ctx["geometry_digest"]):
+            self.invalidate_fit("当前板型或几何已与标定拟合快照不一致，已拒绝固化至板片库。")
+            QMessageBox.warning(
+                self,
+                "拒绝跨板型固化标定",
+                f"当前工程板型「{cur_id[0]}」({cur_id[1]}) 与标定拟合时的「{ctx['plate_name']}」({ctx['exchanger_type']}) "
+                f"或几何参数不一致！\n已拦截写入以防污染其他板型或覆盖承压/片数限值，请重新拟合后再固化。",
+            )
+            return
+
         fit = self._last_fit
-        entry = PlateLibraryEntry(
-            plate=proj.plate,
-            exchanger_type=proj.assembly.exchanger_type,
-            duty_tags="实测标定板型",
-            n_min=10,
-            n_max=max(200, proj.assembly.n_total),
-            P_design_MPa=proj.assembly.P_design_MPa,
-            notes=f"台架实测标定 ({len(fit.comparisons)} 测点, Q MAPE={fit.Q_mape_pct:.2f}%)",
-            is_builtin=False,
-            calib_mode=fit.fit_mode,
-            calib_ht_scale=fit.calib_ht_scale,
-            calib_dp_scale=fit.calib_dp_scale,
-            custom_C=fit.custom_C,
-            custom_m=fit.custom_m,
-            custom_n=fit.custom_n,
-            custom_K1=fit.custom_K1,
-            custom_n1=fit.custom_n1,
-            calib_mape_pct=fit.Q_mape_pct,
-            calib_note=fit.message[:60],
-            calib_base_corr_hot=(fit.base_corr_hot or proj.solver.sp_corr_hot) if fit.fit_mode == "scale" else "",
-            calib_base_corr_cold=(fit.base_corr_cold or proj.solver.sp_corr_cold) if fit.fit_mode == "scale" else "",
+        mape_stored = (
+            float(fit.Q_mape_pct)
+            if (fit.has_Q_obs and math.isfinite(fit.Q_mape_pct))
+            else (float(fit.dP_mape_pct) if (fit.has_dP_obs and math.isfinite(fit.dP_mape_pct)) else 0.0)
         )
+        calib_fields = {
+            "calib_mode": fit.fit_mode,
+            "calib_ht_scale": float(fit.calib_ht_scale),
+            "calib_dp_scale": float(fit.calib_dp_scale),
+            "custom_C": float(fit.custom_C),
+            "custom_m": float(fit.custom_m),
+            "custom_n": float(fit.custom_n),
+            "custom_K1": float(fit.custom_K1),
+            "custom_n1": float(fit.custom_n1),
+            "calib_mape_pct": mape_stored,
+            "calib_note": fit.message[:60],
+            "calib_base_corr_hot": (fit.base_corr_hot or ctx["sp_corr_hot"]) if fit.fit_mode == "scale" else "",
+            "calib_base_corr_cold": (fit.base_corr_cold or ctx["sp_corr_cold"]) if fit.fit_mode == "scale" else "",
+        }
         try:
-            self._library.upsert(entry)
+            updated = self._library.update_calibration_only(
+                plate_name=ctx["plate_name"],
+                exchanger_type=ctx["exchanger_type"],
+                expected_geometry_digest=ctx["geometry_digest"],
+                calib_fields=calib_fields,
+            )
             QMessageBox.information(
                 self,
                 "已固化标定至开放板片库",
-                f"已将「{entry.plate.name}」的标定系数 ({entry.calibration_badge}) 绑定保存到本地板片库！\n"
-                f"后续在板片库采用该型号或执行全库自动选型时，将自动调用该板型专属标定参数。",
+                f"已仅更新「{updated.plate.name}」的标定系数 ({updated.calibration_badge})，原有承压上限 "
+                f"({updated.P_design_MPa:.2f} MPa) 与片数范围 ({updated.n_min}–{updated.n_max}) 保持不变。",
             )
         except Exception as exc:
-            QMessageBox.warning(self, "保存失败", f"无法写入本地板片库：\n{exc}")
+            QMessageBox.warning(self, "固化标定被拒绝", f"无法写入本地板片库：\n{exc}")
 
     def _apply_fit(self) -> None:
-        if not (self._last_fit and self._last_fit.success):
+        if not (self._last_fit and self._last_fit.success and getattr(self._last_fit, "identifiable", True)):
             return
+        if self._fit_context is not None:
+            cur_id = _current_geometry_identity(self._get_project())
+            ctx = self._fit_context
+            if cur_id != (ctx["plate_name"], ctx["exchanger_type"], ctx["geometry_digest"]):
+                self.invalidate_fit("当前板型与拟合快照不一致，请重新拟合标定。")
+                QMessageBox.warning(self, "拟合已过期", "当前板型或几何已发生变更，请重新运行标定拟合。")
+                return
         if self._last_fit.fit_mode == "power_law":
             self.powerLawApplied.emit(
                 self._last_fit.custom_C, self._last_fit.custom_m,

@@ -574,11 +574,16 @@ def create_app() -> FastAPI:
             out = []
             for c in cands:
                 src_dict = None
-                adopted_proj = copy.deepcopy(proj)
-                adopted_proj.plate = copy.deepcopy(c.plate)
-                adopted_proj.assembly.exchanger_type = c.exchanger_type
-                if c.n_total_opt >= 4:
-                    adopted_proj.assembly.n_total = c.n_total_opt
+                if c.adopted_project is not None:
+                    adopted_proj = copy.deepcopy(c.adopted_project)
+                else:
+                    adopted_proj = copy.deepcopy(proj)
+                    adopted_proj.plate = copy.deepcopy(c.plate)
+                    adopted_proj.assembly.exchanger_type = c.exchanger_type
+                    if c.n_total_opt >= 4:
+                        adopted_proj.assembly.n_total = c.n_total_opt
+                    if c.actual_n_segments > 0:
+                        adopted_proj.solver.n_segments = c.actual_n_segments
                 if c.source_entry is not None:
                     src_dict = c.source_entry.to_dict()
                     src_dict["is_calibrated"] = c.source_entry.is_calibrated
@@ -588,6 +593,8 @@ def create_app() -> FastAPI:
                     else:
                         adopted_proj.assembly.P_design_MPa = c.source_entry.P_design_MPa
                     adopted_proj.solver = prepare_library_screening_solver(proj.solver, c.source_entry)
+                    if c.actual_n_segments > 0:
+                        adopted_proj.solver.n_segments = c.actual_n_segments
                 out.append({
                     "plate_name": c.plate.name,
                     "exchanger_type": c.exchanger_type,
@@ -605,6 +612,9 @@ def create_app() -> FastAPI:
                     "dP_cold_kPa": round(c.dP_cold_kPa, 2),
                     "v_port_hot": round(c.v_port_hot, 2),
                     "v_port_cold": round(c.v_port_cold, 2),
+                    "requested_n_segments": int(c.requested_n_segments or proj.solver.n_segments),
+                    "actual_n_segments": int(c.actual_n_segments or adopted_proj.solver.n_segments),
+                    "mesh_warning": c.mesh_warning,
                     "plate": c.plate.to_dict(),
                     "source_entry": src_dict,
                     "adopted_project": adopted_proj.to_dict(),

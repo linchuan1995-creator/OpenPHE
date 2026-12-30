@@ -10,6 +10,7 @@ from __future__ import annotations
 import contextlib
 import copy
 import csv
+import hashlib
 import json
 import os
 import shutil
@@ -127,6 +128,15 @@ class PlateLibraryEntry:
             solver.calib_dp_scale = self.calib_dp_scale
         if hasattr(solver, "calib_source_plate"):
             solver.calib_source_plate = f"{self.exchanger_type}:{self.plate.name}"
+
+    def geometry_digest(self) -> str:
+        """Stable SHA-256 fingerprint of plate geometry + exchanger_type for calibration binding (P0-1)."""
+        payload = {
+            "exchanger_type": self.exchanger_type,
+            "plate": self.plate.to_dict(),
+        }
+        raw = json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        return hashlib.sha256(raw).hexdigest()
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -553,6 +563,60 @@ class PlateLibrary:
                 self.entries[i] = entry
                 return
         self.entries.append(entry)
+
+    def update_calibration_only(
+        self,
+        plate_name: str,
+        exchanger_type: str,
+        expected_geometry_digest: str,
+        calib_fields: dict[str, Any],
+    ) -> PlateLibraryEntry:
+        """Atomically update ONLY calibration fields on an existing plate record after verifying geometry identity (P0-1).
+
+        Never modifies plate geometry, P_design_MPa, n_min, n_max, duty_tags, or is_builtin.
+        """
+        allowed_keys = {
+            "calib_mode",
+            "calib_ht_scale",
+            "calib_dp_scale",
+            "custom_C",
+            "custom_m",
+            "custom_n",
+            "custom_K1",
+            "custom_n1",
+            "calib_mape_pct",
+            "calib_note",
+            "calib_base_corr_hot",
+            "calib_base_corr_cold",
+        }
+        with self._file_lock():
+            self._reload_locked()
+            previous = copy.deepcopy((self.entries, self.deleted_builtins))
+            try:
+                target_idx = -1
+                for i, existing in enumerate(self.entries):
+                    if existing.plate.name == plate_name and existing.exchanger_type == exchanger_type:
+                        target_idx = i
+                        break
+                if target_idx < 0:
+                    raise KeyError(
+                        f"板片库中不存在「{plate_name}」({exchanger_type})，请先在「结构与板片库」中新增板型并核定承压与片数限值，再固化标定。"
+                    )
+                existing = self.entries[target_idx]
+                actual_digest = existing.geometry_digest()
+                if expected_geometry_digest and actual_digest != expected_geometry_digest:
+                    raise ValueError(
+                        f"板片库中「{plate_name}」({exchanger_type}) 的几何参数已与标定拟合快照不一致，已拒绝写入以防跨板型/过时标定污染。"
+                    )
+                for key, val in calib_fields.items():
+                    if key in allowed_keys:
+                        setattr(existing, key, val)
+                existing.calibration_stale = False
+                self._write_locked()
+                return copy.deepcopy(existing)
+            except Exception:
+                self.entries, self.deleted_builtins = previous
+                raise
 
 
     def delete_by_name(self, name: str, exchanger_type: str | None = None) -> bool:

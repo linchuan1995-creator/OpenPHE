@@ -395,7 +395,7 @@ export class PHEViewer {
       });
     }
 
-    // 4 Corner Nozzles (U or Z layout) — unified with flow_dir & even-pass return elevation (#09)
+    // 4 Corner Nozzles (U or Z layout) — unified with resolve_flow_directions & non-overlapping even-pass covers (P1-2, P2-4)
     const isZ = (this.project.passes.nozzle_layout || 'U') === 'Z';
     const px = W * 0.31;
     const py = H * 0.38;
@@ -405,21 +405,36 @@ export class PHEViewer {
     const nph = Math.max(1, parseInt(this.project.passes.n_pass_hot || 1, 10));
     const npc = Math.max(1, parseInt(this.project.passes.n_pass_cold || 1, 10));
     const hDir = a.hot_flow_dir === 'up' ? 'up' : 'down';
+    const sH0 = hDir === 'up' ? 1 : -1;
+    const sC0Expected = (arr === 'parallel')
+      ? sH0
+      : (-sH0 * (((npc - 1) % 2 === 0) ? 1 : -1));
     const cDir = (a.orientation !== 'horizontal')
-      ? (arr === 'parallel' ? hDir : (hDir === 'down' ? 'up' : 'down'))
+      ? (sC0Expected > 0 ? 'up' : 'down')
       : (a.cold_flow_dir === 'down' ? 'down' : 'up');
     const hotInY = hDir === 'down' ? py : -py;
     const hotOutY = (nph % 2 === 1) ? -hotInY : hotInY;
     const coldInY = cDir === 'down' ? py : -py;
     const coldOutY = (npc % 2 === 1) ? -coldInY : coldInY;
-    // Even passes return to the same plate side (front/rear opposite to Z odd pass)
-    const hotOutFront = isZ ? (nph % 2 === 0) : true;
-    const coldOutFront = isZ ? (npc % 2 === 0) : true;
+    const zFront0 = zEnd + coverThick;
+    const zFront1 = zEnd + coverThick + nLen;
+    const zRear0 = zStart - coverThick;
+    const zRear1 = zStart - coverThick - nLen;
+    // Odd pass exits opposite height (front for U, rear for Z); even pass exits same height on opposite cover plate
+    const hotInFront = true;
+    const hotOutFront = (nph % 2 === 1) ? (!isZ) : false;
+    let coldInFront = true;
+    let coldOutFront = (npc % 2 === 1) ? (!isZ) : false;
+    if (arr !== 'parallel' && npc % 2 === 0) {
+      // Counterflow even cold pass: cold enters rear pass 0 and exits front last pass facing hot inlet
+      coldInFront = false;
+      coldOutFront = true;
+    }
     const nozzles = [
-      { x: -px, y: hotInY, z0: zEnd + coverThick, z1: zEnd + coverThick + nLen, c: '#ef4444', lbl: 'H-in' },
-      { x: -px, y: hotOutY, z0: hotOutFront ? zEnd + coverThick : zStart - coverThick, z1: hotOutFront ? zEnd + coverThick + nLen : zStart - coverThick - nLen, c: '#f97316', lbl: 'H-out' },
-      { x: px, y: coldInY, z0: zEnd + coverThick, z1: zEnd + coverThick + nLen, c: '#2563eb', lbl: 'C-in' },
-      { x: px, y: coldOutY, z0: coldOutFront ? zEnd + coverThick : zStart - coverThick, z1: coldOutFront ? zEnd + coverThick + nLen : zStart - coverThick - nLen, c: '#38bdf8', lbl: 'C-out' },
+      { x: -px, y: hotInY, z0: hotInFront ? zFront0 : zRear0, z1: hotInFront ? zFront1 : zRear1, c: '#ef4444', lbl: 'H-in' },
+      { x: -px, y: hotOutY, z0: hotOutFront ? zFront0 : zRear0, z1: hotOutFront ? zFront1 : zRear1, c: '#f97316', lbl: 'H-out' },
+      { x: px, y: coldInY, z0: coldInFront ? zFront0 : zRear0, z1: coldInFront ? zFront1 : zRear1, c: '#2563eb', lbl: 'C-in' },
+      { x: px, y: coldOutY, z0: coldOutFront ? zFront0 : zRear0, z1: coldOutFront ? zFront1 : zRear1, c: '#38bdf8', lbl: 'C-out' },
     ];
     nozzles.forEach((n) => {
       items.push({

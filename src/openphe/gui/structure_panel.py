@@ -316,6 +316,7 @@ class StructurePanel(QWidget):
         self.cmb_arr.currentIndexChanged.connect(self._sync_vertical_flow_dirs)
         self.cmb_hdir.currentIndexChanged.connect(self._sync_vertical_flow_dirs)
         self.cmb_orient.currentIndexChanged.connect(self._sync_vertical_flow_dirs)
+        self.sp_npc.valueChanged.connect(self._sync_vertical_flow_dirs)
         self.chk_asym.toggled.connect(self._on_asym_toggled)
         self.chk_mix.toggled.connect(self._on_mix_toggled)
 
@@ -331,7 +332,10 @@ class StructurePanel(QWidget):
             return
         arr = str(self.cmb_arr.currentData() or "counter")
         hdir = str(self.cmb_hdir.currentData() or "down")
-        expected_c = hdir if arr == "parallel" else ("up" if hdir == "down" else "down")
+        nc = max(1, int(self.sp_npc.value()))
+        s_h0 = 1 if hdir == "up" else -1
+        s_c0 = s_h0 if arr == "parallel" else (-s_h0 * (1 if (nc - 1) % 2 == 0 else -1))
+        expected_c = "up" if s_c0 > 0 else "down"
         idx = self.cmb_cdir.findData(expected_c)
         if idx >= 0 and self.cmb_cdir.currentIndex() != idx:
             self._loading = True

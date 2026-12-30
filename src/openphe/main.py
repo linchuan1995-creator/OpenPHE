@@ -110,14 +110,24 @@ def main() -> int:
                 result = win.run_simulation_sync()
                 if not result.converged or result.Q_total_kW <= 0:
                     raise RuntimeError(str(result.warnings))
+                prev_seq = getattr(win, "_solve_seq", 0)
+                prev_worker = getattr(win, "_worker", None)
                 win.run_simulation_async()
-                worker = win._worker
-                if worker is not None:
-                    worker.requestInterruption()
+                worker = getattr(win, "_worker", None)
+                new_seq = getattr(win, "_solve_seq", 0)
+                if new_seq <= prev_seq or worker is None or worker is prev_worker:
+                    raise RuntimeError(
+                        f"Expected new async solve worker (seq {prev_seq}->{new_seq}, worker={worker!r})"
+                    )
+                if not (worker.isRunning() or worker.isFinished()):
+                    app.processEvents()
+                if not (worker.isRunning() or worker.isFinished()):
+                    raise RuntimeError("Async solve worker failed to start")
+                worker.requestInterruption()
                 win.close()
-                if worker is not None and worker.isRunning():
+                if worker.isRunning():
                     worker.wait(5000)
-                if worker is not None and worker.isRunning():
+                if worker.isRunning():
                     raise RuntimeError("Worker did not stop")
                 tag = "GUI_SMOKE_COOLPROP_OK" if coolprop_only else "GUI_SMOKE_OK"
                 print(tag, water.backend_used, f"Q={result.Q_total_kW:.3f}kW", win.devicePixelRatioF(), flush=True)

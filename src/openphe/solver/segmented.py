@@ -205,6 +205,15 @@ class SimulationResult:
     multipass_converged: bool = False
     design_limits_ok: bool = False
     property_domain_valid: bool = True  # False if final states used extrapolated/out-of-domain properties or invalid pressure
+    energy_balance_err_W: float = 0.0
+    h_hot_in_J_kg: float = 0.0
+    h_hot_out_J_kg: float = 0.0
+    h_cold_in_J_kg: float = 0.0
+    h_cold_out_J_kg: float = 0.0
+    T_hot_channel_out_C: float = 0.0
+    T_cold_channel_out_C: float = 0.0
+    P_hot_channel_out_kPa: float = 0.0
+    P_cold_channel_out_kPa: float = 0.0
 
     @property
     def Q_total_kW(self) -> float:
@@ -474,6 +483,8 @@ def solve_project(
         passes.arrangement,
         ch_h_list,
         ch_c_list,
+        hot_pass_signs=hot_pass_signs,
+        cold_pass_signs=cold_pass_signs,
     )
     C_h_init = max(m_h * max(st_h_in.cp, 500.0), 10.0)
     C_c_init = max(m_c * max(st_c_in.cp, 500.0), 10.0)
@@ -1557,7 +1568,11 @@ def solve_project(
         Q_total = max(0.0, Q_seg_sum)
     # Universal absolute + relative energy conservation check (never zeroed for small positive dT)
     energy_ok = err_W <= (0.5 + 0.01 * scale_W)
-    eb_err = (100.0 * err_W / scale_W) if scale_W > 1e-6 else (0.0 if err_W <= 1e-6 else 100.0)
+    if is_isothermal or streams_reversed:
+        # Relative % is undefined at zero heat duty; report 0% when absolute Watt balance holds (P2-1)
+        eb_err = 0.0 if energy_ok else 100.0
+    else:
+        eb_err = (100.0 * err_W / scale_W) if scale_W > 1e-6 else (0.0 if err_W <= 1e-6 else 100.0)
 
     # Enforce strict convergence & 2nd-law thermodynamics audit (covers BOTH counter-flow and parallel-flow + internal min dT)
     min_seg_dT = min((s.T_hot_C - s.T_cold_C for s in segs), default=0.0)
@@ -1795,8 +1810,10 @@ def solve_project(
         warnings.append(
             f"联立边值求解器未达到目标残差（单元残差 {cell_res_pct:.2f}%），建议适当增大分段数 N（如 ≥20）后重新校核"
         )
-    if eb_err > 1.0:
-        warnings.append(f"独立焓差与分段积分能量平衡偏差 {eb_err:.2f}% 偏大（已标记未收敛），建议增加轴向分段数 N")
+    if not energy_ok:
+        warnings.append(
+            f"独立焓差与分段积分能量平衡偏差 {eb_err:.2f}%（残差 {err_W:.2f} W）偏大（已标记未收敛），建议增加轴向分段数 N"
+        )
 
     # Engineering warnings (dP_allow is evaluated against core plate hydraulic dP: friction + port)
     if dp_hot.hydraulic_kPa > op.hot.dP_allow_kPa:
@@ -1860,23 +1877,18 @@ def solve_project(
             f"建议改用 LongoCond2015 或结合实测标定"
         )
 
-    # Final property-domain & achievable outlet pressure audit
+    # Final property-domain & achievable outlet pressure audit + true nozzle-outlet HP flash (P1-3)
     bad_cells = [i + 1 for i, cell in enumerate(segs) if not cell.valid_domain]
     prop_domain_ok = not bad_cells and profile_valid
     if not profile_valid:
         warnings.append("内部绝压低于 10 kPa 或无效，压力限幅结果不可用于设计")
     if bad_cells:
         warnings.append(f"内部物性域越界，分段 {bad_cells}")
-    for side_label, st_chk in (
-        ("热侧进口", st_h_in), ("热侧出口", st_h_out),
-        ("冷侧进口", st_c_in), ("冷侧出口", st_c_out),
-    ):
-        if not getattr(st_chk, "valid_domain", True):
-            prop_domain_ok = False
-            note = getattr(st_chk, "domain_note", "") or "物性超出有效域"
-            warnings.append(f"物性域越界告警：{side_label}状态无效（{note}），结果不可作为正常设计依据")
+
     raw_p_h_out = op.hot.P_in_kPa - dp_hot.total_kPa
     raw_p_c_out = op.cold.P_in_kPa - dp_cold.total_kPa
+    p_h_out_nozzle = max(10.0, raw_p_h_out)
+    p_c_out_nozzle = max(10.0, raw_p_c_out)
     if raw_p_h_out < 10.0:
         prop_domain_ok = False
         warnings.append(
@@ -1887,6 +1899,32 @@ def solve_project(
         warnings.append(
             f"压力不可实现告警：冷侧进口绝压 {op.cold.P_in_kPa:.1f} kPa 小于总压降 {dp_cold.total_kPa:.1f} kPa（出口压力 {raw_p_c_out:.1f} kPa < 10 kPa）"
         )
+
+    # Evaluate true isenthalpic nozzle-outlet states at (h_out, P_out_nozzle) so (P_out, T_out, x_out, phase_out)
+    # always represent one exact thermodynamic state point (P1-3).
+    st_h_out_term = st_h_out
+    st_c_out_term = st_c_out
+    if raw_p_h_out >= 10.0 and math.isfinite(st_h_out.h):
+        try:
+            st_h_out_term = eng.state_HP(op.hot.fluid_id, st_h_out.h, p_h_out_nozzle)
+        except Exception as exc:
+            prop_domain_ok = False
+            warnings.append(f"热侧接管出口 (h, P={p_h_out_nozzle:.2f} kPa) 物性闪蒸失败: {exc}")
+    if raw_p_c_out >= 10.0 and math.isfinite(st_c_out.h):
+        try:
+            st_c_out_term = eng.state_HP(op.cold.fluid_id, st_c_out.h, p_c_out_nozzle)
+        except Exception as exc:
+            prop_domain_ok = False
+            warnings.append(f"冷侧接管出口 (h, P={p_c_out_nozzle:.2f} kPa) 物性闪蒸失败: {exc}")
+
+    for side_label, st_chk in (
+        ("热侧进口", st_h_in), ("热侧出口", st_h_out_term),
+        ("冷侧进口", st_c_in), ("冷侧出口", st_c_out_term),
+    ):
+        if not getattr(st_chk, "valid_domain", True):
+            prop_domain_ok = False
+            note = getattr(st_chk, "domain_note", "") or "物性超出有效域"
+            warnings.append(f"物性域越界告警：{side_label}状态无效（{note}），结果不可作为正常设计依据")
 
     return SimulationResult(
         project_name=project.name,
@@ -1900,7 +1938,7 @@ def solve_project(
             passes.n_pass_hot == n_pass_h_eff and passes.n_pass_cold == n_pass_c_eff
             and max(p_max_MPa, max(P_h_prof + P_c_prof) / 1000) <= asm.P_design_MPa
             and not estimated_blend
-            and t_max_op <= min(asm.T_design_C, mat_tmax, brz_tmax if asm.is_brazed else gsk_tmax)
+            and max(t_max_op, st_h_out_term.T_C, st_c_out_term.T_C) <= min(asm.T_design_C, mat_tmax, brz_tmax if asm.is_brazed else gsk_tmax)
             and all(v is None or v >= 0 for v in (frz_m_h, frz_m_c))
         ),
         iterations=total_evals,
@@ -1913,14 +1951,15 @@ def solve_project(
         A_total_m2=A_total,
         heat_flux_avg_kW_m2=(Q_total / max(A_total, 1e-6)) / 1000.0,
         energy_balance_err_pct=eb_err,
+        energy_balance_err_W=err_W,
         T_hot_in_C=st_h_in.T_C,
-        T_hot_out_C=st_h_out.T_C,
+        T_hot_out_C=st_h_out_term.T_C,
         P_hot_in_kPa=op.hot.P_in_kPa,
-        P_hot_out_kPa=max(10.0, raw_p_h_out),
+        P_hot_out_kPa=p_h_out_nozzle,
         x_hot_in=st_h_in.quality,
-        x_hot_out=st_h_out.quality,
+        x_hot_out=st_h_out_term.quality,
         phase_hot_in=st_h_in.phase,
-        phase_hot_out=st_h_out.phase,
+        phase_hot_out=st_h_out_term.phase,
         m_dot_hot_kgs=m_h,
         vol_hot_m3h=kgs_to_unit(m_h, "m³/h", st_h_in.rho),
         vol_hot_Lmin=kgs_to_unit(m_h, "L/min", st_h_in.rho),
@@ -1934,13 +1973,13 @@ def solve_project(
         backend_hot=st_h_in.backend_used,
         zones_hot=_summarize_zones(True),
         T_cold_in_C=st_c_in.T_C,
-        T_cold_out_C=st_c_out.T_C,
+        T_cold_out_C=st_c_out_term.T_C,
         P_cold_in_kPa=op.cold.P_in_kPa,
-        P_cold_out_kPa=max(10.0, raw_p_c_out),
+        P_cold_out_kPa=p_c_out_nozzle,
         x_cold_in=st_c_in.quality,
-        x_cold_out=st_c_out.quality,
+        x_cold_out=st_c_out_term.quality,
         phase_cold_in=st_c_in.phase,
-        phase_cold_out=st_c_out.phase,
+        phase_cold_out=st_c_out_term.phase,
         m_dot_cold_kgs=m_c,
         vol_cold_m3h=kgs_to_unit(m_c, "m³/h", st_c_in.rho),
         vol_cold_Lmin=kgs_to_unit(m_c, "L/min", st_c_in.rho),
@@ -1990,4 +2029,12 @@ def solve_project(
         solver_method=solver_method,
         cell_residual_pct=cell_res_pct,
         property_domain_valid=prop_domain_ok,
+        h_hot_in_J_kg=st_h_in.h,
+        h_hot_out_J_kg=st_h_out_term.h,
+        h_cold_in_J_kg=st_c_in.h,
+        h_cold_out_J_kg=st_c_out_term.h,
+        T_hot_channel_out_C=st_h_out.T_C,
+        T_cold_channel_out_C=st_c_out.T_C,
+        P_hot_channel_out_kPa=st_h_out.P_kPa,
+        P_cold_channel_out_kPa=st_c_out.P_kPa,
     )

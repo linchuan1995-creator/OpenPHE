@@ -5,18 +5,20 @@ Supports:
   friction scaling factor ``calib_dp_scale`` (compatible with all single- & two-phase correlations).
 - Mode 2 ("power_law"): Fit custom single-phase power-law ``Nu = C * Re^m * Pr^n``,
   ``f_Darcy = K1 * Re^n1`` directly from test-bench data.
-- Batch CSV / Excel (.xlsx) import with flexible Chinese/English column matching
-  and multi-unit flow rate support.
+- Batch CSV / Excel (.xlsx) import with strict validation (no silent coercion of unknown
+  units or malformed numbers) and multi-unit flow rate support.
 """
 
 from __future__ import annotations
 
 import copy
 import csv
+import math
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Optional
 
+import numpy as np
 from openpyxl import load_workbook
 from scipy.optimize import least_squares
 
@@ -44,17 +46,30 @@ class CalibrationPoint:
 
 
 @dataclass
+class CalibrationImportReport:
+    """Structured outcome of batch CSV/Excel calibration import (P1-6)."""
+
+    points: list[CalibrationPoint] = field(default_factory=list)
+    skipped_rows: list[str] = field(default_factory=list)
+    error_rows: list[str] = field(default_factory=list)
+    total_rows: int = 0
+
+
+@dataclass
 class CalibrationPointComparison:
     label: str
     Q_meas_kW: float
     Q_pred_kW: float
-    Q_err_pct: float
+    Q_err_pct: float                 # NaN when Q was not measured
     dP_hot_meas_kPa: float
     dP_hot_pred_kPa: float
-    dP_hot_err_pct: float
+    dP_hot_err_pct: float            # NaN when hot dP was not measured
     dP_cold_meas_kPa: float
     dP_cold_pred_kPa: float
-    dP_cold_err_pct: float
+    dP_cold_err_pct: float           # NaN when cold dP was not measured
+    Q_measured: bool = True
+    dP_hot_measured: bool = False
+    dP_cold_measured: bool = False
 
 
 @dataclass
@@ -71,8 +86,11 @@ class CalibrationResult:
     custom_n1: float = -0.25
     base_corr_hot: str = ""
     base_corr_cold: str = ""
-    Q_mape_pct: float = 0.0
-    dP_mape_pct: float = 0.0
+    Q_mape_pct: float = float("nan")
+    dP_mape_pct: float = float("nan")
+    has_Q_obs: bool = False
+    has_dP_obs: bool = False
+    identifiable: bool = True
     comparisons: list[CalibrationPointComparison] = field(default_factory=list)
 
 
@@ -91,49 +109,84 @@ def export_calibration_template_csv(filepath: str | Path, hot_unit: str = "m³/h
     return out
 
 
-def _match_col(row: dict[str, str], aliases: tuple[str, ...]) -> str:
-    norm_map = {str(k).strip().lower().replace(" ", "").replace("（", "(").replace("）", ")"): v for k, v in row.items() if k is not None}
+def _match_col(row: dict[str, str], aliases: tuple[str, ...]) -> tuple[bool, str]:
+    """Return (column_present, stripped_text) distinguishing missing/blank cells from explicit text."""
+    norm_map = {
+        str(k).strip().lower().replace(" ", "").replace("（", "(").replace("）", ")"): v
+        for k, v in row.items()
+        if k is not None
+    }
+    matched_present = False
     for alias in aliases:
         a = alias.lower()
         for nk, val in norm_map.items():
             if a == nk or a in nk:
+                matched_present = True
                 if val is not None and str(val).strip() != "":
-                    return str(val).strip()
-    return ""
+                    return True, str(val).strip()
+    return matched_present, ""
 
 
 def _parse_float(val: str, default: float = 0.0) -> float:
     try:
-        return float(str(val).strip())
+        v = float(str(val).strip())
+        return v if math.isfinite(v) else default
     except (ValueError, TypeError):
         return default
 
 
-def _normalize_unit(raw: str, fallback: str) -> str:
-    s = raw.strip().replace("m3/h", "m³/h").replace("M3/H", "m³/h").replace("l/min", "L/min")
-    return s if s in FLOW_UNITS else fallback
+def _parse_strict_float(raw: str, field_name: str, *, required: bool, default: float = 0.0) -> float:
+    """Strictly parse a finite float; reject explicit malformed/non-finite strings instead of coercing (P1-6)."""
+    s = str(raw or "").strip()
+    if s == "":
+        if required:
+            raise ValueError(f"缺少必填项「{field_name}」")
+        return default
+    try:
+        v = float(s)
+    except (ValueError, TypeError) as exc:
+        raise ValueError(f"「{field_name}」数值非法: {s!r}") from exc
+    if not math.isfinite(v):
+        raise ValueError(f"「{field_name}」必须为有限实数: {s!r}")
+    return v
 
 
-def load_calibration_points_from_file(
+def _normalize_unit(raw: str, fallback: str, *, strict: bool = False) -> str:
+    """Normalize known flow-unit aliases; when strict=True, reject unknown non-blank units (P1-6)."""
+    s_raw = str(raw or "").strip()
+    if not s_raw:
+        return fallback
+    s = s_raw.replace("m3/h", "m³/h").replace("M3/H", "m³/h").replace("l/min", "L/min")
+    if s in FLOW_UNITS:
+        return s
+    if strict:
+        raise ValueError(f"不支持的流量单位 {s_raw!r}（仅支持: {', '.join(FLOW_UNITS)}）")
+    return fallback
+
+
+def load_calibration_points_with_report(
     filepath: str | Path,
     default_hot_unit: str = "kg/s",
     default_cold_unit: str = "kg/s",
-) -> list[CalibrationPoint]:
-    """Load batch experimental test points from CSV (UTF-8/GBK) or Excel (.xlsx)."""
+) -> CalibrationImportReport:
+    """Load batch experimental test points with row-level error tracking (no silent coercion, P1-6)."""
     fp = Path(filepath)
-    rows: list[dict[str, str]] = []
+    raw_records: list[tuple[int, dict[str, str]]] = []
 
     if fp.suffix.lower() in (".xlsx", ".xlsm"):
         wb = load_workbook(fp, data_only=True)
         ws = wb.active
         raw_rows = list(ws.iter_rows(values_only=True))
         if len(raw_rows) < 2:
-            return []
+            return CalibrationImportReport(total_rows=0)
         headers = [str(h).strip() if h is not None else "" for h in raw_rows[0]]
-        for r in raw_rows[1:]:
+        for excel_row_no, r in enumerate(raw_rows[1:], start=2):
             if not any(v is not None and str(v).strip() != "" for v in r):
                 continue
-            rows.append({headers[i]: ("" if r[i] is None else str(r[i])) for i in range(min(len(headers), len(r)))})
+            raw_records.append((
+                excel_row_no,
+                {headers[i]: ("" if r[i] is None else str(r[i])) for i in range(min(len(headers), len(r)))},
+            ))
     else:
         raw_bytes = fp.read_bytes()
         text = None
@@ -146,32 +199,141 @@ def load_calibration_points_from_file(
         if text is None:
             raise ValueError("无法识别 CSV 文件编码，请使用 UTF-8 或 GBK 保存")
         reader = csv.DictReader(text.splitlines())
-        for r in reader:
+        for csv_row_no, r in enumerate(reader, start=2):
             if any(v is not None and str(v).strip() != "" for v in r.values()):
-                rows.append({str(k): ("" if v is None else str(v)) for k, v in r.items() if k is not None})
+                raw_records.append((
+                    csv_row_no,
+                    {str(k): ("" if v is None else str(v)) for k, v in r.items() if k is not None},
+                ))
 
-    pts: list[CalibrationPoint] = []
-    for idx, row in enumerate(rows, start=1):
-        lbl = _match_col(row, ("测点", "label", "point", "id", "序号", "编号")) or f"P{idx}"
-        hf = _parse_float(_match_col(row, ("热侧流量", "hot_flow", "m_hot", "热流量")), 0.0)
-        cf = _parse_float(_match_col(row, ("冷侧流量", "cold_flow", "m_cold", "冷流量")), 0.0)
-        hu = _normalize_unit(_match_col(row, ("热侧单位", "hot_unit")), default_hot_unit)
-        cu = _normalize_unit(_match_col(row, ("冷侧单位", "cold_unit")), default_cold_unit)
-        th = _parse_float(_match_col(row, ("热侧进口温度", "热侧tin", "t_hot_in", "th_in", "热进温度")), 50.0)
-        tc = _parse_float(_match_col(row, ("冷侧进口温度", "冷侧tin", "t_cold_in", "tc_in", "冷进温度")), 15.0)
-        qm = _parse_float(_match_col(row, ("实测换热量", "实测q", "q_meas", "q_kw", "换热量")), 0.0)
-        dph = _parse_float(_match_col(row, ("实测热侧压降", "实测Δp热", "dp_hot", "热压降")), 0.0)
-        dpc = _parse_float(_match_col(row, ("实测冷侧压降", "实测Δp冷", "dp_cold", "冷压降")), 0.0)
-        notes = _match_col(row, ("备注", "notes", "remark"))
+    report = CalibrationImportReport(total_rows=len(raw_records))
+    for seq_idx, (line_no, row) in enumerate(raw_records, start=1):
+        _, lbl_raw = _match_col(row, ("测点", "label", "point", "id", "序号", "编号"))
+        lbl = lbl_raw or f"P{seq_idx}"
+        row_errs: list[str] = []
 
-        if hf <= 0 or cf <= 0:
+        _, hf_raw = _match_col(row, ("热侧流量", "hot_flow", "m_hot", "热流量"))
+        _, cf_raw = _match_col(row, ("冷侧流量", "cold_flow", "m_cold", "冷流量"))
+        _, hu_raw = _match_col(row, ("热侧单位", "hot_unit"))
+        _, cu_raw = _match_col(row, ("冷侧单位", "cold_unit"))
+        _, th_raw = _match_col(row, ("热侧进口温度", "热侧tin", "t_hot_in", "th_in", "热进温度"))
+        _, tc_raw = _match_col(row, ("冷侧进口温度", "冷侧tin", "t_cold_in", "tc_in", "冷进温度"))
+        _, qm_raw = _match_col(row, ("实测换热量", "实测q", "q_meas", "q_kw", "换热量"))
+        _, dph_raw = _match_col(row, ("实测热侧压降", "实测Δp热", "dp_hot", "热压降"))
+        _, dpc_raw = _match_col(row, ("实测冷侧压降", "实测Δp冷", "dp_cold", "冷压降"))
+        _, notes = _match_col(row, ("备注", "notes", "remark"))
+
+        try:
+            hf = _parse_strict_float(hf_raw, "热侧流量", required=True)
+            if hf <= 0.0:
+                row_errs.append(f"热侧流量必须 > 0（当前 {hf}）")
+        except ValueError as exc:
+            hf = 0.0
+            row_errs.append(str(exc))
+
+        try:
+            cf = _parse_strict_float(cf_raw, "冷侧流量", required=True)
+            if cf <= 0.0:
+                row_errs.append(f"冷侧流量必须 > 0（当前 {cf}）")
+        except ValueError as exc:
+            cf = 0.0
+            row_errs.append(str(exc))
+
+        try:
+            hu = _normalize_unit(hu_raw, default_hot_unit, strict=True)
+        except ValueError as exc:
+            hu = default_hot_unit
+            row_errs.append(f"热侧单位: {exc}")
+
+        try:
+            cu = _normalize_unit(cu_raw, default_cold_unit, strict=True)
+        except ValueError as exc:
+            cu = default_cold_unit
+            row_errs.append(f"冷侧单位: {exc}")
+
+        try:
+            th = _parse_strict_float(th_raw, "热侧进口温度", required=True)
+        except ValueError as exc:
+            th = 0.0
+            row_errs.append(str(exc))
+
+        try:
+            tc = _parse_strict_float(tc_raw, "冷侧进口温度", required=True)
+        except ValueError as exc:
+            tc = 0.0
+            row_errs.append(str(exc))
+
+        try:
+            qm = _parse_strict_float(qm_raw, "实测换热量", required=False, default=0.0)
+            if qm < 0.0:
+                row_errs.append(f"实测换热量不能为负（当前 {qm}）")
+        except ValueError as exc:
+            qm = 0.0
+            row_errs.append(str(exc))
+
+        try:
+            dph = _parse_strict_float(dph_raw, "实测热侧压降", required=False, default=0.0)
+            if dph < 0.0:
+                row_errs.append(f"实测热侧压降不能为负（当前 {dph}）")
+        except ValueError as exc:
+            dph = 0.0
+            row_errs.append(str(exc))
+
+        try:
+            dpc = _parse_strict_float(dpc_raw, "实测冷侧压降", required=False, default=0.0)
+            if dpc < 0.0:
+                row_errs.append(f"实测冷侧压降不能为负（当前 {dpc}）")
+        except ValueError as exc:
+            dpc = 0.0
+            row_errs.append(str(exc))
+
+        if not row_errs and not (qm > 0.0 or dph > 0.0 or dpc > 0.0):
+            row_errs.append("缺少有效实测目标（实测 Q、热侧 ΔP、冷侧 ΔP 至少需有一项 > 0）")
+
+        if row_errs:
+            report.error_rows.append(f"第 {line_no} 行 ({lbl}): " + "；".join(row_errs))
             continue
-        pts.append(CalibrationPoint(
-            label=lbl, hot_flow=hf, hot_unit=hu, cold_flow=cf, cold_unit=cu,
-            T_hot_in_C=th, T_cold_in_C=tc, Q_meas_kW=qm,
-            dP_hot_meas_kPa=dph, dP_cold_meas_kPa=dpc, notes=notes,
+
+        report.points.append(CalibrationPoint(
+            label=lbl,
+            hot_flow=hf,
+            hot_unit=hu,
+            cold_flow=cf,
+            cold_unit=cu,
+            T_hot_in_C=th,
+            T_cold_in_C=tc,
+            Q_meas_kW=qm,
+            dP_hot_meas_kPa=dph,
+            dP_cold_meas_kPa=dpc,
+            notes=notes,
         ))
-    return pts
+    return report
+
+
+def load_calibration_points_from_file(
+    filepath: str | Path,
+    default_hot_unit: str = "kg/s",
+    default_cold_unit: str = "kg/s",
+) -> list[CalibrationPoint]:
+    """Load batch experimental test points from CSV/Excel; raises ValueError on any malformed row (P1-6)."""
+    report = load_calibration_points_with_report(filepath, default_hot_unit, default_cold_unit)
+    if report.error_rows:
+        preview = "\n".join(report.error_rows[:8])
+        more = f"\n... 另有 {len(report.error_rows) - 8} 行错误" if len(report.error_rows) > 8 else ""
+        raise ValueError(f"标定数据文件存在 {len(report.error_rows)} 行格式或单位错误，已拒绝静默导入：\n{preview}{more}")
+    return report.points
+
+
+def _fmt_err_pct(val: float, measured: bool) -> str:
+    if not measured or not math.isfinite(val):
+        return "N/A"
+    return f"{val:+.2f}"
+
+
+def _fmt_mape_pct(val: float, has_obs: bool) -> str:
+    if not has_obs or not math.isfinite(val):
+        return "N/A"
+    return f"{val:.2f}%"
 
 
 def export_calibration_report_csv(cal: CalibrationResult, filepath: str | Path) -> Path:
@@ -187,11 +349,64 @@ def export_calibration_report_csv(cal: CalibrationResult, filepath: str | Path) 
         ])
         for c in cal.comparisons:
             w.writerow([
-                c.label, f"{c.Q_meas_kW:.3f}", f"{c.Q_pred_kW:.3f}", f"{c.Q_err_pct:+.2f}",
-                f"{c.dP_hot_meas_kPa:.3f}", f"{c.dP_hot_pred_kPa:.3f}", f"{c.dP_hot_err_pct:+.2f}",
-                f"{c.dP_cold_meas_kPa:.3f}", f"{c.dP_cold_pred_kPa:.3f}", f"{c.dP_cold_err_pct:+.2f}",
+                c.label,
+                f"{c.Q_meas_kW:.3f}" if c.Q_measured else "N/A",
+                f"{c.Q_pred_kW:.3f}",
+                _fmt_err_pct(c.Q_err_pct, c.Q_measured),
+                f"{c.dP_hot_meas_kPa:.3f}" if c.dP_hot_measured else "N/A",
+                f"{c.dP_hot_pred_kPa:.3f}",
+                _fmt_err_pct(c.dP_hot_err_pct, c.dP_hot_measured),
+                f"{c.dP_cold_meas_kPa:.3f}" if c.dP_cold_measured else "N/A",
+                f"{c.dP_cold_pred_kPa:.3f}",
+                _fmt_err_pct(c.dP_cold_err_pct, c.dP_cold_measured),
             ])
     return out
+
+
+def _validate_calibration_points(points: list[CalibrationPoint]) -> None:
+    """Validate finiteness, units, and physical bounds on all CalibrationPoint inputs."""
+    for idx, p in enumerate(points, start=1):
+        lbl = p.label or f"P{idx}"
+        for name, val in (
+            ("热侧流量", p.hot_flow),
+            ("冷侧流量", p.cold_flow),
+            ("热侧进口温度", p.T_hot_in_C),
+            ("冷侧进口温度", p.T_cold_in_C),
+            ("实测换热量", p.Q_meas_kW),
+            ("实测热侧压降", p.dP_hot_meas_kPa),
+            ("实测冷侧压降", p.dP_cold_meas_kPa),
+        ):
+            if not math.isfinite(float(val)):
+                raise ValueError(f"测点 {lbl} 的「{name}」不是有限实数: {val!r}")
+        if p.hot_flow <= 0.0 or p.cold_flow <= 0.0:
+            raise ValueError(f"测点 {lbl} 的冷热侧流量必须均大于 0")
+        if p.hot_unit not in FLOW_UNITS:
+            raise ValueError(f"测点 {lbl} 热侧单位不受支持: {p.hot_unit!r}")
+        if p.cold_unit not in FLOW_UNITS:
+            raise ValueError(f"测点 {lbl} 冷侧单位不受支持: {p.cold_unit!r}")
+        if p.Q_meas_kW < 0.0 or p.dP_hot_meas_kPa < 0.0 or p.dP_cold_meas_kPa < 0.0:
+            raise ValueError(f"测点 {lbl} 的实测 Q / ΔP 不能为负值")
+
+
+def _jacobian_rank_info(jac: np.ndarray, n_params: int) -> tuple[int, bool, float]:
+    """Compute column-normalized Jacobian rank & condition ratio for identifiability checks (P1-7)."""
+    arr = np.asarray(jac, dtype=float)
+    if arr.ndim != 2 or arr.shape[0] < n_params or arr.shape[1] != n_params:
+        return 0, False, float("inf")
+    if not np.all(np.isfinite(arr)):
+        return 0, False, float("inf")
+    col_norms = np.linalg.norm(arr, axis=0)
+    if np.any(col_norms <= 1e-12):
+        nonzero_cols = int(np.sum(col_norms > 1e-12))
+        return nonzero_cols, False, float("inf")
+    jac_norm = arr / col_norms
+    sv = np.linalg.svd(jac_norm, compute_uv=False)
+    if len(sv) < n_params or sv[0] <= 1e-12:
+        return len(sv), False, float("inf")
+    cond = float(sv[0] / max(sv[-1], 1e-30))
+    rank = int(np.sum(sv > max(1e-8, 1e-4 * sv[0])))
+    full_rank = (rank == n_params) and (sv[-1] / sv[0] >= 1e-4)
+    return rank, full_rank, cond
 
 
 def run_calibration(
@@ -201,14 +416,27 @@ def run_calibration(
     fit_mode: str = "scale",
     cancel_check: Optional[Callable[[], bool]] = None,
 ) -> CalibrationResult:
-    """Fit correlation parameters against experimental bench test points."""
+    """Fit correlation parameters against experimental bench test points with strict identifiability checks (P1-7)."""
     if not points:
-        return CalibrationResult(False, "请至少添加或导入 1 个实测标定点")
+        return CalibrationResult(False, "请至少添加或导入 1 个实测标定点", fit_mode=fit_mode, identifiable=False)
 
-    has_q = any(p.Q_meas_kW > 0 for p in points)
-    has_dp = any((p.dP_hot_meas_kPa > 0 or p.dP_cold_meas_kPa > 0) for p in points)
+    try:
+        _validate_calibration_points(points)
+    except ValueError as exc:
+        return CalibrationResult(False, str(exc), fit_mode=fit_mode, identifiable=False)
+
+    q_points = [p for p in points if p.Q_meas_kW > 0.0]
+    dp_points = [p for p in points if (p.dP_hot_meas_kPa > 0.0 or p.dP_cold_meas_kPa > 0.0)]
+    dp_obs_count = sum((1 if p.dP_hot_meas_kPa > 0.0 else 0) + (1 if p.dP_cold_meas_kPa > 0.0 else 0) for p in points)
+    has_q = len(q_points) > 0
+    has_dp = dp_obs_count > 0
     if not (has_q or has_dp):
-        return CalibrationResult(False, "实测点中缺少有效的换热量 Q 或压降 ΔP（均 ≤ 0），无法执行标定拟合")
+        return CalibrationResult(
+            False,
+            "实测点中缺少有效的换热量 Q 或压降 ΔP（均 ≤ 0），无法执行标定拟合",
+            fit_mode=fit_mode,
+            identifiable=False,
+        )
 
     eng = engine or PropertyEngine(
         mode=base_project.solver.property_backend,
@@ -216,38 +444,38 @@ def run_calibration(
     )
 
     if fit_mode == "power_law":
-        if len(points) < 2:
-            return CalibrationResult(
-                False,
-                "自定义幂律拟合 (C, m, K1, n1) 至少需要 2 组不同工况的实测点；单点数据请改用双倍率 (scale) 标定",
-                fit_mode="power_law",
-            )
-        def normalized_flow(point, side):
+        def _normalized_flow(point: CalibrationPoint, side: str) -> float:
             spec = getattr(base_project.operating, side)
             temperature = getattr(point, f"T_{side}_in_C")
             rho = eng.state_TP(spec.fluid_id, temperature, spec.P_in_kPa).rho
             return round(unit_to_kgs(getattr(point, side + "_flow"), getattr(point, side + "_unit"), rho), 8)
 
-        distinct_flows = {
-            (normalized_flow(p, "hot"), normalized_flow(p, "cold"))
-            for p in points
-        }
-        if len(distinct_flows) < 2:
-            return CalibrationResult(
-                False,
-                "幂律拟合要求至少 2 组不同流量的实测点才能独立辨识系数 C 与雷诺数指数 m（重复同一流量请改用双倍率 scale 标定）",
-                fit_mode="power_law",
-            )
+        # Count distinct flow conditions ONLY across points that actually observe the target metric (P1-7)
+        if has_q:
+            distinct_q_flows = {(_normalized_flow(p, "hot"), _normalized_flow(p, "cold")) for p in q_points}
+            if len(q_points) < 2 or len(distinct_q_flows) < 2:
+                return CalibrationResult(
+                    False,
+                    f"幂律传热拟合 (C, m) 欠定：仅检测到 {len(q_points)} 组有效 Q 观测（{len(distinct_q_flows)} 组不同流量），"
+                    f"至少需要 2 组不同流量的有效 Q 实测点（否则请改用双倍率 scale 标定）",
+                    fit_mode="power_law",
+                    has_Q_obs=has_q,
+                    has_dP_obs=has_dp,
+                    identifiable=False,
+                )
+        if has_dp:
+            distinct_dp_flows = {(_normalized_flow(p, "hot"), _normalized_flow(p, "cold")) for p in dp_points}
+            if dp_obs_count < 2 or len(distinct_dp_flows) < 2:
+                return CalibrationResult(
+                    False,
+                    f"幂律压降拟合 (K1, n1) 欠定：仅检测到 {dp_obs_count} 个有效 ΔP 观测（{len(distinct_dp_flows)} 组不同流量），"
+                    f"至少需要 2 组不同流量的有效 ΔP 实测点（否则请改用双倍率 scale 标定）",
+                    fit_mode="power_law",
+                    has_Q_obs=has_q,
+                    has_dP_obs=has_dp,
+                    identifiable=False,
+                )
 
-    def _jac_ill_conditioned(jac) -> bool:
-        try:
-            import numpy as np
-            sv = np.linalg.svd(jac, compute_uv=False)
-            return len(sv) >= 2 and (sv[0] <= 1e-12 or (sv[-1] / sv[0]) < 1e-4)
-        except Exception:
-            return False
-
-    if fit_mode == "power_law" and len(points) >= 2:
         def _eval_pl(pt: CalibrationPoint, C: float, m: float, K1: float, n1: float):
             if cancel_check is not None and cancel_check():
                 raise InterruptedError("标定计算已取消")
@@ -269,12 +497,39 @@ def run_calibration(
             proj.solver.n_segments = min(20, max(14, proj.solver.n_segments))
             return solve_project(proj, eng, cancel_check=cancel_check)
 
+        # Build parameter vector containing ONLY parameters constrained by actual measurements (P1-7)
+        x0: list[float] = []
+        lb: list[float] = []
+        ub: list[float] = []
+        if has_q:
+            x0.extend([float(base_project.solver.custom_C), float(base_project.solver.custom_m)])
+            lb.extend([0.05, 0.35])
+            ub.extend([2.50, 0.95])
+        if has_dp:
+            x0.extend([float(base_project.solver.custom_K1), float(base_project.solver.custom_n1)])
+            lb.extend([0.15, -0.85])
+            ub.extend([25.0, -0.02])
+        x0 = [min(max(v, lo + 1e-6), hi - 1e-6) for v, lo, hi in zip(x0, lb, ub)]
+
+        def _unpack_pl(params) -> tuple[float, float, float, float]:
+            idx = 0
+            if has_q:
+                c_v, m_v = float(params[idx]), float(params[idx + 1])
+                idx += 2
+            else:
+                c_v, m_v = float(base_project.solver.custom_C), float(base_project.solver.custom_m)
+            if has_dp:
+                k1_v, n1_v = float(params[idx]), float(params[idx + 1])
+            else:
+                k1_v, n1_v = float(base_project.solver.custom_K1), float(base_project.solver.custom_n1)
+            return c_v, m_v, k1_v, n1_v
+
         def res_pl(params):
-            C, m = float(params[0]), float(params[1])
-            K1 = float(params[2]) if has_dp else base_project.solver.custom_K1
-            n1 = float(params[3]) if has_dp else base_project.solver.custom_n1
+            C, m, K1, n1 = _unpack_pl(params)
             out: list[float] = []
             for pt in points:
+                if not (pt.Q_meas_kW > 0 or pt.dP_hot_meas_kPa > 0 or pt.dP_cold_meas_kPa > 0):
+                    continue
                 sim = _eval_pl(pt, C, m, K1, n1)
                 pen = 0.0 if (sim.converged and getattr(sim, "property_domain_valid", True)) else 2.0
                 if pt.Q_meas_kW > 0:
@@ -283,47 +538,51 @@ def run_calibration(
                     out.append((sim.dp_hot.hydraulic_kPa - pt.dP_hot_meas_kPa) / max(pt.dP_hot_meas_kPa, 0.5) + pen)
                 if pt.dP_cold_meas_kPa > 0:
                     out.append((sim.dp_cold.hydraulic_kPa - pt.dP_cold_meas_kPa) / max(pt.dP_cold_meas_kPa, 0.5) + pen)
-            return out or [0.0]
+            return out
 
-        if has_dp:
-            x0 = [base_project.solver.custom_C, base_project.solver.custom_m, base_project.solver.custom_K1, base_project.solver.custom_n1]
-            bounds = ([0.05, 0.35, 0.15, -0.85], [2.50, 0.95, 25.0, -0.02])
-        else:
-            x0 = [base_project.solver.custom_C, base_project.solver.custom_m]
-            bounds = ([0.05, 0.35], [2.50, 0.95])
-
-        opt = least_squares(res_pl, x0=x0, bounds=bounds, xtol=1e-3, ftol=1e-3, max_nfev=45)
-        C_fit, m_fit = float(opt.x[0]), float(opt.x[1])
-        K1_fit = float(opt.x[2]) if has_dp else base_project.solver.custom_K1
-        n1_fit = float(opt.x[3]) if has_dp else base_project.solver.custom_n1
+        opt = least_squares(res_pl, x0=x0, bounds=(lb, ub), xtol=1e-3, ftol=1e-3, max_nfev=45)
+        C_fit, m_fit, K1_fit, n1_fit = _unpack_pl(opt.x)
 
         sims = [_eval_pl(pt, C_fit, m_fit, K1_fit, n1_fit) for pt in points]
         comps, q_mape, dp_mape = _build_comparisons(points, sims)
         all_valid = all(s.converged and getattr(s, "property_domain_valid", True) for s in sims)
+        rank, full_rank, _ = _jacobian_rank_info(opt.jac, len(x0))
+
         notes: list[str] = []
-        if C_fit <= 0.055 or C_fit >= 2.45 or m_fit <= 0.36 or m_fit >= 0.94:
+        if has_q and (C_fit <= 0.055 or C_fit >= 2.45 or m_fit <= 0.36 or m_fit >= 0.94):
             notes.append("拟合参数触及搜索边界，建议补充宽流速范围测点")
-        if _jac_ill_conditioned(opt.jac):
-            notes.append("雅可比矩阵条件数较差，参数辨识度偏低")
+        if not full_rank:
+            notes.append(f"雅可比矩阵欠定/秩不足（rank={rank}/{len(x0)}），禁止固化标定")
         if not opt.success:
             notes.append(f"优化器未完全收敛: {opt.message}")
         if not all_valid:
             notes.append("部分终解工况未收敛或物性域越界，禁止发布标定")
-        ok = bool(opt.success) and all_valid
+        ok = bool(opt.success) and all_valid and full_rank
         note_str = f"（{'；'.join(notes)}）" if notes else ""
         msg = (
             f"幂律标定{'完成' if ok else '未通过检验'}：C={C_fit:.4f}, m={m_fit:.3f}, K1={K1_fit:.3f}, n1={n1_fit:.3f} "
-            f"（Q 平均绝对误差 {q_mape:.2f}%，ΔP 平均误差 {dp_mape:.2f}%）{note_str}"
+            f"（Q 平均绝对误差 {_fmt_mape_pct(q_mape, has_q)}，ΔP 平均误差 {_fmt_mape_pct(dp_mape, has_dp)}）{note_str}"
         )
         return CalibrationResult(
-            success=ok, message=msg, fit_mode="power_law",
-            calib_ht_scale=1.0, calib_dp_scale=1.0,
-            custom_C=C_fit, custom_m=m_fit, custom_n=base_project.solver.custom_n,
-            custom_K1=K1_fit, custom_n1=n1_fit,
-            Q_mape_pct=q_mape, dP_mape_pct=dp_mape, comparisons=comps,
+            success=ok,
+            message=msg,
+            fit_mode="power_law",
+            calib_ht_scale=1.0,
+            calib_dp_scale=1.0,
+            custom_C=C_fit,
+            custom_m=m_fit,
+            custom_n=base_project.solver.custom_n,
+            custom_K1=K1_fit,
+            custom_n1=n1_fit,
+            Q_mape_pct=q_mape,
+            dP_mape_pct=dp_mape,
+            has_Q_obs=has_q,
+            has_dP_obs=has_dp,
+            identifiable=full_rank,
+            comparisons=comps,
         )
 
-    # Default "scale" mode: fit global ht and dp multipliers
+    # Default "scale" mode: optimize ONLY parameters with actual observations (P1-7)
     def _eval_scale(pt: CalibrationPoint, ht_s: float, dp_s: float):
         if cancel_check is not None and cancel_check():
             raise InterruptedError("标定计算已取消")
@@ -339,11 +598,38 @@ def run_calibration(
         proj.solver.n_segments = min(22, max(16, proj.solver.n_segments))
         return solve_project(proj, eng, cancel_check=cancel_check)
 
+    x0_s: list[float] = []
+    lb_s: list[float] = []
+    ub_s: list[float] = []
+    if has_q:
+        x0_s.append(float(base_project.solver.calib_ht_scale))
+        lb_s.append(0.35)
+        ub_s.append(2.80)
+    if has_dp:
+        x0_s.append(float(base_project.solver.calib_dp_scale))
+        lb_s.append(0.30)
+        ub_s.append(3.00)
+    x0_s = [min(max(v, lo + 1e-6), hi - 1e-6) for v, lo, hi in zip(x0_s, lb_s, ub_s)]
+
+    def _unpack_scale(params) -> tuple[float, float]:
+        idx = 0
+        if has_q:
+            ht_v = float(params[idx])
+            idx += 1
+        else:
+            ht_v = float(base_project.solver.calib_ht_scale)
+        if has_dp:
+            dp_v = float(params[idx])
+        else:
+            dp_v = float(base_project.solver.calib_dp_scale)
+        return ht_v, dp_v
+
     def res_scale(params):
-        ht_s = float(params[0])
-        dp_s = float(params[1]) if has_dp else 1.0
+        ht_s, dp_s = _unpack_scale(params)
         out: list[float] = []
         for pt in points:
+            if not (pt.Q_meas_kW > 0 or pt.dP_hot_meas_kPa > 0 or pt.dP_cold_meas_kPa > 0):
+                continue
             sim = _eval_scale(pt, ht_s, dp_s)
             pen = 0.0 if (sim.converged and getattr(sim, "property_domain_valid", True)) else 2.0
             if pt.Q_meas_kW > 0:
@@ -352,20 +638,24 @@ def run_calibration(
                 out.append((sim.dp_hot.hydraulic_kPa - pt.dP_hot_meas_kPa) / max(pt.dP_hot_meas_kPa, 0.5) + pen)
             if pt.dP_cold_meas_kPa > 0:
                 out.append((sim.dp_cold.hydraulic_kPa - pt.dP_cold_meas_kPa) / max(pt.dP_cold_meas_kPa, 0.5) + pen)
-        return out or [0.0]
+        return out
 
-    x0 = [base_project.solver.calib_ht_scale, base_project.solver.calib_dp_scale] if has_dp else [base_project.solver.calib_ht_scale]
-    bounds = ([0.35, 0.30], [2.80, 3.00]) if has_dp else ([0.35], [2.80])
-
-    opt = least_squares(res_scale, x0=x0, bounds=bounds, xtol=1e-3, ftol=1e-3, max_nfev=35)
-    ht_fit = float(opt.x[0])
-    dp_fit = float(opt.x[1]) if has_dp else float(base_project.solver.calib_dp_scale)
+    opt = least_squares(res_scale, x0=x0_s, bounds=(lb_s, ub_s), xtol=1e-3, ftol=1e-3, max_nfev=35)
+    ht_fit, dp_fit = _unpack_scale(opt.x)
 
     sims = [_eval_scale(pt, ht_fit, dp_fit) for pt in points]
     comps, q_mape, dp_mape = _build_comparisons(points, sims)
     all_valid = all(s.converged and getattr(s, "property_domain_valid", True) for s in sims)
-    ok = bool(opt.success) and all_valid
+    rank, full_rank, _ = _jacobian_rank_info(opt.jac, len(x0_s))
+
+    ok = bool(opt.success) and all_valid and full_rank
     fail_notes: list[str] = []
+    if not has_q:
+        fail_notes.append("无有效 Q 观测，传热倍率保持原值未拟合")
+    if not has_dp:
+        fail_notes.append("无有效 ΔP 观测，压降倍率保持原值未拟合")
+    if not full_rank:
+        fail_notes.append(f"雅可比矩阵欠定/秩不足（rank={rank}/{len(x0_s)}），禁止固化标定")
     if not opt.success:
         fail_notes.append(f"优化器未收敛: {opt.message}")
     if not all_valid:
@@ -373,11 +663,14 @@ def run_calibration(
     note_str = f"（{'；'.join(fail_notes)}）" if fail_notes else ""
     msg = (
         f"双倍率标定{'完成' if ok else '未通过检验'}：传热修正 = {ht_fit:.4f}，压降修正 = {dp_fit:.4f} "
-        f"（Q 平均绝对误差 {q_mape:.2f}%，ΔP 平均误差 {dp_mape:.2f}%）{note_str}"
+        f"（Q 平均绝对误差 {_fmt_mape_pct(q_mape, has_q)}，ΔP 平均误差 {_fmt_mape_pct(dp_mape, has_dp)}）{note_str}"
     )
     return CalibrationResult(
-        success=ok, message=msg, fit_mode="scale",
-        calib_ht_scale=ht_fit, calib_dp_scale=dp_fit,
+        success=ok,
+        message=msg,
+        fit_mode="scale",
+        calib_ht_scale=ht_fit,
+        calib_dp_scale=dp_fit,
         custom_C=base_project.solver.custom_C,
         custom_m=base_project.solver.custom_m,
         custom_n=base_project.solver.custom_n,
@@ -385,7 +678,12 @@ def run_calibration(
         custom_n1=base_project.solver.custom_n1,
         base_corr_hot=base_project.solver.sp_corr_hot,
         base_corr_cold=base_project.solver.sp_corr_cold,
-        Q_mape_pct=q_mape, dP_mape_pct=dp_mape, comparisons=comps,
+        Q_mape_pct=q_mape,
+        dP_mape_pct=dp_mape,
+        has_Q_obs=has_q,
+        has_dP_obs=has_dp,
+        identifiable=full_rank,
+        comparisons=comps,
     )
 
 
@@ -394,21 +692,33 @@ def _build_comparisons(points: list[CalibrationPoint], sims: list) -> tuple[list
     q_errs: list[float] = []
     dp_errs: list[float] = []
     for pt, sim in zip(points, sims):
-        q_err = 100.0 * (sim.Q_total_kW - pt.Q_meas_kW) / max(pt.Q_meas_kW, 0.1) if pt.Q_meas_kW > 0 else 0.0
-        dph_err = 100.0 * (sim.dp_hot.hydraulic_kPa - pt.dP_hot_meas_kPa) / max(pt.dP_hot_meas_kPa, 0.1) if pt.dP_hot_meas_kPa > 0 else 0.0
-        dpc_err = 100.0 * (sim.dp_cold.hydraulic_kPa - pt.dP_cold_meas_kPa) / max(pt.dP_cold_meas_kPa, 0.1) if pt.dP_cold_meas_kPa > 0 else 0.0
-        if pt.Q_meas_kW > 0:
+        q_meas = pt.Q_meas_kW > 0.0
+        dph_meas = pt.dP_hot_meas_kPa > 0.0
+        dpc_meas = pt.dP_cold_meas_kPa > 0.0
+        q_err = 100.0 * (sim.Q_total_kW - pt.Q_meas_kW) / max(pt.Q_meas_kW, 0.1) if q_meas else float("nan")
+        dph_err = 100.0 * (sim.dp_hot.hydraulic_kPa - pt.dP_hot_meas_kPa) / max(pt.dP_hot_meas_kPa, 0.1) if dph_meas else float("nan")
+        dpc_err = 100.0 * (sim.dp_cold.hydraulic_kPa - pt.dP_cold_meas_kPa) / max(pt.dP_cold_meas_kPa, 0.1) if dpc_meas else float("nan")
+        if q_meas:
             q_errs.append(abs(q_err))
-        if pt.dP_hot_meas_kPa > 0:
+        if dph_meas:
             dp_errs.append(abs(dph_err))
-        if pt.dP_cold_meas_kPa > 0:
+        if dpc_meas:
             dp_errs.append(abs(dpc_err))
         comps.append(CalibrationPointComparison(
             label=pt.label,
-            Q_meas_kW=pt.Q_meas_kW, Q_pred_kW=sim.Q_total_kW, Q_err_pct=q_err,
-            dP_hot_meas_kPa=pt.dP_hot_meas_kPa, dP_hot_pred_kPa=sim.dp_hot.hydraulic_kPa, dP_hot_err_pct=dph_err,
-            dP_cold_meas_kPa=pt.dP_cold_meas_kPa, dP_cold_pred_kPa=sim.dp_cold.hydraulic_kPa, dP_cold_err_pct=dpc_err,
+            Q_meas_kW=pt.Q_meas_kW,
+            Q_pred_kW=sim.Q_total_kW,
+            Q_err_pct=q_err,
+            dP_hot_meas_kPa=pt.dP_hot_meas_kPa,
+            dP_hot_pred_kPa=sim.dp_hot.hydraulic_kPa,
+            dP_hot_err_pct=dph_err,
+            dP_cold_meas_kPa=pt.dP_cold_meas_kPa,
+            dP_cold_pred_kPa=sim.dp_cold.hydraulic_kPa,
+            dP_cold_err_pct=dpc_err,
+            Q_measured=q_meas,
+            dP_hot_measured=dph_meas,
+            dP_cold_measured=dpc_meas,
         ))
-    q_mape = sum(q_errs) / max(len(q_errs), 1) if q_errs else 0.0
-    dp_mape = sum(dp_errs) / max(len(dp_errs), 1) if dp_errs else 0.0
+    q_mape = sum(q_errs) / len(q_errs) if q_errs else float("nan")
+    dp_mape = sum(dp_errs) / len(dp_errs) if dp_errs else float("nan")
     return comps, q_mape, dp_mape

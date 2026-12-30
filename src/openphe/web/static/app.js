@@ -991,20 +991,23 @@ function bindEvents() {
   $('cad-front').onclick = () => viewer?.resetCamera('front');
   $('cad-side').onclick = () => viewer?.resetCamera('side');
 
-  // Auto-sync vertical cold_flow_dir when arrangement or hot_flow_dir changes (#09)
+  // Auto-sync vertical cold_flow_dir when arrangement, hot_flow_dir, or cold passes change (P1-2)
   const syncWebFlowDirs = () => {
     if (!$('a-orient') || !$('a-hdir') || !$('a-cdir') || !$('ps-arr')) return;
     if ($('a-orient').value === 'vertical') {
       const hDir = $('a-hdir').value === 'up' ? 'up' : 'down';
       const arr = $('ps-arr').value || 'counter';
-      $('a-cdir').value = arr === 'parallel' ? hDir : (hDir === 'down' ? 'up' : 'down');
+      const nc = Math.max(1, parseInt($('ps-nc')?.value || '1', 10));
+      const sH0 = hDir === 'up' ? 1 : -1;
+      const sC0 = arr === 'parallel' ? sH0 : (-sH0 * (((nc - 1) % 2 === 0) ? 1 : -1));
+      $('a-cdir').value = sC0 > 0 ? 'up' : 'down';
     }
     try {
       const proj = formToProject();
       viewer?.setData(proj, state.result, state.derived);
     } catch (_) {}
   };
-  ['ps-arr', 'a-hdir', 'a-orient', 'a-cdir'].forEach((id) => {
+  ['ps-arr', 'ps-nc', 'ps-nh', 'a-nozzle', 'a-hdir', 'a-orient', 'a-cdir'].forEach((id) => {
     if ($(id)) $(id).addEventListener('change', syncWebFlowDirs);
   });
 

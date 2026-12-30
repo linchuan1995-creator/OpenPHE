@@ -167,30 +167,40 @@ class _RefpropDriver:
                 # the currently loaded components, so SETFLUIDS must precede it.
                 components = "R1234ZEE;R227EA"
                 if components not in self._z_cache:
+                    self._active_fluid = ""
                     code = self.rp.SETFLUIDSdll(components)
                     if code > 0:
+                        self._active_fluid = ""
                         raise RuntimeError(f"R515B SETFLUIDS error {code}")
+                    xmol_res = self.rp.XMOLEdll([.911, .089])
+                    self._z_cache[components] = list(xmol_res.xmol[:2])
                     self._active_fluid = components
-                    self._z_cache[components] = list(self.rp.XMOLEdll([.911, .089]).xmol[:2])
                 return components, self._z_cache[components]
             if rp_name in self._z_cache:
                 return rp_name, self._z_cache[rp_name]
             z = [1.0]
             if rp_name.upper().endswith(".MIX"):
-                # Authoritative REFPROP 10 API for predefined .MIX files
-                rm = self.rp.SETMIXTUREdll(rp_name)
+                # Authoritative REFPROP 10 API for predefined .MIX files; clear active state before direct DLL call (P2-5)
+                self._active_fluid = ""
+                try:
+                    rm = self.rp.SETMIXTUREdll(rp_name)
+                except Exception:
+                    self._active_fluid = ""
+                    raise
                 if rm.ierr <= 0:
-                    self._active_fluid = rp_name
                     zs = [float(v) for v in rm.z if v > 0.0]
                     if len(zs) >= 2 and abs(sum(zs) - 1.0) < 0.02:
                         z = zs
+                        self._active_fluid = rp_name
                 if len(z) < 2:
+                    self._active_fluid = ""
                     # Fallback via SETFLUIDS / REFPROPdll empty call
                     r = self._call_rp(rp_name, "", "QMASS", 0.0, 0.0, [1.0])
                     zs = [float(v) for v in r.z if v > 0.0]
                     if len(zs) >= 2 and abs(sum(zs) - 1.0) < 0.02:
                         z = zs
                 if len(z) < 2:
+                    self._active_fluid = ""
                     raise RuntimeError(f"REFPROP 无法解析混合工质组成: {rp_name}")
             self._z_cache[rp_name] = z
             return rp_name, z
