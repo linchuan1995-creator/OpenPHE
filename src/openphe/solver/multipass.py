@@ -196,6 +196,9 @@ class MultiPassNetworkResult:
     iterations: int
     max_node_diff: float
     q_imbalance_rel: float
+    network_converged: bool = True
+    equiv_inversion_ok: bool = True
+    failure_reason: str = ""
 
 
 def solve_multipass_network_detailed(
@@ -229,15 +232,19 @@ def solve_multipass_network_detailed(
 
     if (nh == 1 and nc == 1) or not topo.blocks:
         eps = _cell_effectiveness(max(0.0, UA_total) / C_min, Cr_tot, topo.arrangement != "parallel")
+        ok_trivial = (nh == 1 and nc == 1)
         return MultiPassNetworkResult(
             F_mp=1.0,
             T_hot_nodes=[1.0, 1.0 - eps * C_min / Ch],
             T_cold_nodes=[0.0, eps * C_min / Cc],
             eps_net=eps,
-            converged=nh == nc == 1,
+            converged=ok_trivial,
             iterations=0,
             max_node_diff=0.0,
             q_imbalance_rel=0.0,
+            network_converged=ok_trivial,
+            equiv_inversion_ok=ok_trivial,
+            failure_reason="" if ok_trivial else "多流程拓扑无有效板片传热块",
         )
 
     tot_plates = sum(b.n_plates for b in topo.blocks)
@@ -251,6 +258,9 @@ def solve_multipass_network_detailed(
             iterations=0,
             max_node_diff=0.0,
             q_imbalance_rel=0.0,
+            network_converged=True,
+            equiv_inversion_ok=True,
+            failure_reason="",
         )
 
     # Pre-group blocks per hot pass and cold pass to compute parallel flow splits
@@ -332,6 +342,15 @@ def solve_multipass_network_detailed(
     q_imbalance_rel = abs(Q_h_net - Q_c_net) / max(abs(Q_net), 1e-9)
     eps_net = max(1e-8, min(0.999999, Q_net / max(C_min, 1e-9)))
 
+    node_converged = net_converged and (q_imbalance_rel < 1e-3)
+    equiv_inversion_ok = True
+    failure_reason = ""
+    if not node_converged:
+        failure_reason = (
+            f"多流程节点能量平衡未完全收敛（迭代 {iters} 次，最大节点差 {max_diff:.2e}，"
+            f"热平衡偏差 {q_imbalance_rel:.2e}）"
+        )
+
     is_ref_counter = (topo.arrangement != "parallel")
     if is_ref_counter:
         eps_cf = _cell_effectiveness(NTU_tot, Cr_tot, is_counter=True)
@@ -349,9 +368,17 @@ def solve_multipass_network_detailed(
         # Parallel-flow reference: eps_par(NTU_eq, Cr) = (1 - exp(-NTU_eq*(1+Cr))) / (1+Cr)
         eps_par_lim = 1.0 / (1.0 + Cr_tot)
         if eps_net >= eps_par_lim:
-            # Multi-pass network outperforms pure parallel-flow thermodynamic asymptote
+            # Multi-pass network outperforms pure parallel-flow thermodynamic asymptote.
+            # Keep network_converged separate from 1-D equivalent parallel inversion availability (F05),
+            # and keep overall converged=False so sizing continues to reject unsupported parallel multi-pass regimes.
             F_mp = 1.0
-            net_converged = False
+            equiv_inversion_ok = False
+            if node_converged:
+                failure_reason = (
+                    f"多流程网络节点已收敛（ε_net={eps_net:.4f}），但超出单程并流理论上限 "
+                    f"ε_par_max={eps_par_lim:.4f}，当前 1-D 等效单程并流反演无法表示该高 NTU 多流程布置，"
+                    f"已拒绝用于选型（建议改用逆流或减少串联流程）"
+                )
         else:
             ntu_eq = -math.log(max(1.0 - eps_net * (1.0 + Cr_tot), 1e-9)) / (1.0 + Cr_tot)
             F_mp = ntu_eq / NTU_tot
@@ -361,10 +388,13 @@ def solve_multipass_network_detailed(
         T_hot_nodes=Th_node,
         T_cold_nodes=Tc_node,
         eps_net=eps_net,
-        converged=net_converged and (q_imbalance_rel < 1e-3),
+        converged=node_converged and equiv_inversion_ok,
         iterations=iters,
         max_node_diff=max_diff,
         q_imbalance_rel=q_imbalance_rel,
+        network_converged=node_converged,
+        equiv_inversion_ok=equiv_inversion_ok,
+        failure_reason=failure_reason,
     )
 
 

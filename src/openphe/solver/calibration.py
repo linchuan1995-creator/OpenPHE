@@ -109,22 +109,94 @@ def export_calibration_template_csv(filepath: str | Path, hot_unit: str = "m³/h
     return out
 
 
-def _match_col(row: dict[str, str], aliases: tuple[str, ...]) -> tuple[bool, str]:
-    """Return (column_present, stripped_text) distinguishing missing/blank cells from explicit text."""
-    norm_map = {
-        str(k).strip().lower().replace(" ", "").replace("（", "(").replace("）", ")"): v
-        for k, v in row.items()
-        if k is not None
-    }
-    matched_present = False
-    for alias in aliases:
-        a = alias.lower()
-        for nk, val in norm_map.items():
-            if a == nk or a in nk:
-                matched_present = True
-                if val is not None and str(val).strip() != "":
-                    return True, str(val).strip()
-    return matched_present, ""
+_EXCLUDED_COL_TOKENS = (
+    "uncertainty", "uncert", "unc", "error", "err", "pred", "predicted",
+    "calc", "sim", "std", "stdev", "dev", "bias", "residual", "diff",
+    "偏差", "误差", "预测", "计算", "不确定", "标准差", "残差",
+)
+
+_Q_UNIT_SCALE = {"": 1.0, "kw": 1.0, "w": 1e-3, "mw": 1e3}
+_DP_UNIT_SCALE = {"": 1.0, "kpa": 1.0, "pa": 1e-3, "bar": 100.0, "mpa": 1000.0}
+_T_UNIT_OFFSET = {"": 0.0, "c": 0.0, "°c": 0.0, "degc": 0.0, "k": -273.15}
+
+
+def _norm_header(key: str) -> str:
+    return (
+        str(key or "")
+        .strip()
+        .lower()
+        .replace(" ", "")
+        .replace("（", "(")
+        .replace("）", ")")
+        .replace("℃", "c")
+        .replace("δ", "d")
+        .replace("Δ".lower(), "d")
+    )
+
+
+def _split_col_base_and_unit(norm_key: str, base_aliases: tuple[str, ...]) -> tuple[bool, str]:
+    """Match a normalized column name strictly against base_aliases with optional explicit unit suffix (F04)."""
+    if any(tok in norm_key for tok in _EXCLUDED_COL_TOKENS):
+        return False, ""
+
+    # 1. Exact match (no suffix)
+    if norm_key in base_aliases:
+        return True, ""
+
+    # 2. Trailing parenthesized unit: base(unit)
+    if norm_key.endswith(")") and "(" in norm_key:
+        idx = norm_key.rfind("(")
+        base_part = norm_key[:idx].rstrip("_")
+        unit_part = norm_key[idx + 1 : -1].strip()
+        if base_part in base_aliases:
+            return True, unit_part
+
+    # 3. Trailing underscore unit: base_unit (longest base alias first)
+    for alias in sorted(base_aliases, key=len, reverse=True):
+        if norm_key.startswith(alias + "_"):
+            suffix = norm_key[len(alias) + 1 :].strip()
+            if suffix:
+                return True, suffix
+    return False, ""
+
+
+def _extract_field(
+    row: dict[str, str],
+    base_aliases: tuple[str, ...],
+    unit_map: Optional[dict[str, float]] = None,
+    *,
+    field_label: str = "",
+) -> tuple[bool, str, float]:
+    """Find a unique non-ambiguous matching column and return (found, raw_val, scale_or_offset) (F04)."""
+    matches: list[tuple[str, str, str]] = []
+    for raw_k, raw_v in row.items():
+        if raw_k is None:
+            continue
+        nk = _norm_header(raw_k)
+        ok, unit_tok = _split_col_base_and_unit(nk, base_aliases)
+        if ok:
+            val_s = "" if raw_v is None else str(raw_v).strip()
+            matches.append((str(raw_k), unit_tok, val_s))
+
+    non_empty = [m for m in matches if m[2] != ""]
+    if len(non_empty) > 1:
+        cols = ", ".join(m[0] for m in non_empty)
+        raise ValueError(f"「{field_label}」存在多个冲突列 ({cols})，请移除重复列后重试")
+    if not non_empty:
+        return False, "", 1.0 if unit_map is not _T_UNIT_OFFSET else 0.0
+
+    col_name, unit_tok, val_s = non_empty[0]
+    if unit_map is None:
+        if unit_tok:
+            raise ValueError(f"列 {col_name!r} 含有无法识别的后缀 {unit_tok!r}")
+        return True, val_s, 1.0
+
+    # Strip optional leading/trailing degree symbol variations
+    u_norm = unit_tok.strip().lower()
+    if u_norm not in unit_map:
+        allowed = ", ".join(k for k in unit_map if k)
+        raise ValueError(f"列 {col_name!r} 的单位后缀 {unit_tok!r} 不受支持（支持: {allowed}）")
+    return True, val_s, unit_map[u_norm]
 
 
 def _parse_float(val: str, default: float = 0.0) -> float:
@@ -169,7 +241,7 @@ def load_calibration_points_with_report(
     default_hot_unit: str = "kg/s",
     default_cold_unit: str = "kg/s",
 ) -> CalibrationImportReport:
-    """Load batch experimental test points with row-level error tracking (no silent coercion, P1-6)."""
+    """Load batch experimental test points with strict header matching, unit conversion, and row-level errors (P1-6, F04)."""
     fp = Path(filepath)
     raw_records: list[tuple[int, dict[str, str]]] = []
 
@@ -208,22 +280,16 @@ def load_calibration_points_with_report(
 
     report = CalibrationImportReport(total_rows=len(raw_records))
     for seq_idx, (line_no, row) in enumerate(raw_records, start=1):
-        _, lbl_raw = _match_col(row, ("测点", "label", "point", "id", "序号", "编号"))
-        lbl = lbl_raw or f"P{seq_idx}"
         row_errs: list[str] = []
-
-        _, hf_raw = _match_col(row, ("热侧流量", "hot_flow", "m_hot", "热流量"))
-        _, cf_raw = _match_col(row, ("冷侧流量", "cold_flow", "m_cold", "冷流量"))
-        _, hu_raw = _match_col(row, ("热侧单位", "hot_unit"))
-        _, cu_raw = _match_col(row, ("冷侧单位", "cold_unit"))
-        _, th_raw = _match_col(row, ("热侧进口温度", "热侧tin", "t_hot_in", "th_in", "热进温度"))
-        _, tc_raw = _match_col(row, ("冷侧进口温度", "冷侧tin", "t_cold_in", "tc_in", "冷进温度"))
-        _, qm_raw = _match_col(row, ("实测换热量", "实测q", "q_meas", "q_kw", "换热量"))
-        _, dph_raw = _match_col(row, ("实测热侧压降", "实测Δp热", "dp_hot", "热压降"))
-        _, dpc_raw = _match_col(row, ("实测冷侧压降", "实测Δp冷", "dp_cold", "冷压降"))
-        _, notes = _match_col(row, ("备注", "notes", "remark"))
+        try:
+            _, lbl_raw, _ = _extract_field(row, ("测点", "label", "point", "id", "序号", "编号"), field_label="测点")
+        except ValueError as exc:
+            lbl_raw = ""
+            row_errs.append(str(exc))
+        lbl = lbl_raw or f"P{seq_idx}"
 
         try:
+            _, hf_raw, _ = _extract_field(row, ("热侧流量", "hot_flow", "m_hot", "热流量"), field_label="热侧流量")
             hf = _parse_strict_float(hf_raw, "热侧流量", required=True)
             if hf <= 0.0:
                 row_errs.append(f"热侧流量必须 > 0（当前 {hf}）")
@@ -232,6 +298,7 @@ def load_calibration_points_with_report(
             row_errs.append(str(exc))
 
         try:
+            _, cf_raw, _ = _extract_field(row, ("冷侧流量", "cold_flow", "m_cold", "冷流量"), field_label="冷侧流量")
             cf = _parse_strict_float(cf_raw, "冷侧流量", required=True)
             if cf <= 0.0:
                 row_errs.append(f"冷侧流量必须 > 0（当前 {cf}）")
@@ -240,31 +307,51 @@ def load_calibration_points_with_report(
             row_errs.append(str(exc))
 
         try:
+            _, hu_raw, _ = _extract_field(row, ("热侧单位", "hot_unit"), field_label="热侧单位")
             hu = _normalize_unit(hu_raw, default_hot_unit, strict=True)
         except ValueError as exc:
             hu = default_hot_unit
             row_errs.append(f"热侧单位: {exc}")
 
         try:
+            _, cu_raw, _ = _extract_field(row, ("冷侧单位", "cold_unit"), field_label="冷侧单位")
             cu = _normalize_unit(cu_raw, default_cold_unit, strict=True)
         except ValueError as exc:
             cu = default_cold_unit
             row_errs.append(f"冷侧单位: {exc}")
 
         try:
-            th = _parse_strict_float(th_raw, "热侧进口温度", required=True)
+            _, th_raw, th_off = _extract_field(
+                row,
+                ("热侧进口温度", "热侧tin", "t_hot_in", "th_in", "热进温度"),
+                _T_UNIT_OFFSET,
+                field_label="热侧进口温度",
+            )
+            th = _parse_strict_float(th_raw, "热侧进口温度", required=True) + th_off
         except ValueError as exc:
             th = 0.0
             row_errs.append(str(exc))
 
         try:
-            tc = _parse_strict_float(tc_raw, "冷侧进口温度", required=True)
+            _, tc_raw, tc_off = _extract_field(
+                row,
+                ("冷侧进口温度", "冷侧tin", "t_cold_in", "tc_in", "冷进温度"),
+                _T_UNIT_OFFSET,
+                field_label="冷侧进口温度",
+            )
+            tc = _parse_strict_float(tc_raw, "冷侧进口温度", required=True) + tc_off
         except ValueError as exc:
             tc = 0.0
             row_errs.append(str(exc))
 
         try:
-            qm = _parse_strict_float(qm_raw, "实测换热量", required=False, default=0.0)
+            _, qm_raw, q_scale = _extract_field(
+                row,
+                ("实测换热量", "实测q", "q_meas", "q", "换热量"),
+                _Q_UNIT_SCALE,
+                field_label="实测换热量",
+            )
+            qm = _parse_strict_float(qm_raw, "实测换热量", required=False, default=0.0) * q_scale
             if qm < 0.0:
                 row_errs.append(f"实测换热量不能为负（当前 {qm}）")
         except ValueError as exc:
@@ -272,7 +359,13 @@ def load_calibration_points_with_report(
             row_errs.append(str(exc))
 
         try:
-            dph = _parse_strict_float(dph_raw, "实测热侧压降", required=False, default=0.0)
+            _, dph_raw, dph_scale = _extract_field(
+                row,
+                ("实测热侧压降", "实测dp热", "实测dp_热", "dp_hot", "dp_hot_meas", "热压降", "热侧压降"),
+                _DP_UNIT_SCALE,
+                field_label="实测热侧压降",
+            )
+            dph = _parse_strict_float(dph_raw, "实测热侧压降", required=False, default=0.0) * dph_scale
             if dph < 0.0:
                 row_errs.append(f"实测热侧压降不能为负（当前 {dph}）")
         except ValueError as exc:
@@ -280,12 +373,23 @@ def load_calibration_points_with_report(
             row_errs.append(str(exc))
 
         try:
-            dpc = _parse_strict_float(dpc_raw, "实测冷侧压降", required=False, default=0.0)
+            _, dpc_raw, dpc_scale = _extract_field(
+                row,
+                ("实测冷侧压降", "实测dp冷", "实测dp_冷", "dp_cold", "dp_cold_meas", "冷压降", "冷侧压降"),
+                _DP_UNIT_SCALE,
+                field_label="实测冷侧压降",
+            )
+            dpc = _parse_strict_float(dpc_raw, "实测冷侧压降", required=False, default=0.0) * dpc_scale
             if dpc < 0.0:
                 row_errs.append(f"实测冷侧压降不能为负（当前 {dpc}）")
         except ValueError as exc:
             dpc = 0.0
             row_errs.append(str(exc))
+
+        try:
+            _, notes, _ = _extract_field(row, ("备注", "notes", "remark"), field_label="备注")
+        except ValueError:
+            notes = ""
 
         if not row_errs and not (qm > 0.0 or dph > 0.0 or dpc > 0.0):
             row_errs.append("缺少有效实测目标（实测 Q、热侧 ΔP、冷侧 ΔP 至少需有一项 > 0）")

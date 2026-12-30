@@ -12,7 +12,7 @@
     <div class="brand">
       <div class="brand-logo">PHE</div>
       <div>
-        <div class="brand-title">OpenPHE Web Studio <span id="app-version" class="badge badge-teal">v0.1.6</span></div>
+        <div class="brand-title">OpenPHE Web Studio <span id="app-version" class="badge badge-teal">v0.1.7</span></div>
         <div class="brand-sub" id="backend-status">正在连接本地计算引擎...</div>
       </div>
     </div>
@@ -606,7 +606,7 @@
         <div class="tab-pane" id="tab-sweep">
           <div class="card">
             <div class="card-title"><span>单参数敏感性扫描</span></div>
-            <div class="form-grid" style="grid-template-columns:1.4fr 1fr 1fr 1fr auto;align-items:end">
+            <div class="form-grid" style="grid-template-columns:1.3fr 0.9fr 0.9fr 0.7fr 1.1fr auto;align-items:end">
               <div class="field">
                 <label>扫描变量</label>
                 <select id="sw-var">
@@ -621,12 +621,19 @@
               <div class="field"><label>起始值</label><input type="number" id="sw-start" value="20" /></div>
               <div class="field"><label>终止值</label><input type="number" id="sw-end" value="80" /></div>
               <div class="field"><label>点数</label><input type="number" min="2" max="20" id="sw-pts" value="7" /></div>
+              <div class="field">
+                <label>网格模式</label>
+                <select id="sw-mesh">
+                  <option value="design">设计网格 (按当前分段)</option>
+                  <option value="fast">快速预览 (≤24段)</option>
+                </select>
+              </div>
               <button class="btn btn-primary" id="btn-run-sweep">运行扫描</button>
             </div>
             <div class="canvas-wrap" style="height:240px;margin-top:10px"><canvas id="chart-sweep"></canvas></div>
             <div class="table-wrap" style="margin-top:10px">
               <table>
-                <thead><tr><th id="sw-col-x">扫描值</th><th>Q (kW)</th><th>U (W/m²K)</th><th>T_h_out</th><th>T_c_out</th><th>ΔP热 (kPa)</th><th>ΔP冷 (kPa)</th><th>收敛状态</th></tr></thead>
+                <thead><tr><th id="sw-col-x">扫描值</th><th>Q (kW)</th><th>U (W/m²K)</th><th>T_h_out</th><th>T_c_out</th><th>ΔP热 (kPa)</th><th>ΔP冷 (kPa)</th><th>工程状态</th></tr></thead>
                 <tbody id="sweep-tbody"></tbody>
               </table>
             </div>
@@ -646,7 +653,7 @@
             </div>
             <div class="table-wrap">
               <table>
-                <thead><tr><th>负荷</th><th>Q (kW)</th><th>U</th><th>T_h_out</th><th>T_c_out</th><th>ΔP热</th><th>ΔP冷</th><th>最低壁温</th><th>防冻裕度</th><th>冷侧充注</th><th>收敛</th></tr></thead>
+                <thead><tr><th>负荷</th><th>Q (kW)</th><th>U</th><th>T_h_out</th><th>T_c_out</th><th>ΔP热</th><th>ΔP冷</th><th>最低壁温</th><th>防冻裕度</th><th>冷侧充注</th><th>工程状态</th></tr></thead>
                 <tbody id="pl-tbody"></tbody>
               </table>
             </div>
@@ -690,6 +697,6 @@
   <div id="chart-tooltip" class="chart-tooltip"></div>
   <div id="toast" class="toast"></div>
 
-  <script type="module" src="/static/app.js?v=0.1.4rc1"></script>
+  <script type="module" src="/static/app.js?v=0.1.7"></script>
 </body>
 </html>

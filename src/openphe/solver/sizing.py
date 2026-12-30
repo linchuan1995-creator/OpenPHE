@@ -92,6 +92,30 @@ def _validate_sizing_request(req: SizingRequest) -> None:
                 raise ValueError(f"{label}必须为有限正数")
 
 
+def _check_not_saturation_boundary(
+    eng: PropertyEngine,
+    fluid_id: str,
+    T_C: float,
+    P_kPa: float,
+    tol_K: float = 2e-4,
+) -> None:
+    """Reject target outlet temperatures on/inside the saturation dome before state_TP nudging can mask it (F03)."""
+    if eng.is_incompressible(fluid_id):
+        return
+    try:
+        sat = eng.saturation_P(fluid_id, P_kPa)
+    except Exception:
+        return
+    t_lo = min(sat.T_bub_C, sat.T_dew_C) - tol_K
+    t_hi = max(sat.T_bub_C, sat.T_dew_C) + tol_K
+    if t_lo <= float(T_C) <= t_hi:
+        raise ValueError(
+            f"目标出口温度 {T_C:.4f}°C 落在 {fluid_id} 于 {P_kPa:.2f} kPa 下的饱和/两相边界"
+            f" [{sat.T_bub_C:.4f}, {sat.T_dew_C:.4f}]°C，仅靠 (T, P) 无法唯一确定干度与目标焓，"
+            f"请改用「按目标换热量 Q_kW」或指定明确过冷/过热目标"
+        )
+
+
 def resolve_target_Q_kW(project: PHEProject, req: SizingRequest, eng: PropertyEngine) -> float:
     """Convert Q_target or target single-phase outlet temperature into exact target heat duty (kW)."""
     _validate_sizing_request(req)
@@ -103,6 +127,7 @@ def resolve_target_Q_kW(project: PHEProject, req: SizingRequest, eng: PropertyEn
     if req.target_mode == "T_hot_out":
         st_in = _resolve_inlet_state(op.hot, eng)
         m_h = max(1e-5, unit_to_kgs(op.hot.flow_value, op.hot.flow_unit, st_in.rho))
+        _check_not_saturation_boundary(eng, op.hot.fluid_id, tval, op.hot.P_in_kPa)
         st_out = eng.state_TP(op.hot.fluid_id, tval, op.hot.P_in_kPa)
         if st_out.phase == "two_phase":
             raise ValueError("热侧目标出口温度落在两相区（T-P 无法唯一确定焓值），请改用「按目标换热量 Q_kW」模式进行选型")
@@ -114,6 +139,7 @@ def resolve_target_Q_kW(project: PHEProject, req: SizingRequest, eng: PropertyEn
     if req.target_mode == "T_cold_out":
         st_in = _resolve_inlet_state(op.cold, eng)
         m_c = max(1e-5, unit_to_kgs(op.cold.flow_value, op.cold.flow_unit, st_in.rho))
+        _check_not_saturation_boundary(eng, op.cold.fluid_id, tval, op.cold.P_in_kPa)
         st_out = eng.state_TP(op.cold.fluid_id, tval, op.cold.P_in_kPa)
         if st_out.phase == "two_phase":
             raise ValueError("冷侧目标出口温度落在两相区（T-P 无法唯一确定焓值），请改用「按目标换热量 Q_kW」模式进行选型")
@@ -189,28 +215,17 @@ def size_single_plate(
     # Build discrete candidate N grid strictly respecting step (do not append off-grid n_hi)
     n_grid = list(range(n_lo, n_hi + 1, step))
 
-    cache_fast: dict[int, SimulationResult] = {}
-    cache_full: dict[int, SimulationResult] = {}
+    cache_by_nseg: dict[tuple[int, int], SimulationResult] = {}
 
     def _eval_n(n_val: int, fast: bool = True, nseg_override: int | None = None) -> SimulationResult:
-        if nseg_override is not None:
+        nseg_eff = int(nseg_override) if nseg_override is not None else (min(22, orig_nseg) if fast else orig_nseg)
+        key = (int(n_val), nseg_eff)
+        if key not in cache_by_nseg:
             p = copy.deepcopy(proj)
             p.assembly.n_total = n_val
-            p.solver.n_segments = nseg_override
-            return solve_project(p, eng, cancel_check=cancel_check)
-        if fast:
-            if n_val not in cache_fast:
-                p = copy.deepcopy(proj)
-                p.assembly.n_total = n_val
-                p.solver.n_segments = min(22, orig_nseg)
-                cache_fast[n_val] = solve_project(p, eng, cancel_check=cancel_check)
-            return cache_fast[n_val]
-        if n_val not in cache_full:
-            p = copy.deepcopy(proj)
-            p.assembly.n_total = n_val
-            p.solver.n_segments = orig_nseg
-            cache_full[n_val] = solve_project(p, eng, cancel_check=cancel_check)
-        return cache_full[n_val]
+            p.solver.n_segments = nseg_eff
+            cache_by_nseg[key] = solve_project(p, eng, cancel_check=cancel_check)
+        return cache_by_nseg[key]
 
     def _dp_passes_final(res: SimulationResult) -> bool:
         return (not req.enforce_dp_limit) or (
@@ -226,13 +241,14 @@ def size_single_plate(
         return True
 
     def _thermal_duty_ok(res: SimulationResult) -> tuple[bool, bool, float, float, bool]:
-        """Return (meets_req, meets_target, q_tgt_eff_kW, q_act_eff_kW, target_flash_ok) using outlet-boundary enthalpy (P1-3, P2-3)."""
+        """Return (meets_req, meets_target, q_tgt_eff_kW, q_act_eff_kW, target_flash_ok) using outlet-boundary enthalpy (P1-3, P2-3, F03)."""
         if req.target_mode == "Q_kW":
             return (res.Q_total_kW >= Q_req), (res.Q_total_kW >= Q_target), Q_target, res.Q_total_kW, True
         t_ok = _temperature_ok(res)
         if req.target_mode == "T_hot_out":
             p_out_local = max(10.0, float(res.P_hot_out_kPa or (res.P_hot_in_kPa - res.dp_hot.total_kPa)))
             try:
+                _check_not_saturation_boundary(eng, proj.operating.hot.fluid_id, float(req.target_value), p_out_local)
                 st_tgt = eng.state_TP(proj.operating.hot.fluid_id, float(req.target_value), p_out_local)
             except Exception:
                 return False, False, Q_target, res.Q_total_kW, False
@@ -257,6 +273,7 @@ def size_single_plate(
         if req.target_mode == "T_cold_out":
             p_out_local = max(10.0, float(res.P_cold_out_kPa or (res.P_cold_in_kPa - res.dp_cold.total_kPa)))
             try:
+                _check_not_saturation_boundary(eng, proj.operating.cold.fluid_id, float(req.target_value), p_out_local)
                 st_tgt = eng.state_TP(proj.operating.cold.fluid_id, float(req.target_value), p_out_local)
             except Exception:
                 return False, False, Q_target, res.Q_total_kW, False
@@ -290,8 +307,35 @@ def size_single_plate(
             and _temperature_ok(res) and _dp_passes_final(res)
         )
 
+    def _needs_high_dp_mesh_check(res: SimulationResult) -> bool:
+        """Trigger bidirectional mesh check on high dP/P (>= 10%) for BOTH feasible AND borderline failing cases (F02)."""
+        cur_nseg = max(len(res.segments) if res.segments else orig_nseg, orig_nseg)
+        if cur_nseg >= 120:
+            return False
+        dp_ratio = max(
+            abs(res.dp_hot.total_kPa) / max(res.P_hot_in_kPa, 1.0),
+            abs(res.dp_cold.total_kPa) / max(res.P_cold_in_kPa, 1.0),
+        )
+        if dp_ratio < 0.10:
+            return False
+        if not (res.design_limits_ok and bool(res.converged) and bool(getattr(res, "property_domain_valid", True))):
+            return False
+        if _is_final_feasible(res):
+            return True
+        # Borderline failure check: if within 10% of Q/T/dP thresholds, refine before concluding infeasible (F02)
+        _, _, q_tgt_eff, q_act_eff, flash_ok = _thermal_duty_ok(res)
+        if not flash_ok:
+            return False
+        q_req_eff = q_tgt_eff * (1.0 + margin_frac)
+        q_near = q_act_eff >= 0.90 * q_req_eff
+        dp_near = (not req.enforce_dp_limit) or (
+            res.dp_hot.hydraulic_kPa <= 1.10 * req.dp_hot_max_kPa
+            and res.dp_cold.hydraulic_kPa <= 1.10 * req.dp_cold_max_kPa
+        )
+        return q_near and dp_near
+
     def _verify_high_dp_mesh(n_val: int, res: SimulationResult) -> tuple[SimulationResult, int, str]:
-        """Adaptive slack-aware mesh check on high dP/P (>= 10%) avoiding arbitrary 48-seg cutoff flips (P1-4, P1-5)."""
+        """Adaptive slack-aware bidirectional mesh check on high dP/P (>= 10%) (P1-4, P1-5, F02)."""
         cur_nseg = max(len(res.segments) if res.segments else orig_nseg, orig_nseg)
         dp_ratio = max(
             abs(res.dp_hot.total_kPa) / max(res.P_hot_in_kPa, 1.0),
@@ -337,7 +381,7 @@ def size_single_plate(
                 if dq_rel > q_slack_rel or ddp_rel > dp_slack_rel:
                     mesh_warn = (
                         f"临界网格敏感告警：高相对压降 (ΔP/P={dp_ratio*100:.1f}%) 加密至 {cur_nseg} 段后，"
-                        f"末步变化 ΔQ={dq_rel*100:.2f}% 仍接近余量 {q_slack_rel*100:.2f}%，建议人工复核"
+                        f"末步变化 ΔQ={dq_rel*100:.2f}%/Δ(ΔP)={ddp_rel*100:.2f}% 仍接近余量，建议人工复核"
                     )
                 else:
                     mesh_warn = f"高相对压降 (ΔP/P={dp_ratio*100:.1f}%) 已自动加密复核 ({orig_nseg}→{cur_nseg} 段)"
@@ -345,6 +389,11 @@ def size_single_plate(
         if mesh_warn and mesh_warn not in cur_res.warnings:
             cur_res.warnings.append(mesh_warn)
         return cur_res, cur_nseg, mesh_warn
+
+    def _finalize_n(n_val: int, res: SimulationResult) -> tuple[SimulationResult, int, str]:
+        if _needs_high_dp_mesh_check(res):
+            return _verify_high_dp_mesh(n_val, res)
+        return res, (len(res.segments) if res.segments else orig_nseg), ""
 
     def _build_cand(
         n_val: int,
@@ -367,7 +416,7 @@ def size_single_plate(
         if feasible:
             status = "满足设计"
         elif not flash_ok:
-            status = "出口目标落在两相或闪蒸失败"
+            status = "出口目标落在饱和/两相区或闪蒸失败"
         elif not res.design_limits_ok:
             status = "设计压力、温度或流程不符合要求"
         elif not conv_ok:
@@ -409,11 +458,7 @@ def size_single_plate(
     if req.strict_minimum or len(n_grid) <= 8:
         last_cand: Optional[SizingCandidate] = None
         for n in n_grid:
-            res_n = _eval_n(n, fast=False)
-            nseg_used = len(res_n.segments) if res_n.segments else orig_nseg
-            m_warn = ""
-            if _is_final_feasible(res_n):
-                res_n, nseg_used, m_warn = _verify_high_dp_mesh(n, res_n)
+            res_n, nseg_used, m_warn = _finalize_n(n, _eval_n(n, fast=False))
             cand = _build_cand(n, res_n, actual_nseg=nseg_used, mesh_warning=m_warn)
             last_cand = cand
             if cand.feasible:
@@ -425,41 +470,36 @@ def size_single_plate(
     r_max_fast = _eval_n(n_grid[-1], fast=True)
     q_max_fast_ok, _, _, _, _ = _thermal_duty_ok(r_max_fast)
     if (not q_max_fast_ok) or (not r_max_fast.converged):
-        r_max_full = _eval_n(n_grid[-1], fast=False)
+        r_max_full, nseg_max, warn_max = _finalize_n(n_grid[-1], _eval_n(n_grid[-1], fast=False))
         if _is_final_feasible(r_max_full):
             idx_opt = len(n_grid) - 1
-            r_final = r_max_full
+            r_final, nseg_used, m_warn = r_max_full, nseg_max, warn_max
             while idx_opt > 0:
-                r_prev = _eval_n(n_grid[idx_opt - 1], fast=False)
+                r_prev, nseg_p, warn_p = _finalize_n(n_grid[idx_opt - 1], _eval_n(n_grid[idx_opt - 1], fast=False))
                 if _is_final_feasible(r_prev):
                     idx_opt -= 1
-                    r_final = r_prev
+                    r_final, nseg_used, m_warn = r_prev, nseg_p, warn_p
                 else:
                     break
-            r_final, nseg_used, m_warn = _verify_high_dp_mesh(n_grid[idx_opt], r_final)
             return _build_cand(n_grid[idx_opt], r_final, actual_nseg=nseg_used, mesh_warning=m_warn)
         # Non-monotonic safeguard (#11 & P2-2): for small grids (<= 32), certify exhaustively at FINAL resolution
         # so coarse-grid pre-elimination can never silently drop a valid interior design!
         if len(n_grid) <= 32:
             for p_idx in range(len(n_grid) - 1):
-                r_pf = _eval_n(n_grid[p_idx], fast=False)
+                r_pf, nseg_used, m_warn = _finalize_n(n_grid[p_idx], _eval_n(n_grid[p_idx], fast=False))
                 if _is_final_feasible(r_pf):
-                    r_pf, nseg_used, m_warn = _verify_high_dp_mesh(n_grid[p_idx], r_pf)
-                    if _is_final_feasible(r_pf):
-                        return _build_cand(n_grid[p_idx], r_pf, actual_nseg=nseg_used, mesh_warning=m_warn)
-            return _build_cand(n_grid[-1], r_max_full, non_exhaustive_note=False)
+                    return _build_cand(n_grid[p_idx], r_pf, actual_nseg=nseg_used, mesh_warning=m_warn)
+            return _build_cand(n_grid[-1], r_max_full, non_exhaustive_note=False, actual_nseg=nseg_max, mesh_warning=warn_max)
         else:
             stride = max(1, (len(n_grid) - 1) // 10)
             probe_indices = list(range(0, len(n_grid) - 1, stride))
             for p_idx in probe_indices:
                 r_p = _eval_n(n_grid[p_idx], fast=True)
                 if _is_final_feasible(r_p):
-                    r_pf = _eval_n(n_grid[p_idx], fast=False)
+                    r_pf, nseg_used, m_warn = _finalize_n(n_grid[p_idx], _eval_n(n_grid[p_idx], fast=False))
                     if _is_final_feasible(r_pf):
-                        r_pf, nseg_used, m_warn = _verify_high_dp_mesh(n_grid[p_idx], r_pf)
-                        if _is_final_feasible(r_pf):
-                            return _build_cand(n_grid[p_idx], r_pf, actual_nseg=nseg_used, mesh_warning=m_warn)
-            return _build_cand(n_grid[-1], r_max_full, non_exhaustive_note=True)
+                        return _build_cand(n_grid[p_idx], r_pf, actual_nseg=nseg_used, mesh_warning=m_warn)
+            return _build_cand(n_grid[-1], r_max_full, non_exhaustive_note=True, actual_nseg=nseg_max, mesh_warning=warn_max)
 
     # Phase 1: Binary search smallest index where converged thermal duty passes on coarse grid
     lo_i, hi_i = 0, len(n_grid) - 1
@@ -492,39 +532,21 @@ def size_single_plate(
                         lo_d = mid + 1
                 idx_opt = lo_d
 
-    # Full-resolution verification & unified feasibility scan (covers Q, dP, convergence, and property domain)
-    r_final = _eval_n(n_grid[idx_opt], fast=False)
+    # Full-resolution bidirectional verification & unified feasibility scan (covers Q, dP, convergence, and property domain)
+    r_final, nseg_used, m_warn = _finalize_n(n_grid[idx_opt], _eval_n(n_grid[idx_opt], fast=False))
     if not _is_final_feasible(r_final):
         while (not _is_final_feasible(r_final)) and idx_opt + 1 < len(n_grid):
             idx_opt += 1
-            r_final = _eval_n(n_grid[idx_opt], fast=False)
+            r_final, nseg_used, m_warn = _finalize_n(n_grid[idx_opt], _eval_n(n_grid[idx_opt], fast=False))
     else:
         # Check immediate smaller grid point(s) in case coarse grid slightly over-estimated dP or under-estimated Q
         while idx_opt > 0:
-            r_prev = _eval_n(n_grid[idx_opt - 1], fast=False)
+            r_prev, nseg_p, warn_p = _finalize_n(n_grid[idx_opt - 1], _eval_n(n_grid[idx_opt - 1], fast=False))
             if _is_final_feasible(r_prev):
                 idx_opt -= 1
-                r_final = r_prev
+                r_final, nseg_used, m_warn = r_prev, nseg_p, warn_p
             else:
                 break
-
-    nseg_used = len(r_final.segments) if r_final.segments else orig_nseg
-    m_warn = ""
-    if _is_final_feasible(r_final):
-        r_ref, nseg_used, m_warn = _verify_high_dp_mesh(n_grid[idx_opt], r_final)
-        if _is_final_feasible(r_ref):
-            r_final = r_ref
-        else:
-            r_final = r_ref
-            while (not _is_final_feasible(r_final)) and idx_opt + 1 < len(n_grid):
-                idx_opt += 1
-                r_cand = _eval_n(n_grid[idx_opt], fast=False)
-                if _is_final_feasible(r_cand):
-                    r_final, nseg_used, m_warn = _verify_high_dp_mesh(n_grid[idx_opt], r_cand)
-                else:
-                    r_final = r_cand
-                    nseg_used = len(r_cand.segments) if r_cand.segments else orig_nseg
-                    m_warn = ""
 
     return _build_cand(n_grid[idx_opt], r_final, actual_nseg=nseg_used, mesh_warning=m_warn)
 

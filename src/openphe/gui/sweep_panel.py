@@ -32,7 +32,7 @@ from PySide6.QtWidgets import (
 from ..models.project import PHEProject
 from ..properties.backend import PropertyEngine
 from ..properties.catalog import build_solution_id, parse_solution_id
-from ..solver.partload import PartLoadPoint, export_part_load_csv, run_part_load_matrix
+from ..solver.partload import PartLoadPoint, export_part_load_csv, prepare_sweep_point, run_part_load_matrix
 from ..solver.segmented import solve_project
 
 SWEEP_VARS: tuple[tuple[str, str], ...] = (
@@ -50,48 +50,43 @@ class _SweepWorker(QThread):
     finishedOk = Signal(list, bool)
     failed = Signal(str)
 
-    def __init__(self, base: PHEProject, eng: PropertyEngine, code: str, xs: list[float]) -> None:
+    def __init__(
+        self,
+        base: PHEProject,
+        eng: PropertyEngine,
+        code: str,
+        xs: list[float],
+        mesh_mode: str = "design",
+    ) -> None:
         super().__init__()
         self._base = base
         self._eng = eng
         self._code = code
         self._xs = xs
+        self._mesh_mode = mesh_mode
 
     def run(self) -> None:
-        rows: list[tuple[float, float, float, float, float, float, float]] = []
+        rows: list[tuple] = []
         tot = len(self._xs)
         for idx, val in enumerate(self._xs, start=1):
             if self.isInterruptionRequested():
                 self.finishedOk.emit(rows, True)
                 return
             self.progress.emit(idx, tot)
-            proj = copy.deepcopy(self._base)
-            proj.solver.n_segments = min(24, proj.solver.n_segments)
-            v = float(val)
-            if self._code == "n_total":
-                v = float(max(6, int(round(v))))
-                proj.assembly.n_total = int(v)
-            elif self._code == "hot_flow":
-                proj.operating.hot.flow_value = max(1e-4, v)
-            elif self._code == "cold_flow":
-                proj.operating.cold.flow_value = max(1e-4, v)
-            elif self._code == "beta":
-                proj.plate.beta = max(20.0, min(72.0, v))
-            elif self._code == "T_hot_in":
-                proj.operating.hot.T_in_C = v
-            elif self._code == "cold_conc":
-                parsed = parse_solution_id(proj.operating.cold.fluid_id)
-                sk = parsed[0] if parsed else "MPG"
-                proj.operating.cold.fluid_id = build_solution_id(sk, v)
-                proj.operating.cold.concentration_pct = v
             try:
+                proj, v_actual = prepare_sweep_point(self._base, self._code, float(val), mesh_mode=self._mesh_mode)
                 r = solve_project(proj, self._eng, cancel_check=self.isInterruptionRequested)
-                rows.append((v, r.Q_total_kW, r.U_avg, r.T_hot_out_C, r.T_cold_out_C, r.dp_hot.hydraulic_kPa, r.dp_cold.hydraulic_kPa, r.converged))
+                usable = bool(r.converged and r.design_limits_ok and r.property_domain_valid)
+                rows.append((
+                    v_actual, r.Q_total_kW, r.U_avg, r.T_hot_out_C, r.T_cold_out_C,
+                    r.dp_hot.hydraulic_kPa, r.dp_cold.hydraulic_kPa, r.converged,
+                    r.design_limits_ok, r.property_domain_valid, usable, len(r.segments), list(r.warnings[:3]),
+                ))
             except InterruptedError:
                 self.finishedOk.emit(rows, True)
                 return
             except Exception as exc:
-                self.failed.emit(f"参数值 {v:.2f} 计算失败: {exc}")
+                self.failed.emit(f"参数值 {float(val):.2f} 计算失败: {exc}")
                 return
         self.finishedOk.emit(rows, False)
 
@@ -101,11 +96,12 @@ class _PartLoadWorker(QThread):
     failed = Signal(str)
     cancelled = Signal()
 
-    def __init__(self, base: PHEProject, eng: PropertyEngine, ctrl: str) -> None:
+    def __init__(self, base: PHEProject, eng: PropertyEngine, ctrl: str, mesh_mode: str = "design") -> None:
         super().__init__()
         self._base = base
         self._eng = eng
         self._ctrl = ctrl
+        self._mesh_mode = mesh_mode
 
     def run(self) -> None:
         try:
@@ -115,6 +111,7 @@ class _PartLoadWorker(QThread):
                 control_mode=self._ctrl,
                 engine=self._eng,
                 cancel_check=self.isInterruptionRequested,
+                mesh_mode=self._mesh_mode,
             )
             self.finishedOk.emit(pts)
         except InterruptedError:
@@ -184,6 +181,12 @@ class SweepPanel(QWidget):
         self.sp_n.setValue(7)
         bar.addWidget(self.sp_n)
 
+        bar.addWidget(QLabel("网格:"))
+        self.cmb_mesh_mode = QComboBox()
+        self.cmb_mesh_mode.addItem("设计网格", "design")
+        self.cmb_mesh_mode.addItem("快速网格 (≤24段)", "fast")
+        bar.addWidget(self.cmb_mesh_mode)
+
         self.btn_run_sweep = QPushButton("运行扫描")
         self.btn_run_sweep.setStyleSheet("background: #0f766e; color: white; font-weight: bold; padding: 5px 14px;")
         self.btn_run_sweep.clicked.connect(self._run_sweep_async)
@@ -212,7 +215,7 @@ class SweepPanel(QWidget):
         self.tbl = QTableWidget(0, 8)
         self.tbl.setHorizontalHeaderLabels([
             "扫描参数", "换热量 Q (kW)", "总传热系数 U (W/m²K)",
-            "热侧出口 T (°C)", "冷侧出口 T (°C)", "热侧水力ΔP (kPa)", "冷侧水力ΔP (kPa)", "收敛状态",
+            "热侧出口 T (°C)", "冷侧出口 T (°C)", "热侧水力ΔP (kPa)", "冷侧水力ΔP (kPa)", "工程状态",
         ])
         self.tbl.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
         self.tbl.verticalHeader().setVisible(False)
@@ -257,7 +260,7 @@ class SweepPanel(QWidget):
         self.tbl_pl = QTableWidget(0, 11)
         self.tbl_pl.setHorizontalHeaderLabels([
             "负荷率", "换热量 Q (kW)", "平均 U", "热侧出口 (°C)", "冷侧出口 (°C)",
-            "热侧ΔP (kPa)", "冷侧ΔP (kPa)", "最低壁温 (°C)", "防冻裕度 (K)", "冷侧充注量 (kg)", "收敛状态",
+            "热侧ΔP (kPa)", "冷侧ΔP (kPa)", "最低壁温 (°C)", "防冻裕度 (K)", "冷侧充注量 (kg)", "工程状态",
         ])
         self.tbl_pl.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
         self.tbl_pl.verticalHeader().setVisible(False)
@@ -316,12 +319,13 @@ class SweepPanel(QWidget):
         base = self._get_project()
         eng = self._get_engine()
         code = str(self.cmb_var.currentData() or "n_total")
+        mesh_mode = str(self.cmb_mesh_mode.currentData() or "design")
         self._last_sweep_code = code
         self._last_sweep_label = self.cmb_var.currentText()
         s_lo, s_hi = min(self.sp_start.value(), self.sp_end.value()), max(self.sp_start.value(), self.sp_end.value())
         xs_arr = np.linspace(s_lo, s_hi, self.sp_n.value())
         if code == "n_total":
-            xs_arr = np.unique(np.maximum(6, np.round(xs_arr)).astype(int)).astype(float)
+            xs_arr = np.unique(np.round(xs_arr).astype(int)).astype(float)
         xs = [float(v) for v in xs_arr]
 
         self.btn_run_sweep.setEnabled(False)
@@ -332,7 +336,7 @@ class SweepPanel(QWidget):
 
         self._last_sweep_code = code
         self._last_sweep_label = self.cmb_var.currentText()
-        self._sweep_worker = _SweepWorker(base, eng, code, xs)
+        self._sweep_worker = _SweepWorker(base, eng, code, xs, mesh_mode=mesh_mode)
         self._sweep_worker.progress.connect(lambda c, t: self.pbar_sweep.setValue(c))
         self._sweep_worker.finishedOk.connect(self._on_sweep_done)
         self._sweep_worker.failed.connect(self._on_sweep_failed)
@@ -356,35 +360,23 @@ class SweepPanel(QWidget):
         base = self._get_project()
         eng = self._get_engine()
         code = str(self.cmb_var.currentData() or "n_total")
+        mesh_mode = str(self.cmb_mesh_mode.currentData() or "design")
         self._last_sweep_code = code
         self._last_sweep_label = self.cmb_var.currentText()
         s_lo, s_hi = min(self.sp_start.value(), self.sp_end.value()), max(self.sp_start.value(), self.sp_end.value())
         xs = np.linspace(s_lo, s_hi, self.sp_n.value())
         if code == "n_total":
-            xs = np.unique(np.maximum(6, np.round(xs)).astype(int)).astype(float)
+            xs = np.unique(np.round(xs).astype(int)).astype(float)
         self._rows.clear()
         for val in xs:
-            proj = copy.deepcopy(base)
-            proj.solver.n_segments = min(24, proj.solver.n_segments)
-            v = float(val)
-            if code == "n_total":
-                v = float(max(6, int(round(v))))
-                proj.assembly.n_total = int(v)
-            elif code == "hot_flow":
-                proj.operating.hot.flow_value = max(1e-4, v)
-            elif code == "cold_flow":
-                proj.operating.cold.flow_value = max(1e-4, v)
-            elif code == "beta":
-                proj.plate.beta = max(20.0, min(72.0, v))
-            elif code == "T_hot_in":
-                proj.operating.hot.T_in_C = v
-            elif code == "cold_conc":
-                parsed = parse_solution_id(proj.operating.cold.fluid_id)
-                sk = parsed[0] if parsed else "MPG"
-                proj.operating.cold.fluid_id = build_solution_id(sk, v)
-                proj.operating.cold.concentration_pct = v
+            proj, v_actual = prepare_sweep_point(base, code, float(val), mesh_mode=mesh_mode)
             r = solve_project(proj, eng)
-            self._rows.append((v, r.Q_total_kW, r.U_avg, r.T_hot_out_C, r.T_cold_out_C, r.dp_hot.hydraulic_kPa, r.dp_cold.hydraulic_kPa, r.converged))
+            usable = bool(r.converged and r.design_limits_ok and r.property_domain_valid)
+            self._rows.append((
+                v_actual, r.Q_total_kW, r.U_avg, r.T_hot_out_C, r.T_cold_out_C,
+                r.dp_hot.hydraulic_kPa, r.dp_cold.hydraulic_kPa, r.converged,
+                r.design_limits_ok, r.property_domain_valid, usable, len(r.segments), list(r.warnings[:3]),
+            ))
         self._render_sweep_rows()
 
     def _render_sweep_rows(self) -> None:
@@ -397,7 +389,22 @@ class SweepPanel(QWidget):
                 it.setFlags(it.flags() & ~Qt.ItemFlag.ItemIsEditable)
                 self.tbl.setItem(r_i, c_i, it)
             conv_ok = bool(tup[7]) if len(tup) > 7 else True
-            it_c = QTableWidgetItem("✓" if conv_ok else "⚠未收敛")
+            lim_ok = bool(tup[8]) if len(tup) > 8 else True
+            dom_ok = bool(tup[9]) if len(tup) > 9 else True
+            usable = bool(tup[10]) if len(tup) > 10 else (conv_ok and lim_ok and dom_ok)
+            n_seg = int(tup[11]) if len(tup) > 11 else 0
+            warns = list(tup[12]) if len(tup) > 12 else []
+            if not conv_ok:
+                status_txt = "⚠未收敛"
+            elif not usable:
+                status_txt = "⚠超限"
+            else:
+                status_txt = "✓"
+            it_c = QTableWidgetItem(status_txt)
+            tip_parts = [f"分段数={n_seg}" if n_seg else "", f"设计限值={'通过' if lim_ok else '超限'}", f"物性域={'正常' if dom_ok else '越界'}"]
+            if warns:
+                tip_parts.append(" | ".join(warns))
+            it_c.setToolTip(" · ".join(p for p in tip_parts if p))
             it_c.setFlags(it_c.flags() & ~Qt.ItemFlag.ItemIsEditable)
             self.tbl.setItem(r_i, 7, it_c)
 
@@ -433,7 +440,7 @@ class SweepPanel(QWidget):
         self.btn_pl.setEnabled(False)
         self.pbar_pl.setRange(0, 0)
         self.pbar_pl.setVisible(True)
-        self._pl_worker = _PartLoadWorker(base, eng, ctrl)
+        self._pl_worker = _PartLoadWorker(base, eng, ctrl, mesh_mode="design")
         self._pl_worker.finishedOk.connect(self._on_partload_done)
         self._pl_worker.failed.connect(self._on_partload_failed)
         self._pl_worker.cancelled.connect(self._on_partload_cancelled)
@@ -458,7 +465,7 @@ class SweepPanel(QWidget):
         base = self._get_project()
         eng = self._get_engine()
         ctrl = str(self.cmb_pl_ctrl.currentData() or "both_variable")
-        pts = run_part_load_matrix(base, (25.0, 50.0, 75.0, 100.0), control_mode=ctrl, engine=eng)
+        pts = run_part_load_matrix(base, (25.0, 50.0, 75.0, 100.0), control_mode=ctrl, engine=eng, mesh_mode="design")
         self._render_partload(pts)
 
     def _render_partload(self, pts: list[PartLoadPoint]) -> None:
@@ -466,15 +473,21 @@ class SweepPanel(QWidget):
         self.tbl_pl.setRowCount(len(pts))
         for r, pt in enumerate(pts):
             frz = f"{pt.min_freeze_margin_K:+.1f}" if pt.min_freeze_margin_K is not None else "-"
+            status_txt = "⚠未收敛" if not pt.converged else ("✓" if pt.usable else "⚠超限")
             vals = [
                 f"{pt.load_pct:.0f}%", f"{pt.Q_kW:.2f}", f"{pt.U_avg:.0f}",
                 f"{pt.T_hot_out_C:.2f}", f"{pt.T_cold_out_C:.2f}",
                 f"{pt.dP_hot_kPa:.2f}", f"{pt.dP_cold_kPa:.2f}",
                 f"{pt.T_wall_min_C:.2f}", frz, f"{pt.charge_cold_kg:.3f}",
-                "✓" if pt.converged else "⚠未收敛",
+                status_txt,
             ]
             for c, txt in enumerate(vals):
                 it = QTableWidgetItem(txt)
+                if c == 10:
+                    tip = f"分段数={pt.n_segments} · 设计限值={'通过' if pt.design_limits_ok else '超限'} · 物性域={'正常' if pt.property_domain_valid else '越界'}"
+                    if pt.warnings:
+                        tip += " · " + " | ".join(pt.warnings[:3])
+                    it.setToolTip(tip)
                 it.setFlags(it.flags() & ~Qt.ItemFlag.ItemIsEditable)
                 self.tbl_pl.setItem(r, c, it)
 
@@ -508,10 +521,19 @@ class SweepPanel(QWidget):
             return
         with open(fp, "w", newline="", encoding="utf-8-sig") as f:
             w = csv.writer(f)
-            w.writerow([self._last_sweep_label, "Q_kW", "U_Wm2K", "T_hot_out_C", "T_cold_out_C", "dP_hot_kPa", "dP_cold_kPa", "converged"])
+            w.writerow([
+                self._last_sweep_label, "Q_kW", "U_Wm2K", "T_hot_out_C", "T_cold_out_C",
+                "dP_hot_kPa", "dP_cold_kPa", "converged", "design_limits_ok",
+                "property_domain_valid", "usable", "n_segments", "warnings",
+            ])
             for row in self._rows:
                 conv_flag = "1" if (len(row) <= 7 or row[7]) else "0"
-                w.writerow([f"{v:.4f}" for v in row[:7]] + [conv_flag])
+                lim_flag = "1" if (len(row) <= 8 or row[8]) else "0"
+                dom_flag = "1" if (len(row) <= 9 or row[9]) else "0"
+                use_flag = "1" if (len(row) <= 10 or row[10]) else "0"
+                n_seg = str(row[11]) if len(row) > 11 else ""
+                warns = " | ".join(row[12]) if len(row) > 12 else ""
+                w.writerow([f"{v:.4f}" for v in row[:7]] + [conv_flag, lim_flag, dom_flag, use_flag, n_seg, warns])
         QMessageBox.information(self, "导出成功", f"已保存到:\n{fp}")
 
     def _export_partload_csv(self) -> None:

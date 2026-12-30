@@ -618,6 +618,60 @@ class PlateLibrary:
                 self.entries, self.deleted_builtins = previous
                 raise
 
+    def upsert_from_payload(
+        self,
+        payload: dict[str, Any],
+        *,
+        allow_rating_overwrite: bool = False,
+    ) -> tuple[PlateLibraryEntry, bool]:
+        """Atomically save a plate from Web/API payload without silently widening existing rating limits (F01).
+
+        Returns ``(saved_entry, preserved_existing_ratings)``.
+        - For an existing ``(plate.name, exchanger_type)`` record: updates geometry (marking calibration stale
+          if geometry changed) while strictly preserving approved ``P_design_MPa``, ``n_min``, ``n_max``,
+          ``duty_tags``, ``notes``, and ``is_builtin`` unless ``allow_rating_overwrite=True`` AND the field
+          was explicitly present in ``payload``.
+        - For a brand-new plate: validates and appends a new ``PlateLibraryEntry``.
+        """
+        incoming = PlateLibraryEntry.from_dict(payload)
+        errs = incoming.plate.hard_errors()
+        if errs:
+            raise ValueError(errs[0])
+        with self._file_lock():
+            self._reload_locked()
+            previous = copy.deepcopy((self.entries, self.deleted_builtins))
+            try:
+                self.deleted_builtins.discard(incoming.plate.name)
+                for i, existing in enumerate(self.entries):
+                    if existing.plate.name == incoming.plate.name and existing.exchanger_type == incoming.exchanger_type:
+                        updated = copy.deepcopy(existing)
+                        geom_changed = updated.plate != incoming.plate
+                        updated.plate = copy.deepcopy(incoming.plate)
+                        if updated.calib_mode != "generic" and geom_changed:
+                            updated.calibration_stale = True
+                        preserved = True
+                        if allow_rating_overwrite:
+                            preserved = False
+                            if "P_design_MPa" in payload and payload["P_design_MPa"] is not None:
+                                updated.P_design_MPa = float(incoming.P_design_MPa)
+                            if "n_min" in payload and payload["n_min"] is not None:
+                                updated.n_min = int(incoming.n_min)
+                            if "n_max" in payload and payload["n_max"] is not None:
+                                updated.n_max = int(incoming.n_max)
+                            if "duty_tags" in payload and payload["duty_tags"] is not None:
+                                updated.duty_tags = str(incoming.duty_tags)
+                            if "notes" in payload and payload["notes"] is not None:
+                                updated.notes = str(incoming.notes)
+                        self.entries[i] = updated
+                        self._write_locked()
+                        return copy.deepcopy(updated), preserved
+                self.entries.append(copy.deepcopy(incoming))
+                self._write_locked()
+                return copy.deepcopy(incoming), False
+            except Exception:
+                self.entries, self.deleted_builtins = previous
+                raise
+
 
     def delete_by_name(self, name: str, exchanger_type: str | None = None) -> bool:
         with self._file_lock():

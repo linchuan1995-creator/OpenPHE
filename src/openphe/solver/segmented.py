@@ -203,6 +203,9 @@ class SimulationResult:
     pressure_residual_kPa: float = 0.0
     profile_residual: float = 0.0
     multipass_converged: bool = False
+    multipass_network_converged: bool = True
+    multipass_inversion_ok: bool = True
+    multipass_note: str = ""
     design_limits_ok: bool = False
     property_domain_valid: bool = True  # False if final states used extrapolated/out-of-domain properties or invalid pressure
     energy_balance_err_W: float = 0.0
@@ -1209,6 +1212,9 @@ def solve_project(
     dp_h_fric_Pa = 0.0
     dp_c_fric_Pa = 0.0
     mp_net_converged = True
+    mp_network_converged = True
+    mp_inversion_ok = True
+    mp_failure_reason = ""
 
     def measured_losses(spec, mass, area, inlet, outlet, index, side):
         if spec.local_loss_k is None:
@@ -1472,7 +1478,7 @@ def solve_project(
 
             if is_isothermal or streams_reversed:
                 if outer >= 1 and max_dp_change < 0.25:
-                    pressure_ok = not streams_reversed
+                    pressure_ok = True
                     break
                 continue
 
@@ -1508,6 +1514,9 @@ def solve_project(
             mp_res = solve_multipass_network_detailed(mp_topo, UA_0, C_h_eff, C_c_eff, block_ua=block_ua)
             F_mp, th_nodes_norm, tc_nodes_norm = mp_res.F_mp, mp_res.T_hot_nodes, mp_res.T_cold_nodes
             mp_net_converged = mp_res.converged
+            mp_network_converged = mp_res.network_converged
+            mp_inversion_ok = mp_res.equiv_inversion_ok
+            mp_failure_reason = mp_res.failure_reason
             ntu_0 = UA_0 / max(min(C_h_eff, C_c_eff), 10.0)
             end_plate_fac = end_plate_correction_factor(asm.n_thermal_plates, ntu_0)
             rho_h_0 = sum(s.rho_hot for s in segs) / max(len(segs), 1)
@@ -1545,14 +1554,18 @@ def solve_project(
                     for a, b, scale in zip(old, new, (.05, .05, .05, .05, 50., 50.))
                 )
             previous_profile = profile
-            if outer >= 1 and max_dp_change < 0.25 and dF_eff < 1e-3 and profile_residual < 1 and mp_net_converged:
+            if outer >= 1 and max_dp_change < 0.25 and dF_eff < 1e-3 and profile_residual < 1:
                 pressure_ok = True
-                break
+                if mp_net_converged or (mp_network_converged and not mp_inversion_ok):
+                    break
 
     if not pressure_ok:
         warnings.append(f"压力或换热修正未闭合，末次压力残差 {max_dp_change:.4g} kPa")
     if not mp_net_converged:
-        warnings.append("多流程等效网络反演未完全收敛或超出单程并流理论极限，请谨慎复核该多流程布置")
+        warnings.append(
+            mp_failure_reason
+            or "多流程等效网络反演未完全收敛或超出单程并流理论极限，请谨慎复核该多流程布置"
+        )
 
     # 3. Final KPIs, universal independent energy balance audit, pressure drop breakdown, and 3-zone stats
     Q_h = m_h * (st_h_in.h - st_h_out.h)
@@ -1934,6 +1947,9 @@ def solve_project(
         pressure_residual_kPa=max_dp_change,
         profile_residual=profile_residual,
         multipass_converged=mp_net_converged,
+        multipass_network_converged=mp_network_converged,
+        multipass_inversion_ok=mp_inversion_ok,
+        multipass_note=mp_failure_reason,
         design_limits_ok=(
             passes.n_pass_hot == n_pass_h_eff and passes.n_pass_cold == n_pass_c_eff
             and max(p_max_MPa, max(P_h_prof + P_c_prof) / 1000) <= asm.P_design_MPa

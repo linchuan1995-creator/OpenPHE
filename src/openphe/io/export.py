@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import csv
+import json
 from pathlib import Path
 
 from openpyxl import Workbook
@@ -132,8 +133,9 @@ def export_result_excel(project: PHEProject, result: SimulationResult, filepath:
         ("小时质量流量", f"{result.m_dot_hot_kgs * 3600.0:.1f}", f"{result.m_dot_cold_kgs * 3600.0:.1f}", "kg/h", ""),
         ("体积流量", f"{result.vol_hot_m3h:.3f}", f"{result.vol_cold_m3h:.3f}", "m³/h", f"{result.vol_hot_Lmin:.1f} / {result.vol_cold_Lmin:.1f} L/min"),
         ("进口温度", f"{result.T_hot_in_C:.2f}", f"{result.T_cold_in_C:.2f}", "°C", ""),
-        ("出口温度", f"{result.T_hot_out_C:.2f}", f"{result.T_cold_out_C:.2f}", "°C", ""),
+        ("出口温度（接管）", f"{result.T_hot_out_C:.2f}", f"{result.T_cold_out_C:.2f}", "°C", f"板内末单元出口: {result.T_hot_channel_out_C:.2f} / {result.T_cold_channel_out_C:.2f} °C"),
         ("进口压力", f"{result.P_hot_in_kPa:.2f}", f"{result.P_cold_in_kPa:.2f}", "kPa", f"分液器ΔP {result.dp_hot.distributor_kPa:.1f}/{result.dp_cold.distributor_kPa:.1f} kPa"),
+        ("出口压力（接管 / 板内）", f"{result.P_hot_out_kPa:.2f} / {result.P_hot_channel_out_kPa:.2f}", f"{result.P_cold_out_kPa:.2f} / {result.P_cold_channel_out_kPa:.2f}", "kPa", f"接管出口干度 x: {result.x_hot_out:.4f} / {result.x_cold_out:.4f}"),
         ("进出口相态", f"{result.phase_hot_in} → {result.phase_hot_out}", f"{result.phase_cold_in} → {result.phase_cold_out}", "-", ""),
         ("冰点与最低壁温防冻裕度", frz_h_txt, frz_c_txt, "°C / K", "壁温 < 冰点+2K 自动预警"),
         ("内部容积 / 介质充注量", f"{result.vol_internal_hot_L:.2f} L / {result.charge_hot_kg:.3f} kg", f"{result.vol_internal_cold_L:.2f} L / {result.charge_cold_kg:.3f} kg", "L / kg", "按沿程密度积分估算"),
@@ -239,7 +241,7 @@ def export_result_excel(project: PHEProject, result: SimulationResult, filepath:
 
 
 def export_result_csv(result: SimulationResult, filepath: str | Path) -> Path:
-    """Export axial segment profile to UTF-8 BOM CSV (Excel-friendly)."""
+    """Export axial segment profile to UTF-8 BOM CSV (Excel-friendly, fixed 22-column schema)."""
     out = Path(filepath)
     with out.open("w", newline="", encoding="utf-8-sig") as f:
         w = csv.writer(f)
@@ -257,4 +259,86 @@ def export_result_csv(result: SimulationResult, filepath: str | Path) -> Path:
                 f"{s.Q_seg_W:.2f}", f"{s.dP_hot_cum_kPa:.4f}", f"{s.dP_cold_cum_kPa:.4f}",
                 f"{s.Re_hot:.1f}", f"{s.Re_cold:.1f}", result.converged, result.property_domain_valid, result.pressure_residual_kPa, result.design_limits_ok,
             ])
+    return out
+
+
+def export_result_summary_csv(project: PHEProject, result: SimulationResult, filepath: str | Path) -> Path:
+    """Export companion operating-point & terminal nozzle/channel state summary CSV (F11).
+
+    Preserves the 22-column axial segment CSV untouched while providing independent
+    traceability of inlet, last-channel-cell, and post-nozzle-flash outlet states
+    (P, T, h, x, phase, local_loss_k, and pressure-drop breakdown).
+    """
+    out = Path(filepath)
+    op = project.operating
+    k_hot_json = json.dumps(op.hot.local_loss_k, ensure_ascii=False, sort_keys=True) if op.hot.local_loss_k is not None else ""
+    k_cold_json = json.dumps(op.cold.local_loss_k, ensure_ascii=False, sort_keys=True) if op.cold.local_loss_k is not None else ""
+    dp_loc_hot_json = json.dumps(result.dp_hot.local_losses_kPa, ensure_ascii=False, sort_keys=True) if result.dp_hot.local_losses_kPa else ""
+    dp_loc_cold_json = json.dumps(result.dp_cold.local_losses_kPa, ensure_ascii=False, sort_keys=True) if result.dp_cold.local_losses_kPa else ""
+
+    summary_rows: list[tuple[str, str, str, str]] = [
+        ("meta", "project_name", project.name, ""),
+        ("meta", "plate_name", project.plate.name, ""),
+        ("meta", "n_total", str(project.assembly.n_total), "plates"),
+        ("meta", "n_segments_req", str(project.solver.n_segments), "segments"),
+        ("meta", "n_segments_act", str(len(result.segments)), "segments"),
+        ("status", "converged", str(result.converged), ""),
+        ("status", "pressure_converged", str(result.pressure_converged), ""),
+        ("status", "multipass_converged", str(result.multipass_converged), ""),
+        ("status", "design_limits_ok", str(result.design_limits_ok), ""),
+        ("status", "property_domain_valid", str(result.property_domain_valid), ""),
+        ("status", "pressure_residual_kPa", f"{result.pressure_residual_kPa:.6g}", "kPa"),
+        ("thermal", "Q_total_kW", f"{result.Q_total_kW:.6f}", "kW"),
+        ("thermal", "U_avg_Wm2K", f"{result.U_avg:.4f}", "W/(m2*K)"),
+        ("thermal", "LMTD_K", f"{result.LMTD_K:.4f}", "K"),
+        ("thermal", "energy_balance_err_pct", f"{result.energy_balance_err_pct:.6f}", "%"),
+        # Hot side inlet / channel-exit / nozzle-outlet
+        ("hot_inlet", "fluid_id", op.hot.fluid_id, ""),
+        ("hot_inlet", "m_dot_kgs", f"{result.m_dot_hot_kgs:.8f}", "kg/s"),
+        ("hot_inlet", "P_in_kPa", f"{result.P_hot_in_kPa:.6f}", "kPa"),
+        ("hot_inlet", "T_in_C", f"{result.T_hot_in_C:.6f}", "C"),
+        ("hot_inlet", "h_in_J_kg", f"{result.h_hot_in_J_kg:.3f}", "J/kg"),
+        ("hot_inlet", "x_in", f"{result.x_hot_in:.6f}", "-"),
+        ("hot_inlet", "phase_in", result.phase_hot_in, ""),
+        ("hot_channel_exit", "P_channel_out_kPa", f"{result.P_hot_channel_out_kPa:.6f}", "kPa"),
+        ("hot_channel_exit", "T_channel_out_C", f"{result.T_hot_channel_out_C:.6f}", "C"),
+        ("hot_nozzle_outlet", "P_out_kPa", f"{result.P_hot_out_kPa:.6f}", "kPa"),
+        ("hot_nozzle_outlet", "T_out_C", f"{result.T_hot_out_C:.6f}", "C"),
+        ("hot_nozzle_outlet", "h_out_J_kg", f"{result.h_hot_out_J_kg:.3f}", "J/kg"),
+        ("hot_nozzle_outlet", "x_out", f"{result.x_hot_out:.6f}", "-"),
+        ("hot_nozzle_outlet", "phase_out", result.phase_hot_out, ""),
+        ("hot_hydraulics", "dP_hydraulic_kPa", f"{result.dp_hot.hydraulic_kPa:.6f}", "kPa"),
+        ("hot_hydraulics", "dP_friction_kPa", f"{result.dp_hot.friction_kPa:.6f}", "kPa"),
+        ("hot_hydraulics", "dP_port_kPa", f"{result.dp_hot.port_kPa:.6f}", "kPa"),
+        ("hot_hydraulics", "dP_total_kPa", f"{result.dp_hot.total_kPa:.6f}", "kPa"),
+        ("hot_hydraulics", "local_loss_k", k_hot_json, "json"),
+        ("hot_hydraulics", "local_losses_kPa", dp_loc_hot_json, "json"),
+        # Cold side inlet / channel-exit / nozzle-outlet
+        ("cold_inlet", "fluid_id", op.cold.fluid_id, ""),
+        ("cold_inlet", "m_dot_kgs", f"{result.m_dot_cold_kgs:.8f}", "kg/s"),
+        ("cold_inlet", "P_in_kPa", f"{result.P_cold_in_kPa:.6f}", "kPa"),
+        ("cold_inlet", "T_in_C", f"{result.T_cold_in_C:.6f}", "C"),
+        ("cold_inlet", "h_in_J_kg", f"{result.h_cold_in_J_kg:.3f}", "J/kg"),
+        ("cold_inlet", "x_in", f"{result.x_cold_in:.6f}", "-"),
+        ("cold_inlet", "phase_in", result.phase_cold_in, ""),
+        ("cold_channel_exit", "P_channel_out_kPa", f"{result.P_cold_channel_out_kPa:.6f}", "kPa"),
+        ("cold_channel_exit", "T_channel_out_C", f"{result.T_cold_channel_out_C:.6f}", "C"),
+        ("cold_nozzle_outlet", "P_out_kPa", f"{result.P_cold_out_kPa:.6f}", "kPa"),
+        ("cold_nozzle_outlet", "T_out_C", f"{result.T_cold_out_C:.6f}", "C"),
+        ("cold_nozzle_outlet", "h_out_J_kg", f"{result.h_cold_out_J_kg:.3f}", "J/kg"),
+        ("cold_nozzle_outlet", "x_out", f"{result.x_cold_out:.6f}", "-"),
+        ("cold_nozzle_outlet", "phase_out", result.phase_cold_out, ""),
+        ("cold_hydraulics", "dP_hydraulic_kPa", f"{result.dp_cold.hydraulic_kPa:.6f}", "kPa"),
+        ("cold_hydraulics", "dP_friction_kPa", f"{result.dp_cold.friction_kPa:.6f}", "kPa"),
+        ("cold_hydraulics", "dP_port_kPa", f"{result.dp_cold.port_kPa:.6f}", "kPa"),
+        ("cold_hydraulics", "dP_total_kPa", f"{result.dp_cold.total_kPa:.6f}", "kPa"),
+        ("cold_hydraulics", "local_loss_k", k_cold_json, "json"),
+        ("cold_hydraulics", "local_losses_kPa", dp_loc_cold_json, "json"),
+    ]
+
+    with out.open("w", newline="", encoding="utf-8-sig") as f:
+        w = csv.writer(f)
+        w.writerow(["section", "key", "value", "unit"])
+        for row in summary_rows:
+            w.writerow(row)
     return out

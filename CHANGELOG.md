@@ -1,5 +1,23 @@
 # OpenPHE 变更记录
 
+## v0.1.7（第五轮独立审计全量闭环版）
+
+- **板片库额定信息保护与标定导入精度（`F01`、`F04`、`F07`、`F09`）**：
+  - `PlateLibrary.upsert_from_payload` 与 Web `/api/plates/upsert` 在文件锁内按 `(plate.name, exchanger_type)` 原子合并同名板型，默认仅更新几何参数（若几何变动则标记已有标定过时），严格保留既有 `P_design_MPa`、`n_min`、`n_max`、`duty_tags`、`notes` 与 `is_builtin`，杜绝普通三字段几何保存意外放宽板片数或承压限值（需显式 `update_ratings=True` 才允许额定信息更新）；
+  - 标定 CSV/Excel 解析改用严格精确列名匹配与白名单单位后缀解析（`_W`/`_kW`/`_MW`、`_Pa`/`_kPa`/`_bar`/`_MPa`、`_C`/`_K` 自动换算至 SI），屏蔽 `uncertainty`/`error`/`pred`/`std`/`bias` 等非实测列，明确拒收未知单位后缀（如 `_BTU`）及重复歧义列；
+  - Web 前端在程序回填表单时加锁保护，用户手动修改标定倍率、关联式或自定义幂律参数（无论是交互事件还是直接表单赋值）均立即清空 `calib_source_plate`、`calib_base_snapshot` 与 `beforePlateCalibration`，切换回通用板片时保留手工设定不再回退；
+  - 桌面端 Qt `CalibrationPanel` 使用 `Qt.UserRole` 保留测点原始全精度浮点数值，低值（如 `0.004 kPa`）不再因表格格式化显示被四舍五入清零，手工编辑单元格后自动清除旧缓存并解析新值。
+- **选型高压降双向网格复核与纯质饱和目标防护（`F02`、`F03`）**：
+  - 高相对压降（ΔP/P ≥ 10%）选型网格复核扩展为双向检查：除初判通过的候选外，对临界失败候选（处于目标/压降阈值 10% 容差带内）同样先执行加密网格复核再下最终判定，并按 `(n_total, n_segments)` 缓存结果，使 `12`/`24`/`120` 段在 `180 kPa` 压降边界上结论一致；
+  - 目标温度反算（`resolve_target_Q_kW` 与 `_thermal_duty_ok`）在调用 `state_TP` 前先于实际出口压力执行饱和边界检查（`±0.2 mK` 容差），直接拒收纯质正饱和出口目标（提示歧义并要求指定干度、过冷度或换热量），防止单侧物性微扰将正饱和目标推向过热汽侧。
+- **多流程网络解耦、冷热倒置诊断与终端摘要导出（`F05`、`F10`、`F11`）**：
+  - `MultiPassNetworkResult` 与 `SimulationResult` 将多流程节点收敛（`network_converged`）与 1-D 等效单程反演可用性（`equiv_inversion_ok`）彻底解耦：高 NTU 并流多流程超出单程并流理论上限时给出专用原因并继续拒绝选型，不再误报为节点不收敛或压力未闭合；
+  - 冷热倒置工况按压力外循环残差独立评估 `pressure_converged`，压力残差闭合时不再误报“压力或换热修正未闭合”，同时保留总 `converged=False` 与进口倒置告警；
+  - 保留 22 列沿程分段 CSV 格式不变，新增配套工况与接管终端摘要导出 `export_result_summary_csv` 及 Web 接口 `/api/export/summary_csv`，完整记录进口、板内末单元与接管出口闪蒸后 `(P, T, h, x, phase)` 及局部阻力 `local_loss_k`；Excel 计算书同步区分板内出口与接管出口状态。
+- **扫描越界校验、设计网格保真与工程可用性透传（`F06`、`F08`）**：
+  - Web 与桌面端参数扫描共用 `prepare_sweep_point`，明确拒收越界输入（如 β 超出 `[20°, 72°]`），同时返回 `x`（恒等于实际计算值 `x_actual`）与 `x_requested`；
+  - 参数扫描与部分负荷矩阵新增显式 `mesh_mode`（默认 `"design"` 保持工程设定分段数不静默降网格，可选 `"fast"` 上限 24 段），逐点返回 `n_segments`、`converged`、`design_limits_ok`、`property_domain_valid`、`usable` 与关键告警，并在 Web/桌面端表格区分“工程可用 / 收敛但超限 / 未收敛”；全量 96 项单元测试（新增 `tests/test_round5.py` 11 项专项回归）全部通过。
+
 ## v0.1.6（第四轮独立审计全量闭环版）
 
 - **标定持久化与板片库安全（`P0-1`、`P1-1`、`P1-6`、`P1-7`）**：

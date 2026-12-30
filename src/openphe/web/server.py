@@ -34,7 +34,7 @@ from ..correlations.validation import (
     get_correlation_stats,
     run_experimental_validation,
 )
-from ..io.export import export_result_csv, export_result_excel
+from ..io.export import export_result_csv, export_result_excel, export_result_summary_csv
 from ..models.assembly import BRAZE_FILLERS, GASKET_MATERIALS, resolve_flow_directions
 from ..models.fluid_case import FLOW_UNITS, kgs_to_unit, unit_to_kgs
 from ..models.plate import PLATE_MATERIALS
@@ -50,7 +50,7 @@ from ..properties.catalog import (
     vol_to_wt_pct,
     wt_to_vol_pct,
 )
-from ..solver.partload import run_part_load_matrix
+from ..solver.partload import prepare_sweep_point, run_part_load_matrix
 from ..solver.segmented import SimulationResult, solve_project
 from ..solver.sizing import (
     SizingRequest,
@@ -156,11 +156,13 @@ class SweepPayload(BaseModel):
     start: FiniteFloat = 20.0
     end: FiniteFloat = 80.0
     n_points: int = 7
+    mesh_mode: Literal["design", "fast"] = "design"
 
 
 class PartLoadPayload(BaseModel):
     project: dict[str, Any]
     control_mode: Literal["both_variable", "cold_variable", "hot_variable"] = "both_variable"
+    mesh_mode: Literal["design", "fast"] = "design"
 
 
 class ConcPreviewPayload(BaseModel):
@@ -432,13 +434,17 @@ def create_app() -> FastAPI:
                 detail="当前公开部署为只读板片库模式，禁止修改服务端共享板片库（请使用「保存工程 (.ophe)」在本地保存自定义板型）",
             )
         try:
-            entry = PlateLibraryEntry.from_dict(body)
-            errs = entry.plate.hard_errors()
-            if errs:
-                raise ValueError(errs[0])
+            allow_rating = bool(body.get("update_ratings", False))
             with library_lock:
-                library.upsert(entry)
-            return {"ok": True, "name": entry.plate.name}
+                saved, preserved = library.upsert_from_payload(body, allow_rating_overwrite=allow_rating)
+            return {
+                "ok": True,
+                "name": saved.plate.name,
+                "preserved_ratings": preserved,
+                "P_design_MPa": saved.P_design_MPa,
+                "n_min": saved.n_min,
+                "n_max": saved.n_max,
+            }
         except HTTPException:
             raise
         except Exception as exc:
@@ -636,45 +642,36 @@ def create_app() -> FastAPI:
             eng = _get_engine(base.solver.property_backend, base.solver.refprop_path)
             n_pts = max(2, min(25, int(payload.n_points)))
             lo, hi = min(payload.start, payload.end), max(payload.start, payload.end)
-            if payload.var_code == "n_total":
-                lo = max(6.0, min(1000.0, lo))
-                hi = max(lo, min(1000.0, hi))
             xs = np.linspace(lo, hi, n_pts)
             if payload.var_code == "n_total":
-                xs = np.unique(np.maximum(6, np.round(xs)).astype(int)).astype(float)
+                xs = np.unique(np.round(xs).astype(int)).astype(float)
+            # Validate all points up front before running solves so out-of-range inputs fail fast (F06)
+            prepared = [
+                (float(v_raw), *prepare_sweep_point(base, payload.var_code, float(v_raw), mesh_mode=payload.mesh_mode))
+                for v_raw in xs
+            ]
             rows = []
-            for v_raw in xs:
-                v = float(v_raw)
-                p = copy.deepcopy(base)
-                p.solver.n_segments = min(24, max(16, p.solver.n_segments))
-                if payload.var_code == "n_total":
-                    v = float(max(6, min(1000, int(round(v)))))
-                    p.assembly.n_total = int(v)
-                elif payload.var_code == "hot_flow":
-                    p.operating.hot.flow_value = max(1e-4, v)
-                elif payload.var_code == "cold_flow":
-                    p.operating.cold.flow_value = max(1e-4, v)
-                elif payload.var_code == "beta":
-                    p.plate.beta = max(20.0, min(72.0, v))
-                elif payload.var_code == "T_hot_in":
-                    p.operating.hot.T_in_C = v
-                elif payload.var_code == "cold_conc":
-                    parsed = parse_solution_id(p.operating.cold.fluid_id)
-                    sk = parsed[0] if parsed else "MPG"
-                    p.operating.cold.fluid_id = build_solution_id(sk, v)
-                    p.operating.cold.concentration_pct = v
+            for v_req, p, v_actual in prepared:
                 r = solve_project(p, eng, cancel_check=_cancelled)
+                usable = bool(r.converged and r.design_limits_ok and r.property_domain_valid)
                 rows.append({
-                    "x": round(v, 4),
+                    "x": round(v_actual, 4),
+                    "x_requested": round(v_req, 4),
+                    "x_actual": round(v_actual, 4),
                     "Q_kW": round(r.Q_total_kW, 3),
                     "U_avg": round(r.U_avg, 1),
                     "T_hot_out_C": round(r.T_hot_out_C, 2),
                     "T_cold_out_C": round(r.T_cold_out_C, 2),
                     "dP_hot_kPa": round(r.dp_hot.hydraulic_kPa, 2),
                     "dP_cold_kPa": round(r.dp_cold.hydraulic_kPa, 2),
+                    "n_segments": len(r.segments),
                     "converged": r.converged,
+                    "design_limits_ok": r.design_limits_ok,
+                    "property_domain_valid": r.property_domain_valid,
+                    "usable": usable,
+                    "warnings": list(r.warnings[:3]),
                 })
-            return _sanitize_json({"var_code": payload.var_code, "rows": rows})
+            return _sanitize_json({"var_code": payload.var_code, "mesh_mode": payload.mesh_mode, "rows": rows})
         except Exception as exc:
             raise _api_error(exc)
 
@@ -684,8 +681,15 @@ def create_app() -> FastAPI:
             base = PHEProject.from_dict(payload.project)
             _validate_project_budget(base)
             eng = _get_engine(base.solver.property_backend, base.solver.refprop_path)
-            pts = run_part_load_matrix(base, (25.0, 50.0, 75.0, 100.0), control_mode=payload.control_mode, engine=eng, cancel_check=_cancelled)
+            pts = run_part_load_matrix(
+                base, (25.0, 50.0, 75.0, 100.0),
+                control_mode=payload.control_mode,
+                engine=eng,
+                cancel_check=_cancelled,
+                mesh_mode=payload.mesh_mode,
+            )
             return _sanitize_json({
+                "mesh_mode": payload.mesh_mode,
                 "points": [
                     {
                         "load_pct": pt.load_pct,
@@ -698,7 +702,12 @@ def create_app() -> FastAPI:
                         "T_wall_min_C": round(pt.T_wall_min_C, 2),
                         "min_freeze_margin_K": round(pt.min_freeze_margin_K, 2) if pt.min_freeze_margin_K is not None else None,
                         "charge_cold_kg": round(pt.charge_cold_kg, 3),
+                        "n_segments": pt.n_segments,
                         "converged": pt.converged,
+                        "design_limits_ok": pt.design_limits_ok,
+                        "property_domain_valid": pt.property_domain_valid,
+                        "usable": pt.usable,
+                        "warnings": list(pt.warnings[:3]),
                     }
                     for pt in pts
                 ]
@@ -770,6 +779,21 @@ def create_app() -> FastAPI:
                 content=data,
                 media_type="text/csv; charset=utf-8",
                 headers={"Content-Disposition": 'attachment; filename="OpenPHE_Segments.csv"'},
+            )
+        except Exception as exc:
+            raise _api_error(exc)
+
+    @app.post("/api/export/summary_csv")
+    def export_summary_csv_endpoint(body: dict[str, Any]) -> Response:
+        try:
+            proj, res = _export_input(body)
+            with tempfile.TemporaryDirectory() as td:
+                out_fp = export_result_summary_csv(proj, res, Path(td) / "openphe_summary.csv")
+                data = out_fp.read_bytes()
+            return Response(
+                content=data,
+                media_type="text/csv; charset=utf-8",
+                headers={"Content-Disposition": 'attachment; filename="OpenPHE_Summary.csv"'},
             )
         except Exception as exc:
             raise _api_error(exc)

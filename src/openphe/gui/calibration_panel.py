@@ -251,30 +251,45 @@ class CalibrationPanel(QWidget):
         if had_fit and reason:
             self.lbl_status.setText(reason)
 
-    def _on_table_edited(self, _item: QTableWidgetItem) -> None:
+    def _on_table_edited(self, item: QTableWidgetItem) -> None:
         if not self._updating_table:
+            # User explicitly edited the cell text: clear cached exact float so _collect_points re-parses text (F09)
+            self._updating_table = True
+            try:
+                item.setData(Qt.ItemDataRole.UserRole, None)
+            finally:
+                self._updating_table = False
             self.invalidate_fit("测点数据已修改，请重新运行标定拟合")
+
+    @staticmethod
+    def _fmt_num(val: float, dec: int = 2) -> str:
+        if val != 0.0 and abs(val) < 10.0 ** (-dec):
+            return f"{val:.4g}"
+        return f"{val:.{dec}f}"
 
     def _append_point_row(self, pt: CalibrationPoint) -> None:
         self._updating_table = True
         try:
             r = self.tbl_in.rowCount()
             self.tbl_in.insertRow(r)
-            vals = [
-                pt.label,
-                f"{pt.hot_flow:.4g}",
-                pt.hot_unit,
-                f"{pt.cold_flow:.4g}",
-                pt.cold_unit,
-                f"{pt.T_hot_in_C:.2f}",
-                f"{pt.T_cold_in_C:.2f}",
-                f"{pt.Q_meas_kW:.2f}",
-                f"{pt.dP_hot_meas_kPa:.2f}",
-                f"{pt.dP_cold_meas_kPa:.2f}",
-                pt.notes,
+            cells: list[tuple[str, Optional[float]]] = [
+                (pt.label, None),
+                (f"{pt.hot_flow:.6g}", float(pt.hot_flow)),
+                (pt.hot_unit, None),
+                (f"{pt.cold_flow:.6g}", float(pt.cold_flow)),
+                (pt.cold_unit, None),
+                (self._fmt_num(pt.T_hot_in_C, 2), float(pt.T_hot_in_C)),
+                (self._fmt_num(pt.T_cold_in_C, 2), float(pt.T_cold_in_C)),
+                (self._fmt_num(pt.Q_meas_kW, 2), float(pt.Q_meas_kW)),
+                (self._fmt_num(pt.dP_hot_meas_kPa, 2), float(pt.dP_hot_meas_kPa)),
+                (self._fmt_num(pt.dP_cold_meas_kPa, 2), float(pt.dP_cold_meas_kPa)),
+                (pt.notes, None),
             ]
-            for c, val in enumerate(vals):
-                self.tbl_in.setItem(r, c, QTableWidgetItem(val))
+            for c, (txt, raw_num) in enumerate(cells):
+                it = QTableWidgetItem(txt)
+                if raw_num is not None:
+                    it.setData(Qt.ItemDataRole.UserRole, raw_num)
+                self.tbl_in.setItem(r, c, it)
         finally:
             self._updating_table = False
 
@@ -347,7 +362,7 @@ class CalibrationPanel(QWidget):
         self.invalidate_fit("已导入新测点，请重新拟合标定")
         for pt in report.points:
             self._append_point_row(pt)
-        self.lbl_status.setText(f"已从文件批量导入 {len(report.points)} 组实测标定点（保留逐行流量单位），可直接点击「一键批量拟合标定」。")
+        self.lbl_status.setText(f"已从文件批量导入 {len(report.points)} 组实测标定点（保留逐行流量单位与原始精度），可直接点击「一键批量拟合标定」。")
         return len(report.points)
 
     def _import_batch_file(self) -> None:
@@ -379,7 +394,7 @@ class CalibrationPanel(QWidget):
             QMessageBox.warning(self, "导出失败", str(exc))
 
     def _collect_points(self) -> list[CalibrationPoint]:
-        """Collect and strictly validate table rows (no silent fallback on explicit malformed cells, P1-6)."""
+        """Collect and strictly validate table rows, preserving raw UserRole floats until user edits (P1-6, F09)."""
         def_uh = self.cmb_u_hot.currentText()
         def_uc = self.cmb_u_cold.currentText()
         pts: list[CalibrationPoint] = []
@@ -388,18 +403,26 @@ class CalibrationPanel(QWidget):
                 it = self.tbl_in.item(r, col)
                 return it.text().strip() if it else ""
 
+            def _num(col: int, field_name: str, *, required: bool, default: float = 0.0) -> float:
+                it = self.tbl_in.item(r, col)
+                if it is not None:
+                    exact = it.data(Qt.ItemDataRole.UserRole)
+                    if isinstance(exact, (int, float)) and math.isfinite(float(exact)):
+                        return float(exact)
+                return _parse_strict_float(_raw(col), field_name, required=required, default=default)
+
             lbl = _raw(0) or f"P{r+1}"
             row_prefix = f"第 {r+1} 行 ({lbl})"
             try:
-                hf = _parse_strict_float(_raw(1), "热侧流量", required=True)
+                hf = _num(1, "热侧流量", required=True)
                 hu = _normalize_unit(_raw(2), def_uh, strict=True)
-                cf = _parse_strict_float(_raw(3), "冷侧流量", required=True)
+                cf = _num(3, "冷侧流量", required=True)
                 cu = _normalize_unit(_raw(4), def_uc, strict=True)
-                th = _parse_strict_float(_raw(5), "热侧 T_in", required=True)
-                tc = _parse_strict_float(_raw(6), "冷侧 T_in", required=True)
-                qm = _parse_strict_float(_raw(7), "实测 Q", required=False, default=0.0)
-                dph = _parse_strict_float(_raw(8), "实测 ΔP_热", required=False, default=0.0)
-                dpc = _parse_strict_float(_raw(9), "实测 ΔP_冷", required=False, default=0.0)
+                th = _num(5, "热侧 T_in", required=True)
+                tc = _num(6, "冷侧 T_in", required=True)
+                qm = _num(7, "实测 Q", required=False, default=0.0)
+                dph = _num(8, "实测 ΔP_热", required=False, default=0.0)
+                dpc = _num(9, "实测 ΔP_冷", required=False, default=0.0)
             except ValueError as exc:
                 raise ValueError(f"{row_prefix}: {exc}") from exc
             if hf <= 0.0 or cf <= 0.0:

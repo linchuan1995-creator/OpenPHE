@@ -108,91 +108,105 @@ function updateSpecVisibility(side) {
   $(`${side}-qin-wrap`).style.display = spec === 'PQ' ? '' : 'none';
 }
 
-function projectToForm(proj) {
-  const p = proj.plate;
-  const a = proj.assembly;
-  const ps = proj.passes;
-  const op = proj.operating;
-  const sv = proj.solver;
-
-  $('p-name').value = p.name || '';
-  $('a-type').value = a.exchanger_type || 'brazed';
-  $('p-Lp').value = p.L_p;
-  $('p-Wp').value = p.W_p;
-  $('p-Leff').value = p.L_eff_override > 0 ? p.L_eff_override : '';
-  $('p-Weff').value = p.W_eff_override > 0 ? p.W_eff_override : '';
-  $('p-h').value = p.b_press;
-  $('p-pitch').value = p.pitch;
-  $('p-beta').value = p.beta;
-  $('p-delta').value = p.delta;
-  $('p-Dport').value = p.D_port;
-  $('p-kb').value = p.kb;
-  $('p-wedge').value = p.w_edge;
-  $('p-material').value = p.material;
-
-  $('p-asym').checked = !!p.asymmetric;
-  $('asym-box').style.display = p.asymmetric ? '' : 'none';
-  $('p-h-c').value = p.b_press_cold || '';
-  $('p-pitch-c').value = p.pitch_cold || p.pitch;
-  $('p-beta-c').value = p.beta_cold || p.beta;
-  $('p-kb-c').value = p.kb_cold || '';
-
-  $('p-tmix').checked = !!p.thermal_mixing;
-  $('tmix-box').style.display = p.thermal_mixing ? '' : 'none';
-  $('p-betaH').value = p.beta_H || 65;
-  $('p-betaL').value = p.beta_L || 30;
-  $('p-fM').value = p.frac_M ?? 0;
-  $('p-fH').value = p.frac_H ?? 0.5;
-
-  $('a-ntotal').value = a.n_total;
-  if (ps.flow_arrangement) { ps.arrangement = ps.flow_arrangement; delete ps.flow_arrangement; }
-  if (a.nozzle_layout) { ps.nozzle_layout = a.nozzle_layout; delete a.nozzle_layout; }
-  $('ps-arr').value = ps.arrangement || 'counter';
-  $('ps-nh').value = ps.n_pass_hot || 1;
-  $('ps-nc').value = ps.n_pass_cold || 1;
-  $('a-nozzle').value = ps.nozzle_layout || 'U';
-  $('a-orient').value = a.orientation || 'vertical';
-  if ($('a-hdir')) $('a-hdir').value = a.hot_flow_dir || 'down';
-  if ($('a-cdir')) {
-    const arr = ps.arrangement || 'counter';
-    const hDir = a.hot_flow_dir === 'up' ? 'up' : 'down';
-    const defCold = (a.orientation !== 'horizontal')
-      ? (arr === 'parallel' ? hDir : (hDir === 'down' ? 'up' : 'down'))
-      : (a.cold_flow_dir || 'up');
-    $('a-cdir').value = a.cold_flow_dir || defCold;
+function clearCalibrationProvenance() {
+  if (state._programmaticFormFill) return;
+  state.beforePlateCalibration = null;
+  if (state.project && state.project.solver) {
+    state.project.solver.calib_source_plate = '';
+    state.project.solver.calib_base_snapshot = {};
   }
-  const bfRaw = String(a.braze_filler || 'Cu').trim();
-  const bfUpper = bfRaw.toUpperCase();
-  const bfCode = ['Cu', 'Ni', 'SS', 'Al'].includes(bfRaw) ? bfRaw
-    : (bfUpper.includes('NI') || bfRaw.includes('镍')) ? 'Ni'
-    : (bfUpper.includes('SS') || bfUpper.includes('STAINLESS') || bfRaw.includes('不锈钢')) ? 'SS'
-    : (bfUpper.includes('AL') || bfRaw.includes('铝')) ? 'Al' : 'Cu';
-  $('a-braze').value = bfCode;
-  $('a-gasket').value = a.gasket_material || 'EPDM';
-  $('a-pdes').value = a.P_design_MPa;
-  $('a-tdes').value = a.T_design_C;
-  updateTypeVisibility();
+}
 
-  $('op-mode').value = op.duty_mode || 'liquid_liquid';
-  loadSideToForm('h', op.hot);
-  loadSideToForm('c', op.cold);
+function projectToForm(proj) {
+  state._programmaticFormFill = true;
+  try {
+    const p = proj.plate;
+    const a = proj.assembly;
+    const ps = proj.passes;
+    const op = proj.operating;
+    const sv = proj.solver;
 
-  $('s-backend').value = sv.property_backend || 'auto';
-  $('s-sph').value = sv.sp_corr_hot || 'Martin1996';
-  $('s-spc').value = sv.sp_corr_cold || 'Martin1996';
-  $('s-evap').value = sv.evap_corr || 'Amalfi2016';
-  $('s-cond').value = sv.cond_corr || 'LongoCond2015';
-  $('s-tpdp').value = sv.tp_dp_corr || 'MSH1986';
-  $('s-nseg').value = sv.n_segments || 40;
-  $('s-tol').value = sv.tolerance || 1e-4;
-  $('s-htscale').value = sv.calib_ht_scale ?? 1.0;
-  $('s-dpscale').value = sv.calib_dp_scale ?? 1.0;
-  $('s-wallvisc').checked = sv.enable_wall_viscosity !== false;
-  $('s-cC').value = sv.custom_C ?? 0.30;
-  $('s-cm').value = sv.custom_m ?? 0.68;
-  $('s-cn').value = sv.custom_n ?? 0.333;
-  $('s-cK1').value = sv.custom_K1 ?? 1.20;
-  $('s-cn1').value = sv.custom_n1 ?? -0.25;
+    $('p-name').value = p.name || '';
+    $('a-type').value = a.exchanger_type || 'brazed';
+    $('p-Lp').value = p.L_p;
+    $('p-Wp').value = p.W_p;
+    $('p-Leff').value = p.L_eff_override > 0 ? p.L_eff_override : '';
+    $('p-Weff').value = p.W_eff_override > 0 ? p.W_eff_override : '';
+    $('p-h').value = p.b_press;
+    $('p-pitch').value = p.pitch;
+    $('p-beta').value = p.beta;
+    $('p-delta').value = p.delta;
+    $('p-Dport').value = p.D_port;
+    $('p-kb').value = p.kb;
+    $('p-wedge').value = p.w_edge;
+    $('p-material').value = p.material;
+
+    $('p-asym').checked = !!p.asymmetric;
+    $('asym-box').style.display = p.asymmetric ? '' : 'none';
+    $('p-h-c').value = p.b_press_cold || '';
+    $('p-pitch-c').value = p.pitch_cold || p.pitch;
+    $('p-beta-c').value = p.beta_cold || p.beta;
+    $('p-kb-c').value = p.kb_cold || '';
+
+    $('p-tmix').checked = !!p.thermal_mixing;
+    $('tmix-box').style.display = p.thermal_mixing ? '' : 'none';
+    $('p-betaH').value = p.beta_H || 65;
+    $('p-betaL').value = p.beta_L || 30;
+    $('p-fM').value = p.frac_M ?? 0;
+    $('p-fH').value = p.frac_H ?? 0.5;
+
+    $('a-ntotal').value = a.n_total;
+    if (ps.flow_arrangement) { ps.arrangement = ps.flow_arrangement; delete ps.flow_arrangement; }
+    if (a.nozzle_layout) { ps.nozzle_layout = a.nozzle_layout; delete a.nozzle_layout; }
+    $('ps-arr').value = ps.arrangement || 'counter';
+    $('ps-nh').value = ps.n_pass_hot || 1;
+    $('ps-nc').value = ps.n_pass_cold || 1;
+    $('a-nozzle').value = ps.nozzle_layout || 'U';
+    $('a-orient').value = a.orientation || 'vertical';
+    if ($('a-hdir')) $('a-hdir').value = a.hot_flow_dir || 'down';
+    if ($('a-cdir')) {
+      const arr = ps.arrangement || 'counter';
+      const hDir = a.hot_flow_dir === 'up' ? 'up' : 'down';
+      const defCold = (a.orientation !== 'horizontal')
+        ? (arr === 'parallel' ? hDir : (hDir === 'down' ? 'up' : 'down'))
+        : (a.cold_flow_dir || 'up');
+      $('a-cdir').value = a.cold_flow_dir || defCold;
+    }
+    const bfRaw = String(a.braze_filler || 'Cu').trim();
+    const bfUpper = bfRaw.toUpperCase();
+    const bfCode = ['Cu', 'Ni', 'SS', 'Al'].includes(bfRaw) ? bfRaw
+      : (bfUpper.includes('NI') || bfRaw.includes('镍')) ? 'Ni'
+      : (bfUpper.includes('SS') || bfUpper.includes('STAINLESS') || bfRaw.includes('不锈钢')) ? 'SS'
+      : (bfUpper.includes('AL') || bfRaw.includes('铝')) ? 'Al' : 'Cu';
+    $('a-braze').value = bfCode;
+    $('a-gasket').value = a.gasket_material || 'EPDM';
+    $('a-pdes').value = a.P_design_MPa;
+    $('a-tdes').value = a.T_design_C;
+    updateTypeVisibility();
+
+    $('op-mode').value = op.duty_mode || 'liquid_liquid';
+    loadSideToForm('h', op.hot);
+    loadSideToForm('c', op.cold);
+
+    $('s-backend').value = sv.property_backend || 'auto';
+    $('s-sph').value = sv.sp_corr_hot || 'Martin1996';
+    $('s-spc').value = sv.sp_corr_cold || 'Martin1996';
+    $('s-evap').value = sv.evap_corr || 'Amalfi2016';
+    $('s-cond').value = sv.cond_corr || 'LongoCond2015';
+    $('s-tpdp').value = sv.tp_dp_corr || 'MSH1986';
+    $('s-nseg').value = sv.n_segments || 40;
+    $('s-tol').value = sv.tolerance || 1e-4;
+    $('s-htscale').value = sv.calib_ht_scale ?? 1.0;
+    $('s-dpscale').value = sv.calib_dp_scale ?? 1.0;
+    $('s-wallvisc').checked = sv.enable_wall_viscosity !== false;
+    $('s-cC').value = sv.custom_C ?? 0.30;
+    $('s-cm').value = sv.custom_m ?? 0.68;
+    $('s-cn').value = sv.custom_n ?? 0.333;
+    $('s-cK1').value = sv.custom_K1 ?? 1.20;
+    $('s-cn1').value = sv.custom_n1 ?? -0.25;
+  } finally {
+    state._programmaticFormFill = false;
+  }
 }
 
 function loadSideToForm(side, stream) {
@@ -290,22 +304,45 @@ function formToProject() {
   readSideFromForm('h', op.hot);
   readSideFromForm('c', op.cold);
 
+  const nextCalib = {
+    sp_corr_hot: $('s-sph').value,
+    sp_corr_cold: $('s-spc').value,
+    calib_ht_scale: numOr($('s-htscale').value, 1.0),
+    calib_dp_scale: numOr($('s-dpscale').value, 1.0),
+    custom_C: numOr($('s-cC').value, 0.30),
+    custom_m: numOr($('s-cm').value, 0.68),
+    custom_n: numOr($('s-cn').value, 0.333),
+    custom_K1: numOr($('s-cK1').value, 1.20),
+    custom_n1: numOr($('s-cn1').value, -0.25),
+  };
+  const calibEdited = Boolean(sv.calib_source_plate) && Object.entries(nextCalib).some(([k, v]) => {
+    const prev = sv[k];
+    return typeof v === 'number'
+      ? Math.abs(v - Number(prev)) > 1e-12
+      : String(v ?? '') !== String(prev ?? '');
+  });
+  if (calibEdited) {
+    sv.calib_source_plate = '';
+    sv.calib_base_snapshot = {};
+    state.beforePlateCalibration = null;
+  }
+
   sv.property_backend = $('s-backend').value;
-  sv.sp_corr_hot = $('s-sph').value;
-  sv.sp_corr_cold = $('s-spc').value;
+  sv.sp_corr_hot = nextCalib.sp_corr_hot;
+  sv.sp_corr_cold = nextCalib.sp_corr_cold;
   sv.evap_corr = $('s-evap').value;
   sv.cond_corr = $('s-cond').value;
   sv.tp_dp_corr = $('s-tpdp').value;
   sv.n_segments = Math.max(10, Math.min(120, parseInt($('s-nseg').value, 10) || 40));
   sv.tolerance = numOr($('s-tol').value, 1e-4);
-  sv.calib_ht_scale = numOr($('s-htscale').value, 1.0);
-  sv.calib_dp_scale = numOr($('s-dpscale').value, 1.0);
+  sv.calib_ht_scale = nextCalib.calib_ht_scale;
+  sv.calib_dp_scale = nextCalib.calib_dp_scale;
   sv.enable_wall_viscosity = $('s-wallvisc').checked;
-  sv.custom_C = numOr($('s-cC').value, 0.30);
-  sv.custom_m = numOr($('s-cm').value, 0.68);
-  sv.custom_n = numOr($('s-cn').value, 0.333);
-  sv.custom_K1 = numOr($('s-cK1').value, 1.20);
-  sv.custom_n1 = numOr($('s-cn1').value, -0.25);
+  sv.custom_C = nextCalib.custom_C;
+  sv.custom_m = nextCalib.custom_m;
+  sv.custom_n = nextCalib.custom_n;
+  sv.custom_K1 = nextCalib.custom_K1;
+  sv.custom_n1 = nextCalib.custom_n1;
 
   state.project = proj;
   return proj;
@@ -747,6 +784,7 @@ async function runSweep() {
   let proj;
   try { proj = formToProject(); } catch (err) { toast(err.message); return; }
   const varCode = $('sw-var').value;
+  const meshMode = $('sw-mesh') ? $('sw-mesh').value : 'design';
   state.sweepVarLabel = $('sw-var').selectedOptions[0].textContent;
   $('sw-col-x').textContent = state.sweepVarLabel;
   $('sweep-tbody').innerHTML = '<tr><td colspan="8" style="text-align:center;padding:14px">正在扫描...</td></tr>';
@@ -759,11 +797,22 @@ async function runSweep() {
         start: parseFloat($('sw-start').value),
         end: parseFloat($('sw-end').value),
         n_points: parseInt($('sw-pts').value, 10) || 7,
+        mesh_mode: meshMode,
       }),
     });
     state.sweepRows = res.rows || [];
     drawSweepChart($('chart-sweep'), state.sweepRows, state.sweepVarLabel);
-    $('sweep-tbody').innerHTML = state.sweepRows.map((r) => `
+    $('sweep-tbody').innerHTML = state.sweepRows.map((r) => {
+      const usable = r.usable !== undefined ? Boolean(r.usable) : Boolean(r.converged);
+      const badgeCls = !r.converged ? 'badge-err' : (usable ? 'badge-ok' : 'badge-warn');
+      const badgeTxt = !r.converged ? '未收敛' : (usable ? '工程可用' : '收敛但超限');
+      const tipParts = [
+        r.n_segments ? `分段=${r.n_segments}` : '',
+        `设计限值=${r.design_limits_ok === false ? '超限' : '通过'}`,
+        `物性域=${r.property_domain_valid === false ? '越界' : '正常'}`,
+        ...(r.warnings || []),
+      ].filter(Boolean).join(' · ');
+      return `
       <tr>
         <td class="mono"><b>${r.x}</b></td>
         <td class="mono">${r.Q_kW.toFixed(2)}</td>
@@ -772,9 +821,10 @@ async function runSweep() {
         <td class="mono">${r.T_cold_out_C.toFixed(2)}</td>
         <td class="mono">${r.dP_hot_kPa.toFixed(2)}</td>
         <td class="mono">${r.dP_cold_kPa.toFixed(2)}</td>
-        <td><span class="badge ${r.converged ? 'badge-ok' : 'badge-err'}">${r.converged ? '已收敛' : '未收敛'}</span></td>
+        <td><span class="badge ${badgeCls}" title="${escapeHtml(tipParts)}">${badgeTxt}</span></td>
       </tr>
-    `).join('');
+    `;
+    }).join('');
   } catch (err) {
     $('sweep-tbody').innerHTML = `<tr><td colspan="8" style="color:var(--err);padding:12px">扫描失败：${escapeHtml(err.message)}</td></tr>`;
   }
@@ -783,13 +833,24 @@ async function runSweep() {
 async function runPartLoad() {
   let proj;
   try { proj = formToProject(); } catch (err) { toast(err.message); return; }
+  const meshMode = $('sw-mesh') ? $('sw-mesh').value : 'design';
   $('pl-tbody').innerHTML = '<tr><td colspan="11" style="text-align:center;padding:14px">正在计算 25/50/75/100% 四工况...</td></tr>';
   try {
     const res = await api('/api/partload', {
       method: 'POST',
-      body: JSON.stringify({ project: proj, control_mode: $('pl-ctrl').value }),
+      body: JSON.stringify({ project: proj, control_mode: $('pl-ctrl').value, mesh_mode: meshMode }),
     });
-    $('pl-tbody').innerHTML = (res.points || []).map((pt) => `
+    $('pl-tbody').innerHTML = (res.points || []).map((pt) => {
+      const usable = pt.usable !== undefined ? Boolean(pt.usable) : Boolean(pt.converged);
+      const badgeCls = !pt.converged ? 'badge-err' : (usable ? 'badge-ok' : 'badge-warn');
+      const badgeTxt = !pt.converged ? '未收敛' : (usable ? '✓ 可用' : '⚠ 超限');
+      const tipParts = [
+        pt.n_segments ? `分段=${pt.n_segments}` : '',
+        `设计限值=${pt.design_limits_ok === false ? '超限' : '通过'}`,
+        `物性域=${pt.property_domain_valid === false ? '越界' : '正常'}`,
+        ...(pt.warnings || []),
+      ].filter(Boolean).join(' · ');
+      return `
       <tr>
         <td class="mono"><b>${pt.load_pct.toFixed(0)}%</b></td>
         <td class="mono">${pt.Q_kW.toFixed(2)}</td>
@@ -801,9 +862,10 @@ async function runPartLoad() {
         <td class="mono">${pt.T_wall_min_C.toFixed(2)}°C</td>
         <td class="mono">${pt.min_freeze_margin_K !== null ? '+' + pt.min_freeze_margin_K.toFixed(1) + ' K' : '-'}</td>
         <td class="mono">${pt.charge_cold_kg.toFixed(3)} kg</td>
-        <td><span class="badge ${pt.converged ? 'badge-ok' : 'badge-err'}">${pt.converged ? '✓' : '⚠'}</span></td>
+        <td><span class="badge ${badgeCls}" title="${escapeHtml(tipParts)}">${badgeTxt}</span></td>
       </tr>
-    `).join('');
+    `;
+    }).join('');
   } catch (err) {
     $('pl-tbody').innerHTML = `<tr><td colspan="11" style="color:var(--err);padding:12px">计算失败：${escapeHtml(err.message)}</td></tr>`;
   }
@@ -917,7 +979,7 @@ function bindEvents() {
     let proj;
     try { proj = formToProject(); } catch (err) { toast(`保存失败：${err.message}`); return; }
     try {
-      await api('/api/plates/upsert', {
+      const res = await api('/api/plates/upsert', {
         method: 'POST',
         body: JSON.stringify({
           plate: proj.plate,
@@ -926,7 +988,11 @@ function bindEvents() {
         }),
       });
       await loadPlates();
-      toast(`已保存板型「${proj.plate.name}」到开放板片库`);
+      if (res.preserved_ratings) {
+        toast(`已更新「${proj.plate.name}」几何参数（原有承压 ${res.P_design_MPa} MPa 与片数 ${res.n_min}–${res.n_max} 限值保持不变）`);
+      } else {
+        toast(`已保存新板型「${proj.plate.name}」到开放板片库`);
+      }
     } catch (err) { toast(`保存失败：${err.message}`); }
   };
 
@@ -1009,6 +1075,14 @@ function bindEvents() {
   };
   ['ps-arr', 'ps-nc', 'ps-nh', 'a-nozzle', 'a-hdir', 'a-orient', 'a-cdir'].forEach((id) => {
     if ($(id)) $(id).addEventListener('change', syncWebFlowDirs);
+  });
+
+  // Clear plate calibration provenance & snapshots on manual user edits (F07)
+  ['s-sph', 's-spc', 's-htscale', 's-dpscale', 's-cC', 's-cm', 's-cn', 's-cK1', 's-cn1'].forEach((id) => {
+    const el = $(id);
+    if (!el) return;
+    el.addEventListener('input', clearCalibrationProvenance);
+    el.addEventListener('change', clearCalibrationProvenance);
   });
 
   // Sizing, Validation, Sweep, Partload
