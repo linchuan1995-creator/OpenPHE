@@ -152,3 +152,63 @@ class PassConfig:
     def from_dict(cls, data: dict[str, Any]) -> "PassConfig":
         valid = {f.name for f in cls.__dataclass_fields__.values()}
         return cls(**{k: v for k, v in data.items() if k in valid})
+
+
+def resolve_flow_directions(
+    asm: AssemblyConfig,
+    passes: PassConfig,
+    n_pass_hot: int | None = None,
+    n_pass_cold: int | None = None,
+) -> dict[str, Any]:
+    """Single source of truth for per-pass vertical flow directions and physical port heights.
+
+    Derives the physically consistent cold-side first-pass direction from ``asm.hot_flow_dir``
+    and ``passes.arrangement`` (same direction for parallel flow, opposite for counterflow),
+    flags explicit vertical direction conflicts, and computes exact nozzle heights (top/bottom)
+    accounting for even-pass U-returns returning to the inlet elevation.
+    """
+    nh = max(1, int(n_pass_hot if n_pass_hot is not None else passes.n_pass_hot))
+    nc = max(1, int(n_pass_cold if n_pass_cold is not None else passes.n_pass_cold))
+    is_parallel = passes.arrangement == "parallel"
+    hot_dir = "up" if asm.hot_flow_dir == "up" else "down"
+    raw_cold_dir = "up" if asm.cold_flow_dir == "up" else "down"
+    expected_cold_dir = hot_dir if is_parallel else ("up" if hot_dir == "down" else "down")
+    conflict = (asm.orientation != "horizontal") and (raw_cold_dir != expected_cold_dir)
+    # In vertical installations, enforce physical consistency with flow arrangement so
+    # switching arrangement (counter <-> parallel) cannot leave inverted gravity head.
+    eff_cold_dir = expected_cold_dir if asm.orientation != "horizontal" else raw_cold_dir
+
+    s_h0 = 1.0 if hot_dir == "up" else -1.0
+    s_c0 = 1.0 if eff_cold_dir == "up" else -1.0
+    hot_pass_signs = [s_h0 * (1.0 if (p % 2 == 0) else -1.0) for p in range(nh)]
+    cold_pass_signs = [s_c0 * (1.0 if (p % 2 == 0) else -1.0) for p in range(nc)]
+
+    hot_in_port = "top" if hot_dir == "down" else "bottom"
+    hot_out_port = ("bottom" if hot_in_port == "top" else "top") if (nh % 2 == 1) else hot_in_port
+    cold_in_port = "top" if eff_cold_dir == "down" else "bottom"
+    cold_out_port = ("bottom" if cold_in_port == "top" else "top") if (nc % 2 == 1) else cold_in_port
+
+    warning = ""
+    if conflict:
+        arr_cn = "并流" if is_parallel else "逆流"
+        h_cn = "向上" if hot_dir == "up" else "向下"
+        c_raw_cn = "向上" if raw_cold_dir == "up" else "向下"
+        c_eff_cn = "向上" if eff_cold_dir == "up" else "向下"
+        warning = (
+            f"立式{arr_cn}配置下热侧首程{h_cn}而冷侧设为{c_raw_cn}，存在流向与静压方向矛盾，"
+            f"已按{arr_cn}几何自动统一冷侧首程为{c_eff_cn}"
+        )
+
+    return {
+        "hot_flow_dir": hot_dir,
+        "cold_flow_dir": eff_cold_dir,
+        "raw_cold_flow_dir": raw_cold_dir,
+        "conflict": conflict,
+        "warning": warning,
+        "hot_pass_signs": hot_pass_signs,
+        "cold_pass_signs": cold_pass_signs,
+        "hot_in_port": hot_in_port,
+        "hot_out_port": hot_out_port,
+        "cold_in_port": cold_in_port,
+        "cold_out_port": cold_out_port,
+    }

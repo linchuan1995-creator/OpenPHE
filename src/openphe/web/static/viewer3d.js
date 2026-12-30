@@ -395,18 +395,31 @@ export class PHEViewer {
       });
     }
 
-    // 4 Corner Nozzles (U or Z layout)
+    // 4 Corner Nozzles (U or Z layout) — unified with flow_dir & even-pass return elevation (#09)
     const isZ = (this.project.passes.nozzle_layout || 'U') === 'Z';
     const px = W * 0.31;
     const py = H * 0.38;
     const nr = Math.min(W * 0.14, 0.11);
     const nLen = 0.24;
-    const coldInY = this.project.passes.arrangement === "parallel" ? py : -py;
+    const arr = this.project.passes.arrangement || 'counter';
+    const nph = Math.max(1, parseInt(this.project.passes.n_pass_hot || 1, 10));
+    const npc = Math.max(1, parseInt(this.project.passes.n_pass_cold || 1, 10));
+    const hDir = a.hot_flow_dir === 'up' ? 'up' : 'down';
+    const cDir = (a.orientation !== 'horizontal')
+      ? (arr === 'parallel' ? hDir : (hDir === 'down' ? 'up' : 'down'))
+      : (a.cold_flow_dir === 'down' ? 'down' : 'up');
+    const hotInY = hDir === 'down' ? py : -py;
+    const hotOutY = (nph % 2 === 1) ? -hotInY : hotInY;
+    const coldInY = cDir === 'down' ? py : -py;
+    const coldOutY = (npc % 2 === 1) ? -coldInY : coldInY;
+    // Even passes return to the same plate side (front/rear opposite to Z odd pass)
+    const hotOutFront = isZ ? (nph % 2 === 0) : true;
+    const coldOutFront = isZ ? (npc % 2 === 0) : true;
     const nozzles = [
-      { x: -px, y: py, z0: zEnd + coverThick, z1: zEnd + coverThick + nLen, c: '#ef4444', lbl: 'H-in' },
-      { x: -px, y: -py, z0: isZ ? zStart - coverThick : zEnd + coverThick, z1: isZ ? zStart - coverThick - nLen : zEnd + coverThick + nLen, c: '#f97316', lbl: 'H-out' },
+      { x: -px, y: hotInY, z0: zEnd + coverThick, z1: zEnd + coverThick + nLen, c: '#ef4444', lbl: 'H-in' },
+      { x: -px, y: hotOutY, z0: hotOutFront ? zEnd + coverThick : zStart - coverThick, z1: hotOutFront ? zEnd + coverThick + nLen : zStart - coverThick - nLen, c: '#f97316', lbl: 'H-out' },
       { x: px, y: coldInY, z0: zEnd + coverThick, z1: zEnd + coverThick + nLen, c: '#2563eb', lbl: 'C-in' },
-      { x: px, y: -coldInY, z0: isZ ? zStart - coverThick : zEnd + coverThick, z1: isZ ? zStart - coverThick - nLen : zEnd + coverThick + nLen, c: '#38bdf8', lbl: 'C-out' },
+      { x: px, y: coldOutY, z0: coldOutFront ? zEnd + coverThick : zStart - coverThick, z1: coldOutFront ? zEnd + coverThick + nLen : zStart - coverThick - nLen, c: '#38bdf8', lbl: 'C-out' },
     ];
     nozzles.forEach((n) => {
       items.push({

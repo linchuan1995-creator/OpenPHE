@@ -81,8 +81,20 @@ class PlateLibraryEntry:
 
     def apply_calibration_to_solver(self, solver: Any) -> None:
         """Apply this plate's stored bench calibration parameters onto a SolverSettings instance."""
-        if self.calibration_stale:
+        if self.calibration_stale or not self.is_calibrated:
             return
+        if hasattr(solver, "calib_source_plate") and not getattr(solver, "calib_source_plate", ""):
+            solver.calib_base_snapshot = {
+                "sp_corr_hot": getattr(solver, "sp_corr_hot", "Martin1996"),
+                "sp_corr_cold": getattr(solver, "sp_corr_cold", "Martin1996"),
+                "calib_ht_scale": float(getattr(solver, "calib_ht_scale", 1.0)),
+                "calib_dp_scale": float(getattr(solver, "calib_dp_scale", 1.0)),
+                "custom_C": float(getattr(solver, "custom_C", 0.30)),
+                "custom_m": float(getattr(solver, "custom_m", 0.68)),
+                "custom_n": float(getattr(solver, "custom_n", 0.333)),
+                "custom_K1": float(getattr(solver, "custom_K1", 1.20)),
+                "custom_n1": float(getattr(solver, "custom_n1", -0.25)),
+            }
         if self.calib_mode == "power_law":
             solver.sp_corr_hot = "CustomPowerLaw"
             solver.sp_corr_cold = "CustomPowerLaw"
@@ -113,6 +125,8 @@ class PlateLibraryEntry:
                 solver.custom_n1 = self.custom_n1
             solver.calib_ht_scale = self.calib_ht_scale
             solver.calib_dp_scale = self.calib_dp_scale
+        if hasattr(solver, "calib_source_plate"):
+            solver.calib_source_plate = f"{self.exchanger_type}:{self.plate.name}"
 
     def to_dict(self) -> dict[str, Any]:
         return {

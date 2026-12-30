@@ -147,8 +147,14 @@ class _RefpropDriver:
     def _call_rp(self, fld: str, ab: str, out: str, a: float, b: float, z: list[float]):
         """Invoke REFPROPdll while avoiding redundant .FLD/.MIX reloads on same-fluid back-to-back calls."""
         h_fld = "" if (fld and fld == self._active_fluid) else fld
-        r = self.rp.REFPROPdll(h_fld, ab, out, self.units, 0, 0, a, b, z)
-        if fld:
+        try:
+            r = self.rp.REFPROPdll(h_fld, ab, out, self.units, 0, 0, a, b, z)
+        except Exception:
+            self._active_fluid = ""
+            raise
+        if r.ierr > 0:
+            self._active_fluid = ""
+        elif fld:
             self._active_fluid = fld
         return r
 
@@ -238,10 +244,10 @@ class _RefpropDriver:
             return val
 
     def _get_mix_2p_table(self, rp_name: str, P_kPa: float):
-        """Build a 17-point exact REFPROP QMASS PCHIP table for fast, high-accuracy 2-phase .MIX HP lookups."""
+        """Build a 17-point exact REFPROP QMASS PCHIP table with bucket-safe two-phase enthalpy bounds (#07)."""
         from scipy.interpolate import PchipInterpolator
 
-        p_key = round(float(P_kPa) * 5.0) / 5.0  # 0.2 kPa grid (exact on clean .0/.2/.4/.6/.8 kPa)
+        p_key = round(float(P_kPa) * 5.0) / 5.0  # 0.2 kPa grid (half-width = 0.1 kPa)
         key = (rp_name, p_key)
         with self._lock:
             tab = self._mix_2p_tables.get(key)
@@ -250,6 +256,17 @@ class _RefpropDriver:
                 return tab
             fld, z = self._resolve_fluid_and_z(rp_name)
             sat = self.saturation_P(rp_name, p_key)
+            try:
+                sat_lo = self.saturation_P(rp_name, max(10.0, p_key - 0.105))
+                sat_hi = self.saturation_P(rp_name, p_key + 0.105)
+            except Exception:
+                return None
+            # Strict interior two-phase enthalpy intersection covering the entire [p_key-0.1, p_key+0.1] kPa bucket
+            h_margin = max(50.0, 0.002 * max(sat.h_fg, 1.0))
+            h_safe_lo = max(sat.h_l, sat_lo.h_l, sat_hi.h_l) + h_margin
+            h_safe_hi = min(sat.h_g, sat_lo.h_g, sat_hi.h_g) - h_margin
+            if not (math.isfinite(h_safe_lo) and math.isfinite(h_safe_hi) and h_safe_lo < h_safe_hi):
+                return None
             p_pa = p_key * 1000.0
             hs = [sat.h_l]
             ts = [sat.T_bub_C]
@@ -281,6 +298,8 @@ class _RefpropDriver:
                 PchipInterpolator(hs, ts),
                 PchipInterpolator(hs, vs),
                 PchipInterpolator(hs, qs),
+                h_safe_lo,
+                h_safe_hi,
             )
             self._mix_2p_tables[key] = tab
             while len(self._mix_2p_tables) > 128:
@@ -288,10 +307,10 @@ class _RefpropDriver:
             return tab
 
     def _get_subcooled_liq_table(self, rp_name: str, P_kPa: float):
-        """Build a 1D PCHIP table for safe subcooled liquid states well below T_sat (e.g. Water in condensers)."""
+        """Build a 1D PCHIP table for safe subcooled liquid states >= 2.5 K below T_bub across the entire 1 kPa bucket (#07)."""
         from scipy.interpolate import PchipInterpolator
 
-        p_key = round(float(P_kPa), 0)  # 1 kPa step; subcooled liquid properties vary <1e-6 per kPa
+        p_key = round(float(P_kPa), 0)  # 1 kPa step (half-width = 0.5 kPa)
         key = (rp_name, p_key)
         with self._lock:
             tab = self._liq_hp_tables.get(key)
@@ -300,8 +319,15 @@ class _RefpropDriver:
                 return tab
             fld, z = self._resolve_fluid_and_z(rp_name)
             sat = self.saturation_P(rp_name, p_key)
-            t_hi = sat.T_bub_C - 2.5
-            t_lo = 1.0 if rp_name.upper() == "WATER" else max(-45.0, sat.T_bub_C - 80.0)
+            try:
+                sat_lo = self.saturation_P(rp_name, max(10.0, p_key - 0.505))
+                sat_hi = self.saturation_P(rp_name, p_key + 0.505)
+            except Exception:
+                return None
+            # Anchor upper temperature bound to minimum T_bub across both bucket endpoints so every query stays >= 2.5 K subcooled
+            t_bub_min = min(sat.T_bub_C, sat_lo.T_bub_C, sat_hi.T_bub_C)
+            t_hi = t_bub_min - 2.5
+            t_lo = 1.0 if rp_name.upper() == "WATER" else max(-45.0, t_bub_min - 80.0)
             if t_hi <= t_lo + 4.0:
                 return None
             n_pts = 18
@@ -330,9 +356,13 @@ class _RefpropDriver:
                 mus.append(mu)
             if len(hs) < 6:
                 return None
+            # Cap liquid upper enthalpy strictly below minimum bubble-point enthalpy across bucket
+            h_hi_safe = min(hs[-1], sat.h_l - 50.0, sat_lo.h_l - 50.0, sat_hi.h_l - 50.0)
+            if h_hi_safe <= hs[0]:
+                return None
             tab = (
                 hs[0],
-                hs[-1],
+                h_hi_safe,
                 PchipInterpolator(hs, ts),
                 PchipInterpolator(hs, rhos),
                 PchipInterpolator(hs, cps),
@@ -347,8 +377,9 @@ class _RefpropDriver:
     def fast_state_HP(self, rp_name: str, h_J_kg: float, P_kPa: float) -> Optional[FluidState]:
         """High-accuracy PCHIP lookup for interior 2-phase blends & safe subcooled liquids (avoids fluid-switch I/O).
 
-        Never intercepts states within 2.5 K of saturation or near-critical (P >= 0.90 * P_crit),
-        so cross-phase and pseudocritical queries always execute exact direct REFPROP HP flashes.
+        Never intercepts states within 2.5 K of saturation across the quantized pressure bucket
+        or near-critical (P >= 0.90 * P_crit), so cross-phase and pseudocritical queries always
+        execute exact direct REFPROP HP flashes.
         """
         try:
             pcrit = self.p_crit_kPa(rp_name)
@@ -357,12 +388,12 @@ class _RefpropDriver:
         if P_kPa >= 0.90 * pcrit or P_kPa < 15.0:
             return None
         h_val = float(h_J_kg)
-        # 1. Interior two-phase table for .MIX blends (exact QMASS non-linear curve via 17-pt PCHIP)
+        # 1. Interior two-phase table for .MIX blends (bucket-safe enthalpy intersection)
         if rp_name.upper().endswith(".MIX"):
             tab = self._get_mix_2p_table(rp_name, P_kPa)
             if tab is not None:
-                sat, f_t, f_v, f_q = tab
-                if sat.h_l + 5.0 <= h_val <= sat.h_g - 5.0:
+                sat, f_t, f_v, f_q, h_safe_lo, h_safe_hi = tab
+                if h_safe_lo <= h_val <= h_safe_hi:
                     T_C = float(f_t(h_val))
                     rho = 1.0 / max(float(f_v(h_val)), 1e-6)
                     q = max(0.0, min(1.0, float(f_q(h_val))))
@@ -374,7 +405,7 @@ class _RefpropDriver:
                         T_C=T_C, P_kPa=P_kPa, rho=rho, h=h_val, cp=cp, k=k, mu=mu, Pr=pr,
                         phase="two_phase", quality=q, backend_used=f"REFPROP {self.version}",
                     )
-        # 2. Safe subcooled liquid table (strictly >= 2.5 K below T_bub)
+        # 2. Safe subcooled liquid table (strictly >= 2.5 K below min bucket T_bub)
         ltab = self._get_subcooled_liq_table(rp_name, P_kPa)
         if ltab is not None:
             h_lo, h_hi, f_t, f_rho, f_cp, f_k, f_mu = ltab

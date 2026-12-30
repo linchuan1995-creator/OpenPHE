@@ -36,6 +36,26 @@ class SolverSettings:
     custom_n: float = 0.333
     custom_K1: float = 1.20
     custom_n1: float = -0.25
+    # Provenance tracking for library-plate calibration isolation (#04)
+    calib_source_plate: str = ""
+    calib_base_snapshot: dict[str, Any] = field(default_factory=dict)
+
+    def restore_global_calibration(self) -> None:
+        """Restore user's pre-library global calibration/correlation settings if current settings came from a library plate."""
+        if not self.calib_source_plate:
+            return
+        snap = self.calib_base_snapshot or {}
+        self.sp_corr_hot = str(snap.get("sp_corr_hot", "Martin1996"))
+        self.sp_corr_cold = str(snap.get("sp_corr_cold", "Martin1996"))
+        self.calib_ht_scale = float(snap.get("calib_ht_scale", 1.0))
+        self.calib_dp_scale = float(snap.get("calib_dp_scale", 1.0))
+        self.custom_C = float(snap.get("custom_C", 0.30))
+        self.custom_m = float(snap.get("custom_m", 0.68))
+        self.custom_n = float(snap.get("custom_n", 0.333))
+        self.custom_K1 = float(snap.get("custom_K1", 1.20))
+        self.custom_n1 = float(snap.get("custom_n1", -0.25))
+        self.calib_source_plate = ""
+        self.calib_base_snapshot = {}
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -43,7 +63,10 @@ class SolverSettings:
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "SolverSettings":
         valid = {f.name for f in cls.__dataclass_fields__.values()}
-        return cls(**{k: v for k, v in data.items() if k in valid})
+        cleaned = {k: v for k, v in data.items() if k in valid}
+        if "calib_base_snapshot" in cleaned and not isinstance(cleaned["calib_base_snapshot"], dict):
+            cleaned["calib_base_snapshot"] = {}
+        return cls(**cleaned)
 
 
 @dataclass

@@ -17,6 +17,16 @@ def main() -> None:
     parser.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1)")
     parser.add_argument("--port", type=int, default=8765, help="Bind port (default: 8765)")
     parser.add_argument("--no-browser", action="store_true", help="Do not auto-open browser window")
+    parser.add_argument(
+        "--proxy-headers",
+        action="store_true",
+        help="Trust X-Forwarded-Proto/For headers from a reverse proxy (off by default)",
+    )
+    parser.add_argument(
+        "--forwarded-allow-ips",
+        default="",
+        help="Comma-separated trusted proxy IPs (or '*') when --proxy-headers is enabled",
+    )
     args = parser.parse_args()
 
     url = f"http://{args.host}:{args.port}"
@@ -28,7 +38,15 @@ def main() -> None:
 
     print(f"OpenPHE Web Studio running at {url} (Press Ctrl+C to stop)", flush=True)
     app = create_app()
-    uvicorn.run(app, host=args.host, port=args.port, log_level="info")
+    uvicorn_kwargs: dict[str, object] = {
+        "host": args.host,
+        "port": args.port,
+        "log_level": "info",
+    }
+    if args.proxy_headers:
+        uvicorn_kwargs["proxy_headers"] = True
+        uvicorn_kwargs["forwarded_allow_ips"] = args.forwarded_allow_ips or "*"
+    uvicorn.run(app, **uvicorn_kwargs)
 
 
 if __name__ == "__main__":

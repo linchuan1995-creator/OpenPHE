@@ -12,7 +12,7 @@
     <div class="brand">
       <div class="brand-logo">PHE</div>
       <div>
-        <div class="brand-title">OpenPHE Web Studio <span id="app-version" class="badge badge-teal">v0.1.3</span></div>
+        <div class="brand-title">OpenPHE Web Studio <span id="app-version" class="badge badge-teal">v0.1.5</span></div>
         <div class="brand-sub" id="backend-status">正在连接本地计算引擎...</div>
       </div>
     </div>
@@ -148,6 +148,20 @@
                 <select id="a-orient">
                   <option value="vertical">立式垂直安装</option>
                   <option value="horizontal">卧式水平安装</option>
+                </select>
+              </div>
+              <div class="field">
+                <label>热侧流向</label>
+                <select id="a-hdir">
+                  <option value="down">自上而下 (顺重力)</option>
+                  <option value="up">自下而上 (逆重力)</option>
+                </select>
+              </div>
+              <div class="field">
+                <label>冷侧流向</label>
+                <select id="a-cdir">
+                  <option value="up">自下而上 (逆重力)</option>
+                  <option value="down">自上而下 (顺重力)</option>
                 </select>
               </div>
               <div class="field" id="wrap-braze">

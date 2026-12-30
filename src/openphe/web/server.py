@@ -22,9 +22,10 @@ from ..properties.catalog import checked_solution_id
 
 import numpy as np
 from fastapi import FastAPI, HTTPException
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
+from pydantic import BaseModel, FiniteFloat
 
 from .. import __version__
 from ..correlations.references import LITERATURE_CATALOG
@@ -34,7 +35,7 @@ from ..correlations.validation import (
     run_experimental_validation,
 )
 from ..io.export import export_result_csv, export_result_excel
-from ..models.assembly import BRAZE_FILLERS, GASKET_MATERIALS
+from ..models.assembly import BRAZE_FILLERS, GASKET_MATERIALS, resolve_flow_directions
 from ..models.fluid_case import FLOW_UNITS, kgs_to_unit, unit_to_kgs
 from ..models.plate import PLATE_MATERIALS
 from ..models.plate_library import PlateLibrary, PlateLibraryEntry
@@ -51,7 +52,12 @@ from ..properties.catalog import (
 )
 from ..solver.partload import run_part_load_matrix
 from ..solver.segmented import SimulationResult, solve_project
-from ..solver.sizing import SizingRequest, screen_plate_library, size_single_plate
+from ..solver.sizing import (
+    SizingRequest,
+    prepare_library_screening_solver,
+    screen_plate_library,
+    size_single_plate,
+)
 
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
@@ -94,6 +100,7 @@ def _derived_geometry(proj: PHEProject) -> dict[str, Any]:
         ),
         "channel_area_ratio": round(p.channel_area_ratio, 3),
         "pass_label": ps.label,
+        "flow_directions": resolve_flow_directions(a, ps),
         "plate_warnings": p.validate(),
     }
 
@@ -130,41 +137,41 @@ def _serialize_result(proj: PHEProject, res: SimulationResult, engine: PropertyE
 class SizingPayload(BaseModel):
     strict_minimum: bool = False
     project: dict[str, Any]
-    mode: str = "single"            # "single" | "library"
-    type_filter: str = "all"        # "all" | "brazed" | "gasketed"
-    target_mode: str = "Q_kW"       # "Q_kW" | "T_hot_out" | "T_cold_out"
-    target_value: float = 180.0
-    safety_margin_pct: float = 10.0
+    mode: Literal["single", "library"] = "single"
+    type_filter: Literal["all", "brazed", "gasketed"] = "all"
+    target_mode: Literal["Q_kW", "T_hot_out", "T_cold_out"] = "Q_kW"
+    target_value: FiniteFloat = 180.0
+    safety_margin_pct: FiniteFloat = 10.0
     n_step: int = 2
     n_min: int = 10
     n_max: int = 160
-    dp_hot_max_kPa: float = 50.0
-    dp_cold_max_kPa: float = 50.0
+    dp_hot_max_kPa: FiniteFloat = 50.0
+    dp_cold_max_kPa: FiniteFloat = 50.0
     enforce_dp_limit: bool = True
 
 
 class SweepPayload(BaseModel):
     project: dict[str, Any]
-    var_code: str = "n_total"       # "n_total" | "hot_flow" | "cold_flow" | "beta" | "T_hot_in" | "cold_conc"
-    start: float = 20.0
-    end: float = 80.0
+    var_code: Literal["n_total", "hot_flow", "cold_flow", "beta", "T_hot_in", "cold_conc"] = "n_total"
+    start: FiniteFloat = 20.0
+    end: FiniteFloat = 80.0
     n_points: int = 7
 
 
 class PartLoadPayload(BaseModel):
     project: dict[str, Any]
-    control_mode: str = "both_variable"
+    control_mode: Literal["both_variable", "cold_variable", "hot_variable"] = "both_variable"
 
 
 class ConcPreviewPayload(BaseModel):
     fluid_id: str
     sol_key: str = ""
-    conc_val: float = 35.0
-    basis: str = "wt%"              # "wt%" | "vol%"
-    target_basis: Optional[str] = None
-    T_in_C: float = 10.0
-    P_in_kPa: float = 300.0
-    flow_value: float = 10.0
+    conc_val: FiniteFloat = 35.0
+    basis: Literal["wt%", "vol%"] = "wt%"
+    target_basis: Optional[Literal["wt%", "vol%"]] = None
+    T_in_C: FiniteFloat = 10.0
+    P_in_kPa: FiniteFloat = 300.0
+    flow_value: FiniteFloat = 10.0
     flow_unit: str = "m³/h"
     backend: str = "auto"
 
@@ -172,7 +179,7 @@ class ConcPreviewPayload(BaseModel):
 class PsatPayload(BaseModel):
     basis: Literal["bubble", "dew", "midpoint"] = "bubble"
     fluid_id: str
-    T_C: float = 5.0
+    T_C: FiniteFloat = 5.0
     backend: str = "auto"
 
 
@@ -244,6 +251,20 @@ def create_app() -> FastAPI:
     )
 
     app.add_middleware(_ApiBudget)
+
+    def _safe_validation_obj(obj: Any) -> Any:
+        if isinstance(obj, float):
+            return obj if math.isfinite(obj) else str(obj)
+        if isinstance(obj, dict):
+            return {k: _safe_validation_obj(v) for k, v in obj.items()}
+        if isinstance(obj, (list, tuple)):
+            return [_safe_validation_obj(v) for v in obj]
+        return obj
+
+    @app.exception_handler(RequestValidationError)
+    async def _validation_exception_handler(request: Request, exc: RequestValidationError) -> JSONResponse:
+        return JSONResponse(status_code=422, content={"detail": _safe_validation_obj(exc.errors())})
+
     snapshot_lock = threading.Lock()
     snapshots = OrderedDict()
 
@@ -524,13 +545,30 @@ def create_app() -> FastAPI:
                 enforce_dp_limit=payload.enforce_dp_limit,
                 strict_minimum=payload.strict_minimum,
             )
+            incomplete = False
+            evaluated_count = 1
+            total_matching = 1
             if payload.mode == "library":
                 with library_lock:
                     library.load()
-                    entries = list(library.entries)
-                if len(entries) > 60:
-                    entries = entries[:60]
-                cands = screen_plate_library(proj, entries, req, engine=eng, type_filter=payload.type_filter, cancel_check=_cancelled)
+                    all_entries = list(library.entries)
+                matching = [
+                    e for e in all_entries
+                    if (payload.type_filter == "all" or e.exchanger_type == payload.type_filter)
+                ]
+                total_matching = len(matching)
+                incomplete = total_matching > 60
+                entries = matching[:60]
+                evaluated_count = len(entries)
+                cands = screen_plate_library(
+                    proj,
+                    entries,
+                    req,
+                    engine=eng,
+                    type_filter=payload.type_filter,
+                    cancel_check=_cancelled,
+                    raise_on_cancel=True,
+                )
             else:
                 cands = [size_single_plate(proj, req, engine=eng, cancel_check=_cancelled)]
             out = []
@@ -549,8 +587,7 @@ def create_app() -> FastAPI:
                         adopted_proj.assembly.P_design_MPa = min(proj.assembly.P_design_MPa, c.source_entry.P_design_MPa)
                     else:
                         adopted_proj.assembly.P_design_MPa = c.source_entry.P_design_MPa
-                    if c.source_entry.is_calibrated:
-                        c.source_entry.apply_calibration_to_solver(adopted_proj.solver)
+                    adopted_proj.solver = prepare_library_screening_solver(proj.solver, c.source_entry)
                 out.append({
                     "plate_name": c.plate.name,
                     "exchanger_type": c.exchanger_type,
@@ -572,7 +609,12 @@ def create_app() -> FastAPI:
                     "source_entry": src_dict,
                     "adopted_project": adopted_proj.to_dict(),
                 })
-            return _sanitize_json({"candidates": out})
+            return _sanitize_json({
+                "candidates": out,
+                "incomplete": incomplete,
+                "evaluated_count": evaluated_count,
+                "total_matching": total_matching,
+            })
         except Exception as exc:
             raise _api_error(exc)
 

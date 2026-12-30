@@ -76,14 +76,9 @@ jobs:
           $env:OPENPHE_DISABLE_REFPROP = '1'
           $check = Start-Process -FilePath 'dist\OpenPHE\OpenPHE.exe' -ArgumentList '--self-test' -PassThru -Wait
           if ($check.ExitCode -ne 0) { throw "Frozen self-test failed ($($check.ExitCode))" }
-          $p = Start-Process -FilePath 'dist\OpenPHE\OpenPHE.exe' -PassThru -NoNewWindow
-          Start-Sleep -Seconds 6
-          if ($p.HasExited) {
-            Write-Error "OpenPHE.exe exited prematurely with code $($p.ExitCode)"
-            exit 1
-          }
-          Stop-Process -Id $p.Id -Force
-          Write-Host "SMOKE TEST PASSED: dist\OpenPHE\OpenPHE.exe"
+          $gui = Start-Process -FilePath 'dist\OpenPHE\OpenPHE.exe' -ArgumentList '--gui-smoke-coolprop' -PassThru -Wait
+          if ($gui.ExitCode -ne 0) { throw "Frozen CoolProp GUI smoke test failed ($($gui.ExitCode))" }
+          Write-Host "SMOKE TEST PASSED: dist\OpenPHE\OpenPHE.exe (--self-test & --gui-smoke-coolprop)"
 
       - name: Package OpenPHE-win64.zip
         shell: pwsh

@@ -452,10 +452,15 @@ def solve_project(
     # Integrate exactly one plate length per pass, including remainder cells.
     dz_c = [L_eff_m / c_pass_of_seg.count(k) for k in c_pass_of_seg]
     G_c_seg = [m_c / (max(1, ch_c_list[p]) * A_ch_c) for p in c_pass_of_seg]
-    s_h0 = 1.0 if asm.hot_flow_dir == "up" else -1.0
-    s_c0 = 1.0 if asm.cold_flow_dir == "up" else -1.0
-    s_h_seg = [s_h0 * (1.0 if (p % 2 == 0) else -1.0) for p in h_pass_of_seg]
-    s_c_seg = [s_c0 * (1.0 if (p % 2 == 0) else -1.0) for p in c_pass_of_seg]
+    from ..models.assembly import resolve_flow_directions
+
+    flow_info = resolve_flow_directions(asm, passes, n_pass_h_eff, n_pass_c_eff)
+    if flow_info["warning"]:
+        warnings.append(flow_info["warning"])
+    hot_pass_signs = flow_info["hot_pass_signs"]
+    cold_pass_signs = flow_info["cold_pass_signs"]
+    s_h_seg = [hot_pass_signs[p] for p in h_pass_of_seg]
+    s_c_seg = [cold_pass_signs[p] for p in c_pass_of_seg]
 
     R_wall = (plate.delta * 1e-3) / max(plate.k_wall, 1.0)
     R_fixed = R_wall + max(0.0, op.hot.R_fouling) + max(0.0, op.cold.R_fouling)
@@ -481,10 +486,12 @@ def solve_project(
 
     sat_cache: dict[tuple[str, float], Optional[SaturationState]] = {}
 
-    streams_reversed = st_h_in.T_C < st_c_in.T_C - 0.05
+    dT_inlet = st_h_in.T_C - st_c_in.T_C
+    streams_reversed = dT_inlet < -1e-6
+    is_isothermal = abs(dT_inlet) <= 1e-6
     if streams_reversed:
         warnings.append(f"冷热侧进口温度标反：热侧进口 ({st_h_in.T_C:.2f}°C) 低于冷侧进口 ({st_c_in.T_C:.2f}°C)，无法正向换热")
-    elif st_h_in.T_C <= st_c_in.T_C + 0.05:
+    elif is_isothermal:
         warnings.append(f"热侧进口温度 ({st_h_in.T_C:.2f}°C) 与冷侧进口温度 ({st_c_in.T_C:.2f}°C) 温差为零，无有效换热驱动力")
 
     # Helper: march along z=0..L for a given counter-flow trial Q (or parallel-flow)
@@ -494,6 +501,7 @@ def solve_project(
         P_c_prof: list[float],
         is_counter: bool,
         n_sub: int = 2,
+        force_zero_flux: bool = False,
     ) -> tuple[float, list[SegmentResult], FluidState, FluidState, float, float]:
         """March all N segments from z=0 (hot inlet) to z=L (hot outlet).
 
@@ -501,7 +509,7 @@ def solve_project(
         """
         H_h = st_h_in.h
         T_h_guess = st_h_in.T_C
-        if is_counter:
+        if is_counter and not force_zero_flux:
             H_c = st_c_in.h + Q_trial / m_c
             T_c_guess = min(st_h_in.T_C, st_c_in.T_C + 20.0)
         else:
@@ -512,7 +520,11 @@ def solve_project(
         dp_h_cum_Pa = 0.0
         dp_c_segs_Pa: list[float] = []
         st_h_cur = st_h_in
-        st_c_cur = eng.state_HP(op.cold.fluid_id, H_c, P_c_prof[0], T_c_guess) if is_counter else st_c_in
+        st_c_cur = (
+            eng.state_HP(op.cold.fluid_id, H_c, P_c_prof[0], T_c_guess)
+            if (is_counter and not force_zero_flux)
+            else st_c_in
+        )
         st_c_at_z0 = st_c_cur
         q_flux_prev = 15000.0
         pinch_hit = False
@@ -524,13 +536,16 @@ def solve_project(
             Gc_i = G_c_seg[i]
 
             dT_start = st_h_cur.T_C - st_c_cur.T_C
-            if dT_start <= 1e-5:
+            if force_zero_flux or dT_start <= 1e-6:
                 q_seg = 0.0
-                h_h, dph_i, Re_h = _local_htc_and_dp("hot", op.hot, st_h_cur, Gh_i, dz_h[i], 1000.0, project, eng, sat_cache)
-                h_c, dpc_i, Re_c = _local_htc_and_dp("cold", op.cold, st_c_cur, Gc_i, dz_c[i], 1000.0, project, eng, sat_cache)
+                st_h_mid = eng.state_HP(op.hot.fluid_id, H_h, Ph_i, st_h_cur.T_C) if force_zero_flux else st_h_cur
+                st_c_mid = eng.state_HP(op.cold.fluid_id, H_c, Pc_i, st_c_cur.T_C) if force_zero_flux else st_c_cur
+                h_h, dph_i, Re_h = _local_htc_and_dp("hot", op.hot, st_h_mid, Gh_i, dz_h[i], 1000.0, project, eng, sat_cache)
+                h_c, dpc_i, Re_c = _local_htc_and_dp("cold", op.cold, st_c_mid, Gc_i, dz_c[i], 1000.0, project, eng, sat_cache)
                 U_i = F_eff_active / (1.0 / max(h_h, 1.0) + R_fixed + 1.0 / max(h_c, 1.0))
-                st_h_mid, st_c_mid = st_h_cur, st_c_cur
-                st_h_next, st_c_next = st_h_cur, st_c_cur
+                st_h_next, st_c_next = st_h_mid, st_c_mid
+                if force_zero_flux and i == 0 and is_counter:
+                    st_c_at_z0 = st_c_mid
             else:
                 # Smooth cell balance with strict non-crossing exit-face bisection (continuous across phase boundaries)
                 q_seg = 0.0
@@ -1205,17 +1220,16 @@ def solve_project(
         _check_cancel()
         p_c_out_est = P_c_prof[0] if is_counter else P_c_prof[-1]
         Q_max = _compute_Q_max(P_h_prof[-1], p_c_out_est)
-        if st_h_in.T_C <= st_c_in.T_C + 0.05:
+        if is_isothermal or streams_reversed:
             best_Q = 0.0
-            _, segs, st_h_out, st_c_out, dp_h_fric_Pa, dp_c_fric_Pa = march_profile(0.0, P_h_prof, P_c_prof, is_counter)
-            if segs:
-                losses_h = measured_losses(op.hot, m_h, plate.hot_channel.A_port_m2, st_h_in, st_h_out, h_pass_of_seg, "hot")
-                losses_c = measured_losses(op.cold, m_c, plate.cold_channel.A_port_m2, st_c_in, st_c_out, c_pass_of_seg, "cold")
-            pressure_ok = not streams_reversed
+            solver_method = "isothermal" if is_isothermal else "reversed"
+            cell_res_pct = 0.0
+            _, segs, st_h_out, st_c_out, dp_h_fric_Pa, dp_c_fric_Pa = march_profile(
+                0.0, P_h_prof, P_c_prof, is_counter, n_sub=1, force_zero_flux=True
+            )
+            total_evals += 1
             converged = not streams_reversed
-            break
-
-        if not is_counter:
+        elif not is_counter:
             converged = True
             solver_method = "parallel"
             cell_res_pct = 0.0
@@ -1390,29 +1404,53 @@ def solve_project(
             new_P_h: list[float] = [P_h_ch_in] * N
             new_P_c: list[float] = [P_c_ch_in] * N
             profile_valid = True
-            grav_h_cum = 0.0
+            prev_fric_h = 0.0
+            prev_grav_h = 0.0
+            prev_acc_h = 0.0
+            turn_h_cum = 0.0
             for idx in range(N):
-                if asm.orientation != "horizontal":
-                    grav_h_cum += segs[idx].rho_hot * 9.81 * dz_h[idx] * s_h_seg[idx] / 1000.0
-                acc_h_i = ((G_h_seg[idx] ** 2) / max(st_h_out.rho if idx == N - 1 else segs[idx].rho_hot, 0.1) - (G_h_seg[0] ** 2) / max(st_h_in.rho, 0.1)) / 1000.0
-                if losses_h and idx and h_pass_of_seg[idx] != h_pass_of_seg[idx-1]:
-                    dp_h_in_port_kPa += losses_h[f"turn_{h_pass_of_seg[idx]}"]
-                p_raw = P_h_ch_in - dp_h_in_port_kPa - segs[idx].dP_hot_cum_kPa - grav_h_cum - acc_h_i
-                profile_valid = profile_valid and math.isfinite(p_raw) and p_raw >= 10.0
+                if losses_h and idx and h_pass_of_seg[idx] != h_pass_of_seg[idx - 1]:
+                    turn_h_cum += losses_h[f"turn_{h_pass_of_seg[idx]}"]
+                p_in_face_h = P_h_ch_in - dp_h_in_port_kPa - turn_h_cum - prev_fric_h - prev_grav_h - prev_acc_h
+                cur_fric_h = segs[idx].dP_hot_cum_kPa
+                cur_grav_h = prev_grav_h + (
+                    segs[idx].rho_hot * 9.81 * dz_h[idx] * s_h_seg[idx] / 1000.0
+                    if asm.orientation != "horizontal" else 0.0
+                )
+                cur_acc_h = (
+                    (G_h_seg[idx] ** 2) / max(st_h_out.rho if idx == N - 1 else segs[idx].rho_hot, 0.1)
+                    - (G_h_seg[0] ** 2) / max(st_h_in.rho, 0.1)
+                ) / 1000.0
+                p_out_face_h = P_h_ch_in - dp_h_in_port_kPa - turn_h_cum - cur_fric_h - cur_grav_h - cur_acc_h
+                p_raw = 0.5 * (p_in_face_h + p_out_face_h)
+                profile_valid = profile_valid and math.isfinite(p_out_face_h) and p_out_face_h >= 10.0 and math.isfinite(p_raw) and p_raw >= 10.0
                 new_P_h[idx] = max(10.0, p_raw)
+                prev_fric_h, prev_grav_h, prev_acc_h = cur_fric_h, cur_grav_h, cur_acc_h
 
-            grav_c_cum = 0.0
+            prev_fric_c = 0.0
+            prev_grav_c = 0.0
+            prev_acc_c = 0.0
+            turn_c_cum = 0.0
             G_c_in_val = G_c_seg[-1] if is_counter else G_c_seg[0]
             c_indices = range(N - 1, -1, -1) if is_counter else range(N)
             for idx in c_indices:
-                if asm.orientation != "horizontal":
-                    grav_c_cum += segs[idx].rho_cold * 9.81 * dz_c[idx] * s_c_seg[idx] / 1000.0
-                acc_c_i = ((G_c_seg[idx] ** 2) / max(st_c_out.rho if idx == (0 if is_counter else N - 1) else segs[idx].rho_cold, 0.1) - (G_c_in_val ** 2) / max(st_c_in.rho, 0.1)) / 1000.0
-                if losses_c and idx != c_indices[0] and c_pass_of_seg[idx] != c_pass_of_seg[idx-c_indices.step]:
-                    dp_c_in_port_kPa += losses_c[f"turn_{c_pass_of_seg[idx]}"]
-                p_raw = P_c_ch_in - dp_c_in_port_kPa - segs[idx].dP_cold_cum_kPa - grav_c_cum - acc_c_i
-                profile_valid = profile_valid and math.isfinite(p_raw) and p_raw >= 10.0
+                if losses_c and idx != c_indices[0] and c_pass_of_seg[idx] != c_pass_of_seg[idx - c_indices.step]:
+                    turn_c_cum += losses_c[f"turn_{c_pass_of_seg[idx]}"]
+                p_in_face_c = P_c_ch_in - dp_c_in_port_kPa - turn_c_cum - prev_fric_c - prev_grav_c - prev_acc_c
+                cur_fric_c = segs[idx].dP_cold_cum_kPa
+                cur_grav_c = prev_grav_c + (
+                    segs[idx].rho_cold * 9.81 * dz_c[idx] * s_c_seg[idx] / 1000.0
+                    if asm.orientation != "horizontal" else 0.0
+                )
+                cur_acc_c = (
+                    (G_c_seg[idx] ** 2) / max(st_c_out.rho if idx == (0 if is_counter else N - 1) else segs[idx].rho_cold, 0.1)
+                    - (G_c_in_val ** 2) / max(st_c_in.rho, 0.1)
+                ) / 1000.0
+                p_out_face_c = P_c_ch_in - dp_c_in_port_kPa - turn_c_cum - cur_fric_c - cur_grav_c - cur_acc_c
+                p_raw = 0.5 * (p_in_face_c + p_out_face_c)
+                profile_valid = profile_valid and math.isfinite(p_out_face_c) and p_out_face_c >= 10.0 and math.isfinite(p_raw) and p_raw >= 10.0
                 new_P_c[idx] = max(10.0, p_raw)
+                prev_fric_c, prev_grav_c, prev_acc_c = cur_fric_c, cur_grav_c, cur_acc_c
 
             max_dp_change = max(
                 max(abs(a - b) for a, b in zip(new_P_h, P_h_prof)),
@@ -1420,6 +1458,12 @@ def solve_project(
             )
             P_h_prof = [0.75 * a + 0.25 * b for a, b in zip(new_P_h, P_h_prof)] if outer >= 1 else new_P_h
             P_c_prof = [0.75 * a + 0.25 * b for a, b in zip(new_P_c, P_c_prof)] if outer >= 1 else new_P_c
+
+            if is_isothermal or streams_reversed:
+                if outer >= 1 and max_dp_change < 0.25:
+                    pressure_ok = not streams_reversed
+                    break
+                continue
 
             U_bare_0 = sum(
                 1.0 / (1.0 / max(s.h_hot, 1.0) + R_fixed + 1.0 / max(s.h_cold, 1.0))
@@ -1499,20 +1543,25 @@ def solve_project(
     if not mp_net_converged:
         warnings.append("多流程等效网络反演未完全收敛或超出单程并流理论极限，请谨慎复核该多流程布置")
 
-    # 3. Final KPIs, independent energy balance check, pressure drop breakdown, and 3-zone stats
+    # 3. Final KPIs, universal independent energy balance audit, pressure drop breakdown, and 3-zone stats
     Q_h = m_h * (st_h_in.h - st_h_out.h)
     Q_c = m_c * (st_c_out.h - st_c_in.h)
     Q_seg_sum = sum(s.Q_seg_W for s in segs)
-    if st_h_in.T_C <= st_c_in.T_C + 0.05 or abs(Q_seg_sum) < 1e-3:
-        Q_total = max(0.0, Q_seg_sum)
-        eb_err = 0.0
+    err_W = max(abs(Q_h - Q_c), abs(Q_h - Q_seg_sum), abs(Q_c - Q_seg_sum))
+    scale_W = max(abs(Q_h), abs(Q_c), abs(Q_seg_sum))
+    if is_isothermal or streams_reversed:
+        Q_total = 0.0
+    elif Q_h > 0.0 and Q_c > 0.0:
+        Q_total = 0.5 * (Q_h + Q_c)
     else:
-        Q_total = 0.5 * (Q_h + Q_c) if (Q_h > 0 and Q_c > 0) else Q_seg_sum
-        # Independent check comparing terminal enthalpy balance against integrated segment flux
-        eb_err = 100.0 * max(abs(Q_h - Q_c), abs(Q_h - Q_seg_sum), abs(Q_c - Q_seg_sum)) / max(abs(Q_total), 1e-3)
+        Q_total = max(0.0, Q_seg_sum)
+    # Universal absolute + relative energy conservation check (never zeroed for small positive dT)
+    energy_ok = err_W <= (0.5 + 0.01 * scale_W)
+    eb_err = (100.0 * err_W / scale_W) if scale_W > 1e-6 else (0.0 if err_W <= 1e-6 else 100.0)
+
     # Enforce strict convergence & 2nd-law thermodynamics audit (covers BOTH counter-flow and parallel-flow + internal min dT)
     min_seg_dT = min((s.T_hot_C - s.T_cold_C for s in segs), default=0.0)
-    if st_h_in.T_C > st_c_in.T_C + 0.05:
+    if dT_inlet > 1e-6:
         if is_counter:
             second_law_bad = (
                 st_c_out.T_C > st_h_in.T_C + 0.005
@@ -1528,7 +1577,7 @@ def solve_project(
             )
     else:
         second_law_bad = streams_reversed
-    if eb_err > 1.0 or second_law_bad:
+    if (not energy_ok) or second_law_bad:
         converged = False
 
     # Port, distributor, acceleration, gravity pressure drops
@@ -1552,8 +1601,8 @@ def solve_project(
         dp_h_grav_Pa = sum(segs[idx].rho_hot * 9.81 * dz_h[idx] * s_h_seg[idx] for idx in range(N))
         dp_c_grav_Pa = sum(segs[idx].rho_cold * 9.81 * dz_c[idx] * s_c_seg[idx] for idx in range(N))
     else:
-        dp_h_grav_Pa = gravity_pressure_drop_Pa(rho_h_mean, L_eff_m, flow_upward=(asm.hot_flow_dir == "up")) if (n_pass_h_eff % 2 == 1) else 0.0
-        dp_c_grav_Pa = gravity_pressure_drop_Pa(rho_c_mean, L_eff_m, flow_upward=(asm.cold_flow_dir == "up")) if (n_pass_c_eff % 2 == 1) else 0.0
+        dp_h_grav_Pa = gravity_pressure_drop_Pa(rho_h_mean, L_eff_m, flow_upward=(flow_info["hot_flow_dir"] == "up")) if (n_pass_h_eff % 2 == 1) else 0.0
+        dp_c_grav_Pa = gravity_pressure_drop_Pa(rho_c_mean, L_eff_m, flow_upward=(flow_info["cold_flow_dir"] == "up")) if (n_pass_c_eff % 2 == 1) else 0.0
 
     dp_hot = PressureDropBreakdown(
         friction_kPa=dp_h_fric_Pa / 1000.0,

@@ -47,8 +47,11 @@ def export_result_excel(project: PHEProject, result: SimulationResult, filepath:
     if p.thermal_mixing:
         fh, fm, fl = p.normalized_mixing_fractions()
         geom_mode += f" | H/M/L 混装 ({fh*100:.0f}%/{fm*100:.0f}%/{fl*100:.0f}%)"
+    from ..models.assembly import resolve_flow_directions
+
     orient_str = "立式" if a.orientation == "vertical" else "卧式"
-    flow_dir_str = f"热{'向下' if a.hot_flow_dir == 'down' else '向上'} / 冷{'向上' if a.cold_flow_dir == 'up' else '向下'}"
+    fdir = resolve_flow_directions(a, ps)
+    flow_dir_str = f"热{'向下' if fdir['hot_flow_dir'] == 'down' else '向上'} / 冷{'向上' if fdir['cold_flow_dir'] == 'up' else '向下'}"
     frz_h_txt = (
         f"冰点 {result.T_freeze_hot_C:.1f}°C | 壁温min {result.T_wall_hot_min_C:.2f}°C (裕度 {result.freeze_margin_hot_K:+.1f} K)"
         if result.T_freeze_hot_C is not None and result.freeze_margin_hot_K is not None

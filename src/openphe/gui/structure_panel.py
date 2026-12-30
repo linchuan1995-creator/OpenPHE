@@ -313,6 +313,9 @@ class StructurePanel(QWidget):
             w.currentIndexChanged.connect(self._on_changed)
         self.ed_plate_name.textChanged.connect(self._on_changed)
         self.cmb_type.currentIndexChanged.connect(self._sync_exchanger_type_visibility)
+        self.cmb_arr.currentIndexChanged.connect(self._sync_vertical_flow_dirs)
+        self.cmb_hdir.currentIndexChanged.connect(self._sync_vertical_flow_dirs)
+        self.cmb_orient.currentIndexChanged.connect(self._sync_vertical_flow_dirs)
         self.chk_asym.toggled.connect(self._on_asym_toggled)
         self.chk_mix.toggled.connect(self._on_mix_toggled)
 
@@ -320,6 +323,24 @@ class StructurePanel(QWidget):
         self._sync_asym_visibility()
         self._sync_mix_visibility()
         self._refresh_derived()
+
+    def _sync_vertical_flow_dirs(self) -> None:
+        if self._loading:
+            return
+        if str(self.cmb_orient.currentData() or "vertical") != "vertical":
+            return
+        arr = str(self.cmb_arr.currentData() or "counter")
+        hdir = str(self.cmb_hdir.currentData() or "down")
+        expected_c = hdir if arr == "parallel" else ("up" if hdir == "down" else "down")
+        idx = self.cmb_cdir.findData(expected_c)
+        if idx >= 0 and self.cmb_cdir.currentIndex() != idx:
+            self._loading = True
+            try:
+                self.cmb_cdir.setCurrentIndex(idx)
+            finally:
+                self._loading = False
+            self._refresh_derived()
+            self.structureChanged.emit()
 
     def _on_mix_toggled(self) -> None:
         self._sync_mix_visibility()

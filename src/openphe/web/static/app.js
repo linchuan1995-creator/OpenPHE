@@ -152,6 +152,15 @@ function projectToForm(proj) {
   $('ps-nc').value = ps.n_pass_cold || 1;
   $('a-nozzle').value = ps.nozzle_layout || 'U';
   $('a-orient').value = a.orientation || 'vertical';
+  if ($('a-hdir')) $('a-hdir').value = a.hot_flow_dir || 'down';
+  if ($('a-cdir')) {
+    const arr = ps.arrangement || 'counter';
+    const hDir = a.hot_flow_dir === 'up' ? 'up' : 'down';
+    const defCold = (a.orientation !== 'horizontal')
+      ? (arr === 'parallel' ? hDir : (hDir === 'down' ? 'up' : 'down'))
+      : (a.cold_flow_dir || 'up');
+    $('a-cdir').value = a.cold_flow_dir || defCold;
+  }
   const bfRaw = String(a.braze_filler || 'Cu').trim();
   const bfUpper = bfRaw.toUpperCase();
   const bfCode = ['Cu', 'Ni', 'SS', 'Al'].includes(bfRaw) ? bfRaw
@@ -266,6 +275,8 @@ function formToProject() {
   a.n_total = Math.max(4, parseInt($('a-ntotal').value, 10) || 40);
   ps.nozzle_layout = $('a-nozzle').value;
   a.orientation = $('a-orient').value;
+  if ($('a-hdir')) a.hot_flow_dir = $('a-hdir').value || 'down';
+  if ($('a-cdir')) a.cold_flow_dir = $('a-cdir').value || 'up';
   a.braze_filler = $('a-braze').value || 'Cu';
   a.gasket_material = $('a-gasket').value;
   a.P_design_MPa = numOr($('a-pdes').value, 3.0);
@@ -561,7 +572,11 @@ function applyLibraryEntry(entry, opts = {}) {
   if (state.beforePlateCalibration) {
     Object.assign(proj.solver, state.beforePlateCalibration);
     state.beforePlateCalibration = null;
+  } else if (proj.solver.calib_source_plate && proj.solver.calib_base_snapshot) {
+    Object.assign(proj.solver, proj.solver.calib_base_snapshot);
   }
+  proj.solver.calib_source_plate = '';
+  proj.solver.calib_base_snapshot = {};
   const isCalib = Boolean(!entry.calibration_stale && (entry.is_calibrated || (entry.calib_mode && entry.calib_mode !== 'generic')));
   const cC = entry.custom_C ?? entry.calib_custom_C;
   const cm = entry.custom_m ?? entry.calib_custom_m;
@@ -569,9 +584,12 @@ function applyLibraryEntry(entry, opts = {}) {
   const cK1 = entry.custom_K1 ?? entry.calib_custom_K1;
   const cn1 = entry.custom_n1 ?? entry.calib_custom_n1;
   if (isCalib) {
-    state.beforePlateCalibration = Object.fromEntries(
+    const baseSnap = Object.fromEntries(
       ['sp_corr_hot','sp_corr_cold','calib_ht_scale','calib_dp_scale','custom_C','custom_m','custom_n','custom_K1','custom_n1']
-        .map(k => [k,proj.solver[k]]));
+        .map(k => [k, proj.solver[k]]));
+    state.beforePlateCalibration = baseSnap;
+    proj.solver.calib_base_snapshot = structuredClone(baseSnap);
+    proj.solver.calib_source_plate = `${entry.exchanger_type}:${entry.plate.name}`;
     if (entry.calib_mode === 'scale') {
       proj.solver.calib_ht_scale = numOr(entry.calib_ht_scale, 1.0);
       proj.solver.calib_dp_scale = numOr(entry.calib_dp_scale, 1.0);
@@ -624,7 +642,9 @@ async function runSizing(mode) {
   try {
     const res = await api('/api/sizing', { method: 'POST', body: JSON.stringify(payload) });
     state.sizingCandidates = res.candidates || [];
-    $('sz-count').textContent = `共 ${state.sizingCandidates.length} 个候选方案`;
+    $('sz-count').textContent = res.incomplete
+      ? `已评估 ${res.evaluated_count} / ${res.total_matching} 个匹配板型（未穷举，单次上限 60）`
+      : `共 ${state.sizingCandidates.length} 个候选方案`;
     $('sizing-tbody').innerHTML = state.sizingCandidates.map((c, idx) => `
       <tr>
         <td><b>${escapeHtml(c.plate_name)}</b></td>
@@ -970,6 +990,23 @@ function bindEvents() {
   $('cad-iso').onclick = () => viewer?.resetCamera('iso');
   $('cad-front').onclick = () => viewer?.resetCamera('front');
   $('cad-side').onclick = () => viewer?.resetCamera('side');
+
+  // Auto-sync vertical cold_flow_dir when arrangement or hot_flow_dir changes (#09)
+  const syncWebFlowDirs = () => {
+    if (!$('a-orient') || !$('a-hdir') || !$('a-cdir') || !$('ps-arr')) return;
+    if ($('a-orient').value === 'vertical') {
+      const hDir = $('a-hdir').value === 'up' ? 'up' : 'down';
+      const arr = $('ps-arr').value || 'counter';
+      $('a-cdir').value = arr === 'parallel' ? hDir : (hDir === 'down' ? 'up' : 'down');
+    }
+    try {
+      const proj = formToProject();
+      viewer?.setData(proj, state.result, state.derived);
+    } catch (_) {}
+  };
+  ['ps-arr', 'a-hdir', 'a-orient', 'a-cdir'].forEach((id) => {
+    if ($(id)) $(id).addEventListener('change', syncWebFlowDirs);
+  });
 
   // Sizing, Validation, Sweep, Partload
   $('btn-size-single').onclick = () => runSizing('single');

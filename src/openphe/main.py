@@ -86,29 +86,41 @@ def main() -> int:
 
     win = MainWindow()
     win.show()
-    if "--gui-smoke" in sys.argv:
+    if "--gui-smoke" in sys.argv or "--gui-smoke-coolprop" in sys.argv:
         from PySide6.QtCore import QTimer
         from openphe.models.project import make_template_project
+
+        coolprop_only = "--gui-smoke-coolprop" in sys.argv
 
         def smoke():
             try:
                 project = make_template_project("glycol_chiller")
-                project.solver.property_backend = "refprop"
+                project.solver.property_backend = "coolprop" if coolprop_only else "refprop"
                 win.load_project(project)
                 engine = win._get_engine()
                 water = engine.state_TP("Water", 25, 300)
-                if not water.backend_used.startswith("REFPROP") or engine.mode != "refprop":
-                    raise RuntimeError("Expected native REFPROP")
+                if coolprop_only:
+                    if engine.mode != "coolprop" or not water.backend_used.lower().startswith("coolprop"):
+                        raise RuntimeError(
+                            f"Expected CoolProp backend, got mode={engine.mode!r}, used={water.backend_used!r}"
+                        )
+                else:
+                    if not water.backend_used.startswith("REFPROP") or engine.mode != "refprop":
+                        raise RuntimeError("Expected native REFPROP")
                 result = win.run_simulation_sync()
                 if not result.converged or result.Q_total_kW <= 0:
                     raise RuntimeError(str(result.warnings))
                 win.run_simulation_async()
                 worker = win._worker
-                worker.requestInterruption()
+                if worker is not None:
+                    worker.requestInterruption()
                 win.close()
-                if worker.isRunning():
+                if worker is not None and worker.isRunning():
+                    worker.wait(5000)
+                if worker is not None and worker.isRunning():
                     raise RuntimeError("Worker did not stop")
-                print(water.backend_used, result.Q_total_kW, win.devicePixelRatioF())
+                tag = "GUI_SMOKE_COOLPROP_OK" if coolprop_only else "GUI_SMOKE_OK"
+                print(tag, water.backend_used, f"Q={result.Q_total_kW:.3f}kW", win.devicePixelRatioF(), flush=True)
                 app.exit(0)
             except Exception:
                 import traceback
