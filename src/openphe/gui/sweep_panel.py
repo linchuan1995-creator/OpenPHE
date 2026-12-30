@@ -76,11 +76,12 @@ class _SweepWorker(QThread):
             try:
                 proj, v_actual = prepare_sweep_point(self._base, self._code, float(val), mesh_mode=self._mesh_mode)
                 r = solve_project(proj, self._eng, cancel_check=self.isInterruptionRequested)
-                usable = bool(r.converged and r.design_limits_ok and r.property_domain_valid)
+                dp_ok = bool(r.dp_limits_ok)
+                usable = bool(r.converged and r.design_limits_ok and r.property_domain_valid and dp_ok)
                 rows.append((
                     v_actual, r.Q_total_kW, r.U_avg, r.T_hot_out_C, r.T_cold_out_C,
                     r.dp_hot.hydraulic_kPa, r.dp_cold.hydraulic_kPa, r.converged,
-                    r.design_limits_ok, r.property_domain_valid, usable, len(r.segments), list(r.warnings[:3]),
+                    r.design_limits_ok, r.property_domain_valid, usable, len(r.segments), list(r.warnings), dp_ok,
                 ))
             except InterruptedError:
                 self.finishedOk.emit(rows, True)
@@ -371,11 +372,12 @@ class SweepPanel(QWidget):
         for val in xs:
             proj, v_actual = prepare_sweep_point(base, code, float(val), mesh_mode=mesh_mode)
             r = solve_project(proj, eng)
-            usable = bool(r.converged and r.design_limits_ok and r.property_domain_valid)
+            dp_ok = bool(r.dp_limits_ok)
+            usable = bool(r.converged and r.design_limits_ok and r.property_domain_valid and dp_ok)
             self._rows.append((
                 v_actual, r.Q_total_kW, r.U_avg, r.T_hot_out_C, r.T_cold_out_C,
                 r.dp_hot.hydraulic_kPa, r.dp_cold.hydraulic_kPa, r.converged,
-                r.design_limits_ok, r.property_domain_valid, usable, len(r.segments), list(r.warnings[:3]),
+                r.design_limits_ok, r.property_domain_valid, usable, len(r.segments), list(r.warnings), dp_ok,
             ))
         self._render_sweep_rows()
 
@@ -391,17 +393,27 @@ class SweepPanel(QWidget):
             conv_ok = bool(tup[7]) if len(tup) > 7 else True
             lim_ok = bool(tup[8]) if len(tup) > 8 else True
             dom_ok = bool(tup[9]) if len(tup) > 9 else True
-            usable = bool(tup[10]) if len(tup) > 10 else (conv_ok and lim_ok and dom_ok)
+            dp_ok = bool(tup[13]) if len(tup) > 13 else True
+            usable = bool(tup[10]) if len(tup) > 10 else (conv_ok and lim_ok and dom_ok and dp_ok)
             n_seg = int(tup[11]) if len(tup) > 11 else 0
             warns = list(tup[12]) if len(tup) > 12 else []
             if not conv_ok:
                 status_txt = "⚠未收敛"
-            elif not usable:
+            elif not lim_ok or not dom_ok:
                 status_txt = "⚠超限"
+            elif not dp_ok:
+                status_txt = "⚠压降超限"
+            elif not usable:
+                status_txt = "⚠不可用"
             else:
                 status_txt = "✓"
             it_c = QTableWidgetItem(status_txt)
-            tip_parts = [f"分段数={n_seg}" if n_seg else "", f"设计限值={'通过' if lim_ok else '超限'}", f"物性域={'正常' if dom_ok else '越界'}"]
+            tip_parts = [
+                f"分段数={n_seg}" if n_seg else "",
+                f"设计限值={'通过' if lim_ok else '超限'}",
+                f"压降限值={'达标' if dp_ok else '超限'}",
+                f"物性域={'正常' if dom_ok else '越界'}",
+            ]
             if warns:
                 tip_parts.append(" | ".join(warns))
             it_c.setToolTip(" · ".join(p for p in tip_parts if p))
@@ -473,7 +485,10 @@ class SweepPanel(QWidget):
         self.tbl_pl.setRowCount(len(pts))
         for r, pt in enumerate(pts):
             frz = f"{pt.min_freeze_margin_K:+.1f}" if pt.min_freeze_margin_K is not None else "-"
-            status_txt = "⚠未收敛" if not pt.converged else ("✓" if pt.usable else "⚠超限")
+            status_txt = (
+                "⚠未收敛" if not pt.converged
+                else ("✓" if pt.usable else ("⚠压降超限" if (pt.design_limits_ok and pt.property_domain_valid and not pt.dp_limits_ok) else "⚠超限"))
+            )
             vals = [
                 f"{pt.load_pct:.0f}%", f"{pt.Q_kW:.2f}", f"{pt.U_avg:.0f}",
                 f"{pt.T_hot_out_C:.2f}", f"{pt.T_cold_out_C:.2f}",
@@ -484,9 +499,13 @@ class SweepPanel(QWidget):
             for c, txt in enumerate(vals):
                 it = QTableWidgetItem(txt)
                 if c == 10:
-                    tip = f"分段数={pt.n_segments} · 设计限值={'通过' if pt.design_limits_ok else '超限'} · 物性域={'正常' if pt.property_domain_valid else '越界'}"
+                    tip = (
+                        f"分段数={pt.n_segments} · 设计限值={'通过' if pt.design_limits_ok else '超限'}"
+                        f" · 压降限值={'达标' if pt.dp_limits_ok else '超限'}"
+                        f" · 物性域={'正常' if pt.property_domain_valid else '越界'}"
+                    )
                     if pt.warnings:
-                        tip += " · " + " | ".join(pt.warnings[:3])
+                        tip += " · " + " | ".join(pt.warnings)
                     it.setToolTip(tip)
                 it.setFlags(it.flags() & ~Qt.ItemFlag.ItemIsEditable)
                 self.tbl_pl.setItem(r, c, it)
@@ -523,17 +542,18 @@ class SweepPanel(QWidget):
             w = csv.writer(f)
             w.writerow([
                 self._last_sweep_label, "Q_kW", "U_Wm2K", "T_hot_out_C", "T_cold_out_C",
-                "dP_hot_kPa", "dP_cold_kPa", "converged", "design_limits_ok",
+                "dP_hot_kPa", "dP_cold_kPa", "converged", "design_limits_ok", "dp_limits_ok",
                 "property_domain_valid", "usable", "n_segments", "warnings",
             ])
             for row in self._rows:
                 conv_flag = "1" if (len(row) <= 7 or row[7]) else "0"
                 lim_flag = "1" if (len(row) <= 8 or row[8]) else "0"
+                dp_flag = "1" if (len(row) <= 13 or row[13]) else "0"
                 dom_flag = "1" if (len(row) <= 9 or row[9]) else "0"
                 use_flag = "1" if (len(row) <= 10 or row[10]) else "0"
                 n_seg = str(row[11]) if len(row) > 11 else ""
                 warns = " | ".join(row[12]) if len(row) > 12 else ""
-                w.writerow([f"{v:.4f}" for v in row[:7]] + [conv_flag, lim_flag, dom_flag, use_flag, n_seg, warns])
+                w.writerow([f"{v:.4f}" for v in row[:7]] + [conv_flag, lim_flag, dp_flag, dom_flag, use_flag, n_seg, warns])
         QMessageBox.information(self, "导出成功", f"已保存到:\n{fp}")
 
     def _export_partload_csv(self) -> None:

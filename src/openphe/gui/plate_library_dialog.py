@@ -163,9 +163,17 @@ class PlateLibraryDialog(QDialog):
         if self._current_entry is None:
             return
         try:
-            self.library.upsert(self._current_entry)
+            saved, preserved = self.library.upsert_from_payload(
+                self._current_entry.to_dict(),
+                allow_rating_overwrite=False,
+            )
             self._refresh_table()
-            QMessageBox.information(self, "已存入板片库", f"已将「{self._current_entry.plate.name}」保存到开放板片库:\n{self.library.path}")
+            extra = (
+                f"\n（已保留原有额定限值：{saved.n_min}–{saved.n_max} 片，{saved.P_design_MPa:.2f} MPa）"
+                if preserved
+                else ""
+            )
+            QMessageBox.information(self, "已存入板片库", f"已将「{saved.plate.name}」保存到开放板片库:\n{self.library.path}{extra}")
         except Exception as exc:
             QMessageBox.warning(self, "保存失败", f"无法写入板片库文件：\n{exc}")
 

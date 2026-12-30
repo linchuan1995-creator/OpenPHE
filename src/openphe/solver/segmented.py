@@ -207,16 +207,35 @@ class SimulationResult:
     multipass_inversion_ok: bool = True
     multipass_note: str = ""
     design_limits_ok: bool = False
+    dp_limits_ok: bool = True
     property_domain_valid: bool = True  # False if final states used extrapolated/out-of-domain properties or invalid pressure
     energy_balance_err_W: float = 0.0
     h_hot_in_J_kg: float = 0.0
     h_hot_out_J_kg: float = 0.0
     h_cold_in_J_kg: float = 0.0
     h_cold_out_J_kg: float = 0.0
+    # Separated post-distributor channel inlet states (equal to nozzle inlet when dP_distributor == 0) (R6-08)
+    P_hot_channel_in_kPa: float = 0.0
+    T_hot_channel_in_C: float = 0.0
+    h_hot_channel_in_J_kg: float = 0.0
+    x_hot_channel_in: float = -1.0
+    phase_hot_channel_in: str = ""
+    P_cold_channel_in_kPa: float = 0.0
+    T_cold_channel_in_C: float = 0.0
+    h_cold_channel_in_J_kg: float = 0.0
+    x_cold_channel_in: float = -1.0
+    phase_cold_channel_in: str = ""
+    # True channel exit face states (before exit nozzle/collector loss, flashed at exit face pressure) (R6-08)
     T_hot_channel_out_C: float = 0.0
     T_cold_channel_out_C: float = 0.0
     P_hot_channel_out_kPa: float = 0.0
     P_cold_channel_out_kPa: float = 0.0
+    h_hot_channel_out_J_kg: float = 0.0
+    h_cold_channel_out_J_kg: float = 0.0
+    x_hot_channel_out: float = -1.0
+    x_cold_channel_out: float = -1.0
+    phase_hot_channel_out: str = ""
+    phase_cold_channel_out: str = ""
 
     @property
     def Q_total_kW(self) -> float:
@@ -261,6 +280,19 @@ def _resolve_inlet_state(spec: FluidStreamSpec, eng: PropertyEngine) -> FluidSta
             f"介质 {friendly_fluid_label(spec.fluid_id)} 进口温度 {T_in:.2f}°C 低于冰点/最低物性下限 ({T_frz:.2f}°C)，"
             f"请提高进口温度或调整溶液浓度"
         )
+    # Reject ambiguous pure-fluid exact-saturation (T, P) inlets instead of silently nudging to vapor (R6-03)
+    if not eng.is_incompressible(spec.fluid_id):
+        try:
+            sat_chk = eng.saturation_P(spec.fluid_id, P_ch_in)
+        except Exception:
+            sat_chk = None
+        if sat_chk is not None and abs(sat_chk.T_dew_C - sat_chk.T_bub_C) < 0.05:
+            t_sat_mid = 0.5 * (sat_chk.T_bub_C + sat_chk.T_dew_C)
+            if abs(T_in - t_sat_mid) <= 2e-4:
+                raise ValueError(
+                    f"介质 {friendly_fluid_label(spec.fluid_id)} 进口温度 {T_in:.4f}°C 落在 {P_ch_in:.2f} kPa 饱和边界"
+                    f" ({t_sat_mid:.4f}°C)，仅靠 (T, P) 无法唯一确定液相/汽相或干度，请改用「按进口干度 x_in」模式或提供明确过冷/过热温度"
+                )
     return eng.state_TP(spec.fluid_id, T_in, P_ch_in)
 
 
@@ -1233,6 +1265,8 @@ def solve_project(
     profile_valid = True
     max_dp_change = 0.0
     last_delta = 0.0
+    p_h_ch_exit_face = P_h_ch_in
+    p_c_ch_exit_face = P_c_ch_in
     for outer in range(24):
         _check_cancel()
         p_c_out_est = P_c_prof[0] if is_counter else P_c_prof[-1]
@@ -1442,6 +1476,8 @@ def solve_project(
                 p_raw = 0.5 * (p_in_face_h + p_out_face_h)
                 profile_valid = profile_valid and math.isfinite(p_out_face_h) and p_out_face_h >= 10.0 and math.isfinite(p_raw) and p_raw >= 10.0
                 new_P_h[idx] = max(10.0, p_raw)
+                if idx == N - 1:
+                    p_h_ch_exit_face = p_out_face_h
                 prev_fric_h, prev_grav_h, prev_acc_h = cur_fric_h, cur_grav_h, cur_acc_h
 
             prev_fric_c = 0.0
@@ -1467,6 +1503,8 @@ def solve_project(
                 p_raw = 0.5 * (p_in_face_c + p_out_face_c)
                 profile_valid = profile_valid and math.isfinite(p_out_face_c) and p_out_face_c >= 10.0 and math.isfinite(p_raw) and p_raw >= 10.0
                 new_P_c[idx] = max(10.0, p_raw)
+                if idx == (0 if is_counter else N - 1):
+                    p_c_ch_exit_face = p_out_face_c
                 prev_fric_c, prev_grav_c, prev_acc_c = cur_fric_c, cur_grav_c, cur_acc_c
 
             max_dp_change = max(
@@ -1913,10 +1951,23 @@ def solve_project(
             f"压力不可实现告警：冷侧进口绝压 {op.cold.P_in_kPa:.1f} kPa 小于总压降 {dp_cold.total_kPa:.1f} kPa（出口压力 {raw_p_c_out:.1f} kPa < 10 kPa）"
         )
 
-    # Evaluate true isenthalpic nozzle-outlet states at (h_out, P_out_nozzle) so (P_out, T_out, x_out, phase_out)
-    # always represent one exact thermodynamic state point (P1-3).
-    st_h_out_term = st_h_out
-    st_c_out_term = st_c_out
+    # Evaluate true isenthalpic channel-exit face states AND nozzle-outlet states so each reported
+    # (P, T, h, x, phase) tuple is one exact thermodynamic state point (P1-3, R6-08).
+    st_h_ch_out = st_h_out
+    st_c_ch_out = st_c_out
+    if math.isfinite(p_h_ch_exit_face) and p_h_ch_exit_face >= 10.0 and math.isfinite(st_h_out.h):
+        try:
+            st_h_ch_out = eng.state_HP(op.hot.fluid_id, st_h_out.h, p_h_ch_exit_face)
+        except Exception:
+            pass
+    if math.isfinite(p_c_ch_exit_face) and p_c_ch_exit_face >= 10.0 and math.isfinite(st_c_out.h):
+        try:
+            st_c_ch_out = eng.state_HP(op.cold.fluid_id, st_c_out.h, p_c_ch_exit_face)
+        except Exception:
+            pass
+
+    st_h_out_term = st_h_ch_out
+    st_c_out_term = st_c_ch_out
     if raw_p_h_out >= 10.0 and math.isfinite(st_h_out.h):
         try:
             st_h_out_term = eng.state_HP(op.hot.fluid_id, st_h_out.h, p_h_out_nozzle)
@@ -1929,6 +1980,22 @@ def solve_project(
         except Exception as exc:
             prop_domain_ok = False
             warnings.append(f"冷侧接管出口 (h, P={p_c_out_nozzle:.2f} kPa) 物性闪蒸失败: {exc}")
+
+    # Separate upstream nozzle inlet from post-distributor channel inlet when dP_distributor > 0 (R6-08)
+    st_h_nozzle_in = st_h_in
+    st_c_nozzle_in = st_c_in
+    if dp_hot.distributor_kPa > 1e-6 and math.isfinite(st_h_in.h):
+        try:
+            st_h_nozzle_in = eng.state_HP(op.hot.fluid_id, st_h_in.h, op.hot.P_in_kPa)
+        except Exception:
+            st_h_nozzle_in = st_h_in
+    if dp_cold.distributor_kPa > 1e-6 and math.isfinite(st_c_in.h):
+        try:
+            st_c_nozzle_in = eng.state_HP(op.cold.fluid_id, st_c_in.h, op.cold.P_in_kPa)
+        except Exception:
+            st_c_nozzle_in = st_c_in
+
+    dp_limits_ok = (dp_hot.hydraulic_kPa <= op.hot.dP_allow_kPa) and (dp_cold.hydraulic_kPa <= op.cold.dP_allow_kPa)
 
     for side_label, st_chk in (
         ("热侧进口", st_h_in), ("热侧出口", st_h_out_term),
@@ -1957,6 +2024,7 @@ def solve_project(
             and max(t_max_op, st_h_out_term.T_C, st_c_out_term.T_C) <= min(asm.T_design_C, mat_tmax, brz_tmax if asm.is_brazed else gsk_tmax)
             and all(v is None or v >= 0 for v in (frz_m_h, frz_m_c))
         ),
+        dp_limits_ok=dp_limits_ok,
         iterations=total_evals,
         Q_total_W=Q_total,
         U_avg=U_avg,
@@ -1968,13 +2036,13 @@ def solve_project(
         heat_flux_avg_kW_m2=(Q_total / max(A_total, 1e-6)) / 1000.0,
         energy_balance_err_pct=eb_err,
         energy_balance_err_W=err_W,
-        T_hot_in_C=st_h_in.T_C,
+        T_hot_in_C=st_h_nozzle_in.T_C,
         T_hot_out_C=st_h_out_term.T_C,
-        P_hot_in_kPa=op.hot.P_in_kPa,
+        P_hot_in_kPa=st_h_nozzle_in.P_kPa,
         P_hot_out_kPa=p_h_out_nozzle,
-        x_hot_in=st_h_in.quality,
+        x_hot_in=st_h_nozzle_in.quality,
         x_hot_out=st_h_out_term.quality,
-        phase_hot_in=st_h_in.phase,
+        phase_hot_in=st_h_nozzle_in.phase,
         phase_hot_out=st_h_out_term.phase,
         m_dot_hot_kgs=m_h,
         vol_hot_m3h=kgs_to_unit(m_h, "m³/h", st_h_in.rho),
@@ -1988,13 +2056,13 @@ def solve_project(
         dp_hot=dp_hot,
         backend_hot=st_h_in.backend_used,
         zones_hot=_summarize_zones(True),
-        T_cold_in_C=st_c_in.T_C,
+        T_cold_in_C=st_c_nozzle_in.T_C,
         T_cold_out_C=st_c_out_term.T_C,
-        P_cold_in_kPa=op.cold.P_in_kPa,
+        P_cold_in_kPa=st_c_nozzle_in.P_kPa,
         P_cold_out_kPa=p_c_out_nozzle,
-        x_cold_in=st_c_in.quality,
+        x_cold_in=st_c_nozzle_in.quality,
         x_cold_out=st_c_out_term.quality,
-        phase_cold_in=st_c_in.phase,
+        phase_cold_in=st_c_nozzle_in.phase,
         phase_cold_out=st_c_out_term.phase,
         m_dot_cold_kgs=m_c,
         vol_cold_m3h=kgs_to_unit(m_c, "m³/h", st_c_in.rho),
@@ -2045,12 +2113,28 @@ def solve_project(
         solver_method=solver_method,
         cell_residual_pct=cell_res_pct,
         property_domain_valid=prop_domain_ok,
-        h_hot_in_J_kg=st_h_in.h,
+        h_hot_in_J_kg=st_h_nozzle_in.h,
         h_hot_out_J_kg=st_h_out_term.h,
-        h_cold_in_J_kg=st_c_in.h,
+        h_cold_in_J_kg=st_c_nozzle_in.h,
         h_cold_out_J_kg=st_c_out_term.h,
-        T_hot_channel_out_C=st_h_out.T_C,
-        T_cold_channel_out_C=st_c_out.T_C,
-        P_hot_channel_out_kPa=st_h_out.P_kPa,
-        P_cold_channel_out_kPa=st_c_out.P_kPa,
+        P_hot_channel_in_kPa=st_h_in.P_kPa,
+        T_hot_channel_in_C=st_h_in.T_C,
+        h_hot_channel_in_J_kg=st_h_in.h,
+        x_hot_channel_in=st_h_in.quality,
+        phase_hot_channel_in=st_h_in.phase,
+        P_cold_channel_in_kPa=st_c_in.P_kPa,
+        T_cold_channel_in_C=st_c_in.T_C,
+        h_cold_channel_in_J_kg=st_c_in.h,
+        x_cold_channel_in=st_c_in.quality,
+        phase_cold_channel_in=st_c_in.phase,
+        T_hot_channel_out_C=st_h_ch_out.T_C,
+        T_cold_channel_out_C=st_c_ch_out.T_C,
+        P_hot_channel_out_kPa=st_h_ch_out.P_kPa,
+        P_cold_channel_out_kPa=st_c_ch_out.P_kPa,
+        h_hot_channel_out_J_kg=st_h_ch_out.h,
+        h_cold_channel_out_J_kg=st_c_ch_out.h,
+        x_hot_channel_out=st_h_ch_out.quality,
+        x_cold_channel_out=st_c_ch_out.quality,
+        phase_hot_channel_out=st_h_ch_out.phase,
+        phase_cold_channel_out=st_c_ch_out.phase,
     )

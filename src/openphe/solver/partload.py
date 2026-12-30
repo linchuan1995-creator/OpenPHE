@@ -11,7 +11,7 @@ from typing import Callable, Optional
 
 from ..models.project import PHEProject
 from ..properties.backend import PropertyEngine
-from ..properties.catalog import build_solution_id, parse_solution_id
+from ..properties.catalog import AQUEOUS_SOLUTIONS, build_solution_id, parse_solution_id
 from .segmented import SimulationResult, solve_project
 
 
@@ -62,14 +62,25 @@ def prepare_sweep_point(
     elif var_code == "T_hot_in":
         proj.operating.hot.T_in_C = v_req
         v_actual = v_req
-    elif var_code == "cold_conc":
-        if v_req <= 0.0 or v_req > 100.0:
-            raise ValueError(f"冷侧水溶液浓度扫描值 {v_req:g}% 超出有效范围 (0%, 100%]")
-        parsed = parse_solution_id(proj.operating.cold.fluid_id)
-        sk = parsed[0] if parsed else "MPG"
-        proj.operating.cold.fluid_id = build_solution_id(sk, v_req)
-        proj.operating.cold.concentration_pct = v_req
-        v_actual = v_req
+    elif var_code in ("cold_conc", "hot_conc"):
+        side_spec = proj.operating.cold if var_code == "cold_conc" else proj.operating.hot
+        side_cn = "冷侧" if var_code == "cold_conc" else "热侧"
+        parsed = parse_solution_id(side_spec.fluid_id)
+        if parsed is None:
+            raise ValueError(
+                f"{side_cn}当前工质 {side_spec.fluid_id!r} 不是可调浓度水溶液，不能执行浓度扫描（请先选择丙二醇/乙二醇/盐水等水溶液介质）"
+            )
+        sk = parsed[0]
+        sol_spec = AQUEOUS_SOLUTIONS[sk]
+        if v_req < sol_spec.min_wt_pct - 1e-9 or v_req > sol_spec.max_wt_pct + 1e-9:
+            raise ValueError(
+                f"{side_cn} {sol_spec.label_cn} ({sk}) 浓度扫描值 {v_req:g}% 超出有效物性范围 [{sol_spec.min_wt_pct:g}%, {sol_spec.max_wt_pct:g}%]"
+            )
+        v_clamped = max(sol_spec.min_wt_pct, min(sol_spec.max_wt_pct, v_req))
+        side_spec.fluid_id = build_solution_id(sk, v_clamped)
+        side_spec.concentration_pct = v_clamped
+        side_spec.conc_basis = "wt%"
+        v_actual = v_clamped
     else:
         raise ValueError(f"未知扫描变量: {var_code}")
 
@@ -96,6 +107,7 @@ class PartLoadPoint:
     result: SimulationResult
     converged: bool = True
     design_limits_ok: bool = True
+    dp_limits_ok: bool = True
     property_domain_valid: bool = True
     usable: bool = True
     n_segments: int = 0
@@ -148,7 +160,8 @@ def run_part_load_matrix(
         res = solve_project(proj, eng, cancel_check=cancel_check)
         margins = [m for m in (res.freeze_margin_hot_K, res.freeze_margin_cold_K) if m is not None]
         min_frz = min(margins) if margins else None
-        usable = bool(res.converged and res.design_limits_ok and res.property_domain_valid)
+        dp_ok = bool(res.dp_limits_ok)
+        usable = bool(res.converged and res.design_limits_ok and res.property_domain_valid and dp_ok)
         out.append(PartLoadPoint(
             load_pct=pct_val,
             Q_kW=res.Q_total_kW,
@@ -166,10 +179,11 @@ def run_part_load_matrix(
             result=res,
             converged=res.converged,
             design_limits_ok=res.design_limits_ok,
+            dp_limits_ok=dp_ok,
             property_domain_valid=res.property_domain_valid,
             usable=usable,
             n_segments=len(res.segments),
-            warnings=list(res.warnings[:5]),
+            warnings=list(res.warnings),
         ))
     return out
 
@@ -183,7 +197,7 @@ def export_part_load_csv(points: list[PartLoadPoint], filepath: str | Path) -> P
             "负荷_%", "换热量Q_kW", "总传热系数U_Wm2K", "洁净U_Wm2K",
             "热侧出口T_C", "冷侧出口T_C", "热侧水力dP_kPa", "冷侧水力dP_kPa",
             "最低壁温_C", "防冻裕度_K", "热侧充注量_kg", "冷侧充注量_kg", "最大偏流m2",
-            "分段数", "收敛状态", "设计限值", "物性域", "工程可用", "关键告警",
+            "分段数", "收敛状态", "设计限值", "压降限值", "物性域", "工程可用", "关键告警",
         ])
         for pt in points:
             frz = f"{pt.min_freeze_margin_K:.2f}" if pt.min_freeze_margin_K is not None else "-"
@@ -196,8 +210,9 @@ def export_part_load_csv(points: list[PartLoadPoint], filepath: str | Path) -> P
                 str(pt.n_segments),
                 "已收敛" if pt.converged else "未收敛",
                 "通过" if pt.design_limits_ok else "超限",
+                "达标" if pt.dp_limits_ok else "超限",
                 "正常" if pt.property_domain_valid else "越界",
                 "可用" if pt.usable else "不可用",
-                " | ".join(pt.warnings[:3]),
+                " | ".join(pt.warnings),
             ])
     return out

@@ -434,7 +434,13 @@ def create_app() -> FastAPI:
                 detail="当前公开部署为只读板片库模式，禁止修改服务端共享板片库（请使用「保存工程 (.ophe)」在本地保存自定义板型）",
             )
         try:
-            allow_rating = bool(body.get("update_ratings", False))
+            raw_update = body.get("update_ratings", False)
+            if not isinstance(raw_update, bool):
+                raise HTTPException(
+                    status_code=422,
+                    detail="字段 update_ratings 必须为严格的 JSON 布尔值 (true / false)，禁止传入字符串或其他类型",
+                )
+            allow_rating = raw_update
             with library_lock:
                 saved, preserved = library.upsert_from_payload(body, allow_rating_overwrite=allow_rating)
             return {
@@ -601,15 +607,24 @@ def create_app() -> FastAPI:
                     adopted_proj.solver = prepare_library_screening_solver(proj.solver, c.source_entry)
                     if c.actual_n_segments > 0:
                         adopted_proj.solver.n_segments = c.actual_n_segments
+                q_tgt_val = round(c.Q_target_kW, 2) if (c.target_valid and math.isfinite(c.Q_target_kW)) else None
+                margin_val = round(c.margin_pct, 2) if (c.target_valid and math.isfinite(c.margin_pct)) else None
                 out.append({
                     "plate_name": c.plate.name,
                     "exchanger_type": c.exchanger_type,
                     "feasible": c.feasible,
                     "status": c.status,
+                    "reject_reason": c.reject_reason,
+                    "target_valid": c.target_valid,
+                    "multipass_network_converged": c.multipass_network_converged,
+                    "multipass_inversion_ok": c.multipass_inversion_ok,
+                    "dryout_risk": c.dryout_risk,
+                    "dryout_note": c.dryout_note,
+                    "warnings": list(c.warnings),
                     "n_total_opt": c.n_total_opt,
-                    "Q_target_kW": round(c.Q_target_kW, 2),
+                    "Q_target_kW": q_tgt_val,
                     "Q_achieved_kW": round(c.Q_achieved_kW, 2),
-                    "margin_pct": round(c.margin_pct, 2),
+                    "margin_pct": margin_val,
                     "A_total_m2": round(c.A_total_m2, 3),
                     "U_avg": round(c.U_avg, 1),
                     "T_hot_out_C": round(c.T_hot_out_C, 2),
@@ -653,7 +668,8 @@ def create_app() -> FastAPI:
             rows = []
             for v_req, p, v_actual in prepared:
                 r = solve_project(p, eng, cancel_check=_cancelled)
-                usable = bool(r.converged and r.design_limits_ok and r.property_domain_valid)
+                dp_ok = bool(r.dp_limits_ok)
+                usable = bool(r.converged and r.design_limits_ok and r.property_domain_valid and dp_ok)
                 rows.append({
                     "x": round(v_actual, 4),
                     "x_requested": round(v_req, 4),
@@ -667,9 +683,10 @@ def create_app() -> FastAPI:
                     "n_segments": len(r.segments),
                     "converged": r.converged,
                     "design_limits_ok": r.design_limits_ok,
+                    "dp_limits_ok": dp_ok,
                     "property_domain_valid": r.property_domain_valid,
                     "usable": usable,
-                    "warnings": list(r.warnings[:3]),
+                    "warnings": list(r.warnings),
                 })
             return _sanitize_json({"var_code": payload.var_code, "mesh_mode": payload.mesh_mode, "rows": rows})
         except Exception as exc:
@@ -705,9 +722,10 @@ def create_app() -> FastAPI:
                         "n_segments": pt.n_segments,
                         "converged": pt.converged,
                         "design_limits_ok": pt.design_limits_ok,
+                        "dp_limits_ok": pt.dp_limits_ok,
                         "property_domain_valid": pt.property_domain_valid,
                         "usable": pt.usable,
-                        "warnings": list(pt.warnings[:3]),
+                        "warnings": list(pt.warnings),
                     }
                     for pt in pts
                 ]

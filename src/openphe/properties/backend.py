@@ -722,11 +722,12 @@ class PropertyEngine:
                     st_2p.T_C = float(T_C)
                     st_2p.backend_used = "CoolProp (滑移两相)"
                     return st_2p
-            # Handle pure fluid landing within 1e-4% of saturation boundary
+            # Reject ambiguous pure-fluid exact saturation (T, P) instead of silently shifting +0.02 K to vapor (R6-03)
             if (not is_incomp) and ("saturation" in err_l or "within 1e-4" in err_l):
-                T_K = T_K + 0.02
-                T_C = T_K - 273.15
-                rho = float(CP.PropsSI("D", "T", T_K, "P", P_Pa, cp_name))
+                raise ValueError(
+                    f"工质 {cp_name} 在 (T={T_C:.4f}°C, P={P_kPa:.2f} kPa) 落在饱和边界，"
+                    f"仅靠 (T, P) 无法唯一确定液相/汽相或干度，请改用干度 (P, x_in) 模式或提供明确过冷/过热温差"
+                ) from exc
             else:
                 raise _wrap_cp_error(cp_name, exc) from exc
         h = float(CP.PropsSI("H", "T", T_K, "P", P_Pa, cp_name))

@@ -115,9 +115,17 @@ _EXCLUDED_COL_TOKENS = (
     "偏差", "误差", "预测", "计算", "不确定", "标准差", "残差",
 )
 
-_Q_UNIT_SCALE = {"": 1.0, "kw": 1.0, "w": 1e-3, "mw": 1e3}
-_DP_UNIT_SCALE = {"": 1.0, "kpa": 1.0, "pa": 1e-3, "bar": 100.0, "mpa": 1000.0}
-_T_UNIT_OFFSET = {"": 0.0, "c": 0.0, "°c": 0.0, "degc": 0.0, "k": -273.15}
+# Case-sensitive SI prefix maps (R6-06): explicitly prevent milliwatt 'mW' -> Megawatt 'MW'
+# and millipascal 'mPa' -> Megapascal 'MPa' 10^9x unit confusion.
+_Q_UNIT_SCALE = {"": 1.0, "kW": 1.0, "kw": 1.0, "KW": 1.0, "Kw": 1.0, "W": 1e-3, "w": 1e-3, "MW": 1e3}
+_DP_UNIT_SCALE = {
+    "": 1.0,
+    "kPa": 1.0, "kpa": 1.0, "KPA": 1.0, "KPa": 1.0,
+    "Pa": 1e-3, "pa": 1e-3, "PA": 1e-3,
+    "bar": 100.0, "BAR": 100.0, "Bar": 100.0,
+    "MPa": 1000.0,
+}
+_T_UNIT_OFFSET = {"": 0.0, "C": 0.0, "c": 0.0, "°C": 0.0, "°c": 0.0, "℃": 0.0, "degC": 0.0, "degc": 0.0, "K": -273.15, "k": -273.15}
 
 
 def _norm_header(key: str) -> str:
@@ -134,29 +142,47 @@ def _norm_header(key: str) -> str:
     )
 
 
-def _split_col_base_and_unit(norm_key: str, base_aliases: tuple[str, ...]) -> tuple[bool, str]:
-    """Match a normalized column name strictly against base_aliases with optional explicit unit suffix (F04)."""
-    if any(tok in norm_key for tok in _EXCLUDED_COL_TOKENS):
+def _norm_header_preserve_case(key: str) -> str:
+    return (
+        str(key or "")
+        .strip()
+        .replace(" ", "")
+        .replace("（", "(")
+        .replace("）", ")")
+        .replace("δ", "d")
+        .replace("Δ", "d")
+    )
+
+
+def _split_col_base_and_unit(raw_key: str, base_aliases: tuple[str, ...]) -> tuple[bool, str]:
+    """Match a column name strictly against base_aliases while preserving raw unit suffix case (F04, R6-06)."""
+    nk = _norm_header(raw_key)
+    if any(tok in nk for tok in _EXCLUDED_COL_TOKENS):
         return False, ""
 
     # 1. Exact match (no suffix)
-    if norm_key in base_aliases:
+    if nk in base_aliases:
         return True, ""
 
+    raw_clean = _norm_header_preserve_case(raw_key)
     # 2. Trailing parenthesized unit: base(unit)
-    if norm_key.endswith(")") and "(" in norm_key:
-        idx = norm_key.rfind("(")
-        base_part = norm_key[:idx].rstrip("_")
-        unit_part = norm_key[idx + 1 : -1].strip()
+    if raw_clean.endswith(")") and "(" in raw_clean:
+        idx = raw_clean.rfind("(")
+        base_part = _norm_header(raw_clean[:idx].rstrip("_"))
+        unit_part = raw_clean[idx + 1 : -1].strip()
         if base_part in base_aliases:
             return True, unit_part
 
     # 3. Trailing underscore unit: base_unit (longest base alias first)
     for alias in sorted(base_aliases, key=len, reverse=True):
-        if norm_key.startswith(alias + "_"):
-            suffix = norm_key[len(alias) + 1 :].strip()
-            if suffix:
-                return True, suffix
+        if nk.startswith(alias + "_"):
+            # Extract original-case suffix after the matching underscore position
+            parts = raw_clean.split("_")
+            for split_i in range(len(parts) - 1, 0, -1):
+                if _norm_header("_".join(parts[:split_i])) == alias:
+                    suffix = "_".join(parts[split_i:]).strip()
+                    if suffix:
+                        return True, suffix
     return False, ""
 
 
@@ -167,13 +193,12 @@ def _extract_field(
     *,
     field_label: str = "",
 ) -> tuple[bool, str, float]:
-    """Find a unique non-ambiguous matching column and return (found, raw_val, scale_or_offset) (F04)."""
+    """Find a unique non-ambiguous matching column and return (found, raw_val, scale_or_offset) (F04, R6-06)."""
     matches: list[tuple[str, str, str]] = []
     for raw_k, raw_v in row.items():
         if raw_k is None:
             continue
-        nk = _norm_header(raw_k)
-        ok, unit_tok = _split_col_base_and_unit(nk, base_aliases)
+        ok, unit_tok = _split_col_base_and_unit(str(raw_k), base_aliases)
         if ok:
             val_s = "" if raw_v is None else str(raw_v).strip()
             matches.append((str(raw_k), unit_tok, val_s))
@@ -191,12 +216,11 @@ def _extract_field(
             raise ValueError(f"列 {col_name!r} 含有无法识别的后缀 {unit_tok!r}")
         return True, val_s, 1.0
 
-    # Strip optional leading/trailing degree symbol variations
-    u_norm = unit_tok.strip().lower()
-    if u_norm not in unit_map:
-        allowed = ", ".join(k for k in unit_map if k)
-        raise ValueError(f"列 {col_name!r} 的单位后缀 {unit_tok!r} 不受支持（支持: {allowed}）")
-    return True, val_s, unit_map[u_norm]
+    u_raw = unit_tok.strip()
+    if u_raw not in unit_map:
+        allowed = ", ".join(dict.fromkeys(k for k in unit_map if k))
+        raise ValueError(f"列 {col_name!r} 的单位后缀 {unit_tok!r} 不受支持（区分大小写，支持: {allowed}）")
+    return True, val_s, unit_map[u_raw]
 
 
 def _parse_float(val: str, default: float = 0.0) -> float:
@@ -245,6 +269,21 @@ def load_calibration_points_with_report(
     fp = Path(filepath)
     raw_records: list[tuple[int, dict[str, str]]] = []
 
+    def _check_unique_headers(hdrs: list[str]) -> None:
+        seen_norm: dict[str, str] = {}
+        dups: list[str] = []
+        for h in hdrs:
+            hs = str(h or "").strip()
+            if not hs:
+                continue
+            hn = _norm_header(hs)
+            if hn in seen_norm:
+                dups.append(f"{seen_norm[hn]!r}/{hs!r}")
+            else:
+                seen_norm[hn] = hs
+        if dups:
+            raise ValueError(f"表头存在重复列 ({', '.join(dups)})，请移除重复列后重试")
+
     if fp.suffix.lower() in (".xlsx", ".xlsm"):
         wb = load_workbook(fp, data_only=True)
         ws = wb.active
@@ -252,12 +291,13 @@ def load_calibration_points_with_report(
         if len(raw_rows) < 2:
             return CalibrationImportReport(total_rows=0)
         headers = [str(h).strip() if h is not None else "" for h in raw_rows[0]]
+        _check_unique_headers(headers)
         for excel_row_no, r in enumerate(raw_rows[1:], start=2):
             if not any(v is not None and str(v).strip() != "" for v in r):
                 continue
             raw_records.append((
                 excel_row_no,
-                {headers[i]: ("" if r[i] is None else str(r[i])) for i in range(min(len(headers), len(r)))},
+                {headers[i]: ("" if r[i] is None else str(r[i])) for i in range(min(len(headers), len(r))) if headers[i]},
             ))
     else:
         raw_bytes = fp.read_bytes()
@@ -270,13 +310,18 @@ def load_calibration_points_with_report(
                 continue
         if text is None:
             raise ValueError("无法识别 CSV 文件编码，请使用 UTF-8 或 GBK 保存")
-        reader = csv.DictReader(text.splitlines())
-        for csv_row_no, r in enumerate(reader, start=2):
-            if any(v is not None and str(v).strip() != "" for v in r.values()):
-                raw_records.append((
-                    csv_row_no,
-                    {str(k): ("" if v is None else str(v)) for k, v in r.items() if k is not None},
-                ))
+        csv_rows = list(csv.reader(text.splitlines()))
+        if len(csv_rows) < 2:
+            return CalibrationImportReport(total_rows=0)
+        headers = [str(h).strip() for h in csv_rows[0]]
+        _check_unique_headers(headers)
+        for csv_row_no, r in enumerate(csv_rows[1:], start=2):
+            if not any(str(v).strip() != "" for v in r):
+                continue
+            raw_records.append((
+                csv_row_no,
+                {headers[i]: (str(r[i]) if i < len(r) else "") for i in range(len(headers)) if headers[i]},
+            ))
 
     report = CalibrationImportReport(total_rows=len(raw_records))
     for seq_idx, (line_no, row) in enumerate(raw_records, start=1):

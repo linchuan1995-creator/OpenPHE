@@ -804,7 +804,9 @@ class TestLiteratureBenchmarks(unittest.TestCase):
             mw.sweep_panel.cmb_var.setCurrentIndex(0)
             mw.sweep_panel.sp_n.setValue(2)
             mw.sweep_panel._run_sweep()
-            self.assertEqual(mw.sweep_panel.tbl.item(0, 7).text(), "✓")
+            # Row 0 (N=20) exceeds dP_allow=50 kPa -> flagged per R6-05; Row 1 (N=100) passes all limits
+            self.assertEqual(mw.sweep_panel.tbl.item(0, 7).text(), "⚠压降超限")
+            self.assertEqual(mw.sweep_panel.tbl.item(1, 7).text(), "✓")
             pts_pl = run_part_load_matrix(make_template_project("glycol_chiller"), (50.0, 100.0), engine=self.eng)
             self.assertTrue(all(pt.converged for pt in pts_pl))
             with tempfile.TemporaryDirectory() as td:

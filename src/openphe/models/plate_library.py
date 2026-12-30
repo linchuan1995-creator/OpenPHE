@@ -724,7 +724,7 @@ class PlateLibrary:
                 ])
         return out
 
-    def import_csv(self, filepath: str | Path) -> int:
+    def import_csv(self, filepath: str | Path, *, update_ratings: bool = False) -> int:
         """Import plate definitions from CSV (UTF-8 or GBK), supporting SI/British unit conversion & angle conventions."""
         fp = Path(filepath)
         raw_bytes = fp.read_bytes()
@@ -819,6 +819,11 @@ class PlateLibrary:
                 etype = "gasketed"
             else:
                 etype = "brazed"
+            has_duty = bool((row.get("duty_tags") or row.get("适用工况") or "").strip())
+            has_nmin = bool((row.get("n_min") or "").strip())
+            has_nmax = bool((row.get("n_max") or "").strip())
+            has_pdes = bool((row.get("P_design_MPa") or row.get("设计压力") or "").strip())
+            has_notes = bool((row.get("notes") or row.get("备注") or "").strip())
             entry = PlateLibraryEntry(
                 plate=plate,
                 exchanger_type=etype,
@@ -842,7 +847,48 @@ class PlateLibrary:
                 calib_mape_pct=_num(("calib_mape_pct",), 0.0),
                 calib_note=(row.get("calib_note") or "通用文献(未标定)").strip(),
             )
-            pending.append(entry)
+            explicit_ratings = {
+                "duty_tags": has_duty,
+                "n_min": has_nmin,
+                "n_max": has_nmax,
+                "P_design_MPa": has_pdes,
+                "notes": has_notes,
+            }
+            pending.append((entry, explicit_ratings))
         if pending:
-            self._commit_entries(pending)
+            with self._file_lock():
+                self._reload_locked()
+                previous = copy.deepcopy((self.entries, self.deleted_builtins))
+                try:
+                    for entry, explicit_ratings in pending:
+                        matched_existing = None
+                        for ex in self.entries:
+                            if ex.plate.name == entry.plate.name and ex.exchanger_type == entry.exchanger_type:
+                                matched_existing = ex
+                                break
+                        if matched_existing is not None:
+                            # Protect existing approved ratings on CSV import (R6-01):
+                            # missing columns NEVER overwrite with defaults; even present columns
+                            # preserve existing ratings unless update_ratings=True is explicitly requested.
+                            if not (update_ratings and explicit_ratings["P_design_MPa"]):
+                                entry.P_design_MPa = matched_existing.P_design_MPa
+                            if not (update_ratings and explicit_ratings["n_min"]):
+                                entry.n_min = matched_existing.n_min
+                            if not (update_ratings and explicit_ratings["n_max"]):
+                                entry.n_max = matched_existing.n_max
+                            if not (update_ratings and explicit_ratings["duty_tags"]):
+                                entry.duty_tags = matched_existing.duty_tags
+                            if not (update_ratings and explicit_ratings["notes"]):
+                                entry.notes = matched_existing.notes
+                            entry.is_builtin = matched_existing.is_builtin
+                            if not update_ratings:
+                                self.last_import_warnings.append(
+                                    f"[{entry.plate.name}] 已保留板片库既有额定限值"
+                                    f" ({matched_existing.n_min}–{matched_existing.n_max} 片, {matched_existing.P_design_MPa:.2f} MPa)"
+                                )
+                        self._merge_entry(copy.deepcopy(entry), preserve_calibration=True)
+                    self._write_locked()
+                except Exception:
+                    self.entries, self.deleted_builtins = previous
+                    raise
         return len(pending)

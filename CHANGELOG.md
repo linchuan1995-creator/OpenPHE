@@ -1,5 +1,22 @@
 # OpenPHE 变更记录
 
+## v0.1.8（第六轮独立审计全量闭环版）
+
+- **板片库额定限值全路径闭环（`R6-01`、`R6-02`）**：
+  - 将 Qt 桌面端「存入板片库」、板片库对话框保存及 CSV 板库导入全部统一到额定值保护逻辑——同名板型默认仅更新几何并标脏标定，缺列严禁回填 `10–200` / `3.0 MPa` 覆盖已有 `P_design_MPa`、`n_min`、`n_max`、`duty_tags`、`notes` 与 `is_builtin`；
+  - Web `/api/plates/upsert` 对 `update_ratings` 改为严格 JSON 布尔类型校验，非布尔值（如字符串 `"false"`）直接返回 `HTTP 422` 且不写入库文件。
+- **入口相态、浓度扫描、压降可用性、标定解析与风险透传（`R6-03` – `R6-07`）**：
+  - 入口 `(T, P)` 解析与 CoolProp `_cp_state_TP` 显式拒收纯质正饱和边界输入（不再静默 `+0.02 K` 偏置为过热蒸汽并通过选型），要求使用干度 `x_in` 或明确过冷/过热温差；
+  - 参数扫描 `prepare_sweep_point` 在 `cold_conc`/`hot_conc` 模式下严格拒收非水溶液介质（如纯水、R410A）及超出该溶液有效浓度区间的点，杜绝静默替换为 MPG 或钳位失真；
+  - `SimulationResult`、`PartLoadPoint`、Web `/api/sweep`、`/api/partload` 及桌面端扫描表统一增加 `dp_limits_ok` 并纳入 `usable` 判定，区分“工程可用 / 压降超限 / 设计超限 / 未收敛”；
+  - 标定 CSV/XLSX 导入改用原始表头唯一性校验，严格拒收同名重复列（如 `q_meas,q_meas`），并将 SI 单位后缀改为区分大小写（明确拒收 `mW`、`mPa` 等不支持前缀，杜绝 $10^9$ 倍量纲误算）；
+  - `SizingCandidate` 与 Web `/api/sizing` 完整透传 `warnings`、`dryout_risk`、`dryout_note`、`reject_reason`、`multipass_network_converged`、`multipass_inversion_ok` 与 `target_valid`，前端同步展示干涸风险与告警提示。
+- **真实端面状态、低 ΔP 临界网格、出口温度目标与诊断可读性（`R6-08` – `R6-11`）**：
+  - 求解器记录真实流道出口端面压力并执行 `(h_out, P_ch_out)` 闪蒸，补齐 `channel_exit` 完整 `(P, T, h, x, phase)` 五元组；存在分液器压降时将“接管入口（分液前）”与“流道入口（分液后）”各自按对应压力独立闪蒸并分列导出至 `export_result_summary_csv`；
+  - 低相对压降（ΔP/P < 10%）下热力或压降余量贴近零边界（±1.5%）的粗网格选型自动触发加密复核，消除 12 段与 120 段的临界翻转并输出敏感告警；
+  - 分离出口温度目标的入口初估与候选实际出口压力 `P_out` 判定（不再在 `P_in` 处误拒实际出口为过热汽的合法目标）；正饱和拒收时返回 `target_valid=False` 及 `NaN`/`null` 目标值与余量；
+  - 选型候选针对并流多流程超单程反演上限输出专用状态与结构化原因；扫描与部分负荷透传完整告警列表不再硬截断为 3 条；全量 107 项单元测试（新增 `tests/test_round6.py` 11 项专项回归）全部闭环。
+
 ## v0.1.7（第五轮独立审计全量闭环版）
 
 - **板片库额定信息保护与标定导入精度（`F01`、`F04`、`F07`、`F09`）**：

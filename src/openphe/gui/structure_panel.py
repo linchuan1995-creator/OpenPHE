@@ -397,35 +397,59 @@ class StructurePanel(QWidget):
             notes="由用户自建保存",
             is_builtin=False,
         )
-        # Preserve any existing bench calibration for the same (name, exchanger_type)
+        # Preserve existing approved ratings & calibration for the same (name, exchanger_type) (R6-01)
         for ex in self._library.entries:
-            if ex.plate.name == p.name and ex.exchanger_type == a.exchanger_type and ex.is_calibrated and p == ex.plate:
-                entry.calib_mode = ex.calib_mode
-                entry.calib_ht_scale = ex.calib_ht_scale
-                entry.calib_dp_scale = ex.calib_dp_scale
-                entry.custom_C = ex.custom_C
-                entry.custom_m = ex.custom_m
-                entry.custom_n = ex.custom_n
-                entry.custom_K1 = ex.custom_K1
-                entry.custom_n1 = ex.custom_n1
-                entry.calib_mape_pct = ex.calib_mape_pct
-                entry.calib_note = ex.calib_note
-                entry.calib_base_corr_hot = ex.calib_base_corr_hot
-                entry.calib_base_corr_cold = ex.calib_base_corr_cold
+            if ex.plate.name == p.name and ex.exchanger_type == a.exchanger_type:
+                entry.n_min = ex.n_min
+                entry.n_max = ex.n_max
+                entry.P_design_MPa = ex.P_design_MPa
+                entry.duty_tags = ex.duty_tags
+                entry.notes = ex.notes
+                entry.is_builtin = ex.is_builtin
+                if ex.calib_mode != "generic":
+                    entry.calibration_stale = ex.calibration_stale or (p != ex.plate)
+                    entry.calib_mode = ex.calib_mode
+                    entry.calib_ht_scale = ex.calib_ht_scale
+                    entry.calib_dp_scale = ex.calib_dp_scale
+                    entry.custom_C = ex.custom_C
+                    entry.custom_m = ex.custom_m
+                    entry.custom_n = ex.custom_n
+                    entry.custom_K1 = ex.custom_K1
+                    entry.custom_n1 = ex.custom_n1
+                    entry.calib_mape_pct = ex.calib_mape_pct
+                    entry.calib_note = ex.calib_note
+                    entry.calib_base_corr_hot = ex.calib_base_corr_hot
+                    entry.calib_base_corr_cold = ex.calib_base_corr_cold
                 break
         return entry
 
     def _quick_save_to_library(self) -> None:
-        entry = self._build_current_library_entry()
+        a = self.get_assembly()
+        p = self.get_plate()
+        payload = {
+            "plate": p.to_dict(),
+            "exchanger_type": a.exchanger_type,
+            "duty_tags": "用户自建",
+            "n_min": 10,
+            "n_max": max(200, a.n_total),
+            "P_design_MPa": a.P_design_MPa,
+            "notes": "由用户自建保存",
+            "is_builtin": False,
+        }
         try:
-            self._library.upsert(entry)
+            saved, preserved = self._library.upsert_from_payload(payload, allow_rating_overwrite=False)
         except Exception as exc:
             QMessageBox.warning(self, "保存失败", f"无法写入本地板片库文件：\n{exc}")
             return
+        extra = (
+            f"\n（已保留原有额定限值：{saved.n_min}–{saved.n_max} 片，{saved.P_design_MPa:.2f} MPa）"
+            if preserved
+            else ""
+        )
         QMessageBox.information(
             self,
             "已存入开放板片库",
-            f"已将「{entry.plate.name}」保存到本地开放板片库：\n{self._library.path}",
+            f"已将「{saved.plate.name}」保存到本地开放板片库：\n{self._library.path}{extra}",
         )
 
     def _open_plate_library(self) -> None:

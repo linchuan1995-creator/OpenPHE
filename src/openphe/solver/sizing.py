@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import copy
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Callable, Optional
 
 from ..models.fluid_case import unit_to_kgs
@@ -62,6 +62,13 @@ class SizingCandidate:
     actual_n_segments: int = 0
     mesh_warning: str = ""
     adopted_project: Optional[PHEProject] = None
+    warnings: list[str] = field(default_factory=list)
+    dryout_risk: bool = False
+    dryout_note: str = ""
+    reject_reason: str = ""
+    multipass_network_converged: bool = True
+    multipass_inversion_ok: bool = True
+    target_valid: bool = True
 
 
 def _validate_sizing_request(req: SizingRequest) -> None:
@@ -116,7 +123,13 @@ def _check_not_saturation_boundary(
         )
 
 
-def resolve_target_Q_kW(project: PHEProject, req: SizingRequest, eng: PropertyEngine) -> float:
+def resolve_target_Q_kW(
+    project: PHEProject,
+    req: SizingRequest,
+    eng: PropertyEngine,
+    *,
+    allow_inlet_sat_defer: bool = False,
+) -> float:
     """Convert Q_target or target single-phase outlet temperature into exact target heat duty (kW)."""
     _validate_sizing_request(req)
     tval = float(req.target_value)
@@ -127,9 +140,23 @@ def resolve_target_Q_kW(project: PHEProject, req: SizingRequest, eng: PropertyEn
     if req.target_mode == "T_hot_out":
         st_in = _resolve_inlet_state(op.hot, eng)
         m_h = max(1e-5, unit_to_kgs(op.hot.flow_value, op.hot.flow_unit, st_in.rho))
-        _check_not_saturation_boundary(eng, op.hot.fluid_id, tval, op.hot.P_in_kPa)
-        st_out = eng.state_TP(op.hot.fluid_id, tval, op.hot.P_in_kPa)
+        if tval >= st_in.T_C - 1e-6:
+            raise ValueError(f"热侧目标出口温度 {tval:.2f}°C 必须低于进口温度 {st_in.T_C:.2f}°C")
+        try:
+            _check_not_saturation_boundary(eng, op.hot.fluid_id, tval, op.hot.P_in_kPa)
+            st_out = eng.state_TP(op.hot.fluid_id, tval, op.hot.P_in_kPa)
+        except ValueError:
+            if not allow_inlet_sat_defer:
+                raise
+            # Defer exact saturation judgment to each candidate's true outlet pressure P_out < P_in (R6-10)
+            sat_in = eng.saturation_P(op.hot.fluid_id, op.hot.P_in_kPa)
+            h_est = sat_in.h_g if st_in.h > sat_in.h_g else sat_in.h_l
+            return max(0.1, m_h * (st_in.h - h_est) / 1000.0)
         if st_out.phase == "two_phase":
+            if allow_inlet_sat_defer:
+                sat_in = eng.saturation_P(op.hot.fluid_id, op.hot.P_in_kPa)
+                h_est = sat_in.h_g if st_in.h > sat_in.h_g else sat_in.h_l
+                return max(0.1, m_h * (st_in.h - h_est) / 1000.0)
             raise ValueError("热侧目标出口温度落在两相区（T-P 无法唯一确定焓值），请改用「按目标换热量 Q_kW」模式进行选型")
         q_kw = m_h * (st_in.h - st_out.h) / 1000.0
         if q_kw <= 0.05:
@@ -139,9 +166,23 @@ def resolve_target_Q_kW(project: PHEProject, req: SizingRequest, eng: PropertyEn
     if req.target_mode == "T_cold_out":
         st_in = _resolve_inlet_state(op.cold, eng)
         m_c = max(1e-5, unit_to_kgs(op.cold.flow_value, op.cold.flow_unit, st_in.rho))
-        _check_not_saturation_boundary(eng, op.cold.fluid_id, tval, op.cold.P_in_kPa)
-        st_out = eng.state_TP(op.cold.fluid_id, tval, op.cold.P_in_kPa)
+        if tval <= st_in.T_C + 1e-6:
+            raise ValueError(f"冷侧目标出口温度 {tval:.2f}°C 必须高于进口温度 {st_in.T_C:.2f}°C")
+        try:
+            _check_not_saturation_boundary(eng, op.cold.fluid_id, tval, op.cold.P_in_kPa)
+            st_out = eng.state_TP(op.cold.fluid_id, tval, op.cold.P_in_kPa)
+        except ValueError:
+            if not allow_inlet_sat_defer:
+                raise
+            # Defer exact saturation judgment to each candidate's true outlet pressure P_out < P_in (R6-10)
+            sat_in = eng.saturation_P(op.cold.fluid_id, op.cold.P_in_kPa)
+            h_est = sat_in.h_l if st_in.h < sat_in.h_l else sat_in.h_g
+            return max(0.1, m_c * (h_est - st_in.h) / 1000.0)
         if st_out.phase == "two_phase":
+            if allow_inlet_sat_defer:
+                sat_in = eng.saturation_P(op.cold.fluid_id, op.cold.P_in_kPa)
+                h_est = sat_in.h_l if st_in.h < sat_in.h_l else sat_in.h_g
+                return max(0.1, m_c * (h_est - st_in.h) / 1000.0)
             raise ValueError("冷侧目标出口温度落在两相区（T-P 无法唯一确定焓值），请改用「按目标换热量 Q_kW」模式进行选型")
         q_kw = m_c * (st_out.h - st_in.h) / 1000.0
         if q_kw <= 0.05:
@@ -171,7 +212,7 @@ def size_single_plate(
     if exchanger_type_override is not None:
         proj.assembly.exchanger_type = exchanger_type_override
 
-    Q_target = resolve_target_Q_kW(proj, req, eng)
+    Q_target = resolve_target_Q_kW(proj, req, eng, allow_inlet_sat_defer=True)
     margin_frac = max(0.0, float(req.safety_margin_pct)) / 100.0
     Q_req = Q_target * (1.0 + margin_frac)
 
@@ -308,43 +349,57 @@ def size_single_plate(
         )
 
     def _needs_high_dp_mesh_check(res: SimulationResult) -> bool:
-        """Trigger bidirectional mesh check on high dP/P (>= 10%) for BOTH feasible AND borderline failing cases (F02)."""
+        """Trigger bidirectional mesh check on high dP/P (>= 10%) OR near-zero-margin low-dP boundaries (F02, R6-09)."""
         cur_nseg = max(len(res.segments) if res.segments else orig_nseg, orig_nseg)
         if cur_nseg >= 120:
+            return False
+        if not (res.design_limits_ok and bool(res.converged) and bool(getattr(res, "property_domain_valid", True))):
             return False
         dp_ratio = max(
             abs(res.dp_hot.total_kPa) / max(res.P_hot_in_kPa, 1.0),
             abs(res.dp_cold.total_kPa) / max(res.P_cold_in_kPa, 1.0),
         )
-        if dp_ratio < 0.10:
-            return False
-        if not (res.design_limits_ok and bool(res.converged) and bool(getattr(res, "property_domain_valid", True))):
-            return False
-        if _is_final_feasible(res):
-            return True
-        # Borderline failure check: if within 10% of Q/T/dP thresholds, refine before concluding infeasible (F02)
         _, _, q_tgt_eff, q_act_eff, flash_ok = _thermal_duty_ok(res)
         if not flash_ok:
             return False
         q_req_eff = q_tgt_eff * (1.0 + margin_frac)
-        q_near = q_act_eff >= 0.90 * q_req_eff
-        dp_near = (not req.enforce_dp_limit) or (
-            res.dp_hot.hydraulic_kPa <= 1.10 * req.dp_hot_max_kPa
-            and res.dp_cold.hydraulic_kPa <= 1.10 * req.dp_cold_max_kPa
-        )
-        return q_near and dp_near
+        if dp_ratio >= 0.10:
+            if _is_final_feasible(res):
+                return True
+            q_near = q_act_eff >= 0.90 * q_req_eff
+            dp_near = (not req.enforce_dp_limit) or (
+                res.dp_hot.hydraulic_kPa <= 1.10 * req.dp_hot_max_kPa
+                and res.dp_cold.hydraulic_kPa <= 1.10 * req.dp_cold_max_kPa
+            )
+            return q_near and dp_near
+        # Low-dP boundary sensitivity guard (R6-09): refine coarse grids when Q/dP margin is within +-1.5% of threshold.
+        # Skip replacing the requested grid on exact 0%-margin outlet-temperature self-closure (preserves #05 / P2-3).
+        if cur_nseg < 48 and not (req.target_mode in ("T_hot_out", "T_cold_out") and margin_frac <= 0.0):
+            q_slack_rel = abs(q_act_eff - q_req_eff) / max(abs(q_req_eff), 1e-3)
+            dp_slack_rel = 1.0
+            if req.enforce_dp_limit:
+                dp_slack_rel = min(
+                    abs(req.dp_hot_max_kPa - res.dp_hot.hydraulic_kPa) / max(req.dp_hot_max_kPa, 1.0),
+                    abs(req.dp_cold_max_kPa - res.dp_cold.hydraulic_kPa) / max(req.dp_cold_max_kPa, 1.0),
+                )
+            if q_slack_rel <= 0.015 or dp_slack_rel <= 0.015:
+                return True
+        return False
 
     def _verify_high_dp_mesh(n_val: int, res: SimulationResult) -> tuple[SimulationResult, int, str]:
-        """Adaptive slack-aware bidirectional mesh check on high dP/P (>= 10%) (P1-4, P1-5, F02)."""
+        """Adaptive slack-aware bidirectional mesh check on high dP/P or near-zero-margin boundaries (P1-4, P1-5, F02, R6-09)."""
         cur_nseg = max(len(res.segments) if res.segments else orig_nseg, orig_nseg)
         dp_ratio = max(
             abs(res.dp_hot.total_kPa) / max(res.P_hot_in_kPa, 1.0),
             abs(res.dp_cold.total_kPa) / max(res.P_cold_in_kPa, 1.0),
         )
-        if dp_ratio < 0.10 or cur_nseg >= 120:
+        if cur_nseg >= 120:
             return res, cur_nseg, ""
+        is_high_dp = dp_ratio >= 0.10
+        tag = f"高相对压降 (ΔP/P={dp_ratio*100:.1f}%)" if is_high_dp else "零余量临界边界"
 
         cur_res = res
+        ever_flipped = False
         mesh_warn = ""
         # Step upward until mesh shift is strictly smaller than BOTH 1.5% AND feasibility slack (or reach 120 segs)
         while cur_nseg < 120:
@@ -370,21 +425,27 @@ def size_single_plate(
                     abs(req.dp_cold_max_kPa - res_ref.dp_cold.hydraulic_kPa) / max(req.dp_cold_max_kPa, 1.0),
                 )
             flipped = _is_final_feasible(res_ref) != _is_final_feasible(cur_res)
+            ever_flipped = ever_flipped or flipped
             cur_res = res_ref
             cur_nseg = n_next
             # Stop once mesh shift is safely below both 1.5% and the decision slack (and feasibility did not flip)
             if (not flipped) and dq_rel <= min(0.015, max(q_slack_rel * 0.5, 1e-4)) and ddp_rel <= min(0.015, max(dp_slack_rel * 0.5, 1e-4)):
-                if cur_nseg != orig_nseg and (dq_rel > 0.005 or ddp_rel > 0.005):
-                    mesh_warn = f"高相对压降 (ΔP/P={dp_ratio*100:.1f}%) 已自动加密复核 ({orig_nseg}→{cur_nseg} 段，末步 ΔQ={dq_rel*100:.2f}%)"
+                if ever_flipped:
+                    mesh_warn = (
+                        f"临界网格敏感告警：{tag}在加密复核 ({orig_nseg}→{cur_nseg} 段) 过程中发生可行性翻转，"
+                        f"已以 {cur_nseg} 段结果为准（末步 ΔQ={dq_rel*100:.2f}%）"
+                    )
+                elif cur_nseg != orig_nseg and (dq_rel > 0.005 or ddp_rel > 0.005):
+                    mesh_warn = f"{tag}已自动加密复核 ({orig_nseg}→{cur_nseg} 段，末步 ΔQ={dq_rel*100:.2f}%)"
                 break
             if cur_nseg >= 120:
-                if dq_rel > q_slack_rel or ddp_rel > dp_slack_rel:
+                if ever_flipped or dq_rel > q_slack_rel or ddp_rel > dp_slack_rel:
                     mesh_warn = (
-                        f"临界网格敏感告警：高相对压降 (ΔP/P={dp_ratio*100:.1f}%) 加密至 {cur_nseg} 段后，"
+                        f"临界网格敏感告警：{tag}加密至 {cur_nseg} 段后，"
                         f"末步变化 ΔQ={dq_rel*100:.2f}%/Δ(ΔP)={ddp_rel*100:.2f}% 仍接近余量，建议人工复核"
                     )
                 else:
-                    mesh_warn = f"高相对压降 (ΔP/P={dp_ratio*100:.1f}%) 已自动加密复核 ({orig_nseg}→{cur_nseg} 段)"
+                    mesh_warn = f"{tag}已自动加密复核 ({orig_nseg}→{cur_nseg} 段)"
                 break
         if mesh_warn and mesh_warn not in cur_res.warnings:
             cur_res.warnings.append(mesh_warn)
@@ -403,36 +464,62 @@ def size_single_plate(
         mesh_warning: str = "",
     ) -> SizingCandidate:
         q_meets_req, q_meets_tgt, q_tgt_eff, q_act_eff, flash_ok = _thermal_duty_ok(res)
-        raw_margin = 100.0 * (q_act_eff - q_tgt_eff) / max(q_tgt_eff, 0.1)
-        # Avoid negative -0.00% display noise when 0%-margin temperature target closed within tolerance (P2-3)
-        if q_meets_tgt and (-1e-2 < raw_margin < 0.0):
-            margin = 0.0
+        if not flash_ok:
+            q_tgt_out = math.nan
+            margin = math.nan
         else:
-            margin = raw_margin
+            q_tgt_out = q_tgt_eff
+            raw_margin = 100.0 * (q_act_eff - q_tgt_eff) / max(q_tgt_eff, 0.1)
+            # Avoid negative -0.00% display noise when 0%-margin temperature target closed within tolerance (P2-3)
+            if q_meets_tgt and (-1e-2 < raw_margin < 0.0):
+                margin = 0.0
+            else:
+                margin = raw_margin
         conv_ok = bool(res.converged)
         prop_ok = bool(getattr(res, "property_domain_valid", True))
+        mp_net_ok = bool(getattr(res, "multipass_network_converged", True))
+        mp_inv_ok = bool(getattr(res, "multipass_inversion_ok", True))
         dp_ok_f = _dp_passes_final(res)
         feasible = _is_final_feasible(res)
+        reject_reason = ""
         if feasible:
             status = "满足设计"
         elif not flash_ok:
             status = "出口目标落在饱和/两相区或闪蒸失败"
+            reject_reason = "目标出口温度落在实际出口压力下的饱和/两相边界，目标焓不可唯一确定，请改用 Q_kW 或明确过冷/过热目标"
         elif not res.design_limits_ok:
             status = "设计压力、温度或流程不符合要求"
+            reject_reason = "运行压力、温度、防冻裕度、流道数或估算工质不满足整机设计限值"
+        elif mp_net_ok and not mp_inv_ok:
+            status = "并流多流程超单程反演上限"
+            reject_reason = res.multipass_note or "并流多流程网络效能超出等效单程并流理论上限，无法映射至 1-D 单程模型"
         elif not conv_ok:
             status = "未收敛/夹点"
+            reject_reason = "热力/压力联立求解未收敛或触发热力学夹点约束"
         elif not prop_ok:
             status = "物性越界/压力无效"
+            reject_reason = "流道内物性超出有效域或绝对压力低于 10 kPa"
         elif not _temperature_ok(res):
             status = "实际出口温度未达标"
+            reject_reason = "接管出口温度未达到设定目标温度"
         elif not dp_ok_f:
             status = "压降超限"
+            reject_reason = f"本体水力压降 ({res.dp_hot.hydraulic_kPa:.2f}/{res.dp_cold.hydraulic_kPa:.2f} kPa) 超出选型上限"
         elif q_meets_tgt and not q_meets_req:
             status = "余量不足"
+            reject_reason = f"换热量满足名义目标，但未达到 {req.safety_margin_pct:.1f}% 安全余量"
         else:
             status = "面积不足"
+            reject_reason = "在指定板片数上限内换热量不足"
         if (not feasible) and non_exhaustive_note:
             status = f"{status}（快速筛选未穷举）"
+        dryout_risk = bool(res.regime_hot.dryout_risk or res.regime_cold.dryout_risk)
+        dry_parts: list[str] = []
+        if res.regime_hot.dryout_risk and res.regime_hot.dryout_note:
+            dry_parts.append(f"热侧: {res.regime_hot.dryout_note}")
+        if res.regime_cold.dryout_risk and res.regime_cold.dryout_note:
+            dry_parts.append(f"冷侧: {res.regime_cold.dryout_note}")
+        dryout_note = " | ".join(dry_parts)
         eff_nseg = int(actual_nseg if actual_nseg is not None else (len(res.segments) if res.segments else orig_nseg))
         adopted_snap = copy.deepcopy(proj)
         if n_val >= 4:
@@ -441,7 +528,7 @@ def size_single_plate(
         return SizingCandidate(
             plate=proj.plate, exchanger_type=proj.assembly.exchanger_type,
             feasible=feasible, status=status, n_total_opt=n_val,
-            Q_target_kW=q_tgt_eff, Q_achieved_kW=res.Q_total_kW, margin_pct=margin,
+            Q_target_kW=q_tgt_out, Q_achieved_kW=res.Q_total_kW, margin_pct=margin,
             A_total_m2=res.A_total_m2, U_avg=res.U_avg,
             T_hot_out_C=res.T_hot_out_C, T_cold_out_C=res.T_cold_out_C,
             dP_hot_kPa=res.dp_hot.hydraulic_kPa, dP_cold_kPa=res.dp_cold.hydraulic_kPa,
@@ -451,6 +538,13 @@ def size_single_plate(
             actual_n_segments=eff_nseg,
             mesh_warning=mesh_warning,
             adopted_project=adopted_snap,
+            warnings=list(res.warnings),
+            dryout_risk=dryout_risk,
+            dryout_note=dryout_note,
+            reject_reason=reject_reason,
+            multipass_network_converged=mp_net_ok,
+            multipass_inversion_ok=mp_inv_ok,
+            target_valid=flash_ok,
         )
 
     # Small grids are cheap to certify. Large searches can explicitly request

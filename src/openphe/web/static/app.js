@@ -682,20 +682,35 @@ async function runSizing(mode) {
     $('sz-count').textContent = res.incomplete
       ? `已评估 ${res.evaluated_count} / ${res.total_matching} 个匹配板型（未穷举，单次上限 60）`
       : `共 ${state.sizingCandidates.length} 个候选方案`;
-    $('sizing-tbody').innerHTML = state.sizingCandidates.map((c, idx) => `
+    $('sizing-tbody').innerHTML = state.sizingCandidates.map((c, idx) => {
+      const marginTxt = (c.margin_pct === null || c.margin_pct === undefined || !Number.isFinite(c.margin_pct))
+        ? '—'
+        : `${c.margin_pct >= 0 ? '+' : ''}${c.margin_pct.toFixed(1)}%`;
+      const riskParts = [
+        c.reject_reason || '',
+        c.dryout_risk ? `⚠ 干涸风险：${c.dryout_note || '高干度区建议复核'}` : '',
+        c.mesh_warning || '',
+        ...(c.warnings || []),
+      ].filter(Boolean);
+      const tipAttr = riskParts.length ? ` title="${escapeHtml(riskParts.join(' · '))}"` : '';
+      const riskPill = (c.feasible && (c.dryout_risk || (c.warnings && c.warnings.length)))
+        ? ` <span class="badge badge-warn"${tipAttr}>${c.dryout_risk ? '⚠干涸风险' : `⚠${c.warnings.length}项提醒`}</span>`
+        : '';
+      return `
       <tr>
         <td><b>${escapeHtml(c.plate_name)}</b></td>
         <td>${c.exchanger_type === 'brazed' ? 'BPHE' : 'GPHE'}</td>
-        <td><span class="badge ${c.feasible ? 'badge-ok' : 'badge-warn'}">${escapeHtml(c.status)}</span></td>
+        <td><span class="badge ${c.feasible ? 'badge-ok' : 'badge-warn'}"${tipAttr}>${escapeHtml(c.status)}</span>${riskPill}</td>
         <td class="mono">${escapeHtml(c.n_total_opt)}</td>
         <td class="mono">${c.Q_achieved_kW.toFixed(2)}</td>
-        <td class="mono">${c.margin_pct >= 0 ? '+' : ''}${c.margin_pct.toFixed(1)}%</td>
+        <td class="mono">${marginTxt}</td>
         <td class="mono">${c.A_total_m2.toFixed(2)}</td>
         <td class="mono">${c.U_avg.toFixed(0)}</td>
         <td class="mono">${c.dP_hot_kPa.toFixed(1)} / ${c.dP_cold_kPa.toFixed(1)}</td>
         <td><button class="btn btn-sm btn-primary" data-adopt-sz="${idx}" ${!c.feasible || c.n_total_opt < 4 ? 'disabled' : ''}>采用并校核</button></td>
       </tr>
-    `).join('');
+    `;
+    }).join('');
     $('sizing-tbody').querySelectorAll('[data-adopt-sz]').forEach((b) => {
       b.onclick = () => {
         const c = state.sizingCandidates[parseInt(b.dataset.adoptSz, 10)];
@@ -805,10 +820,13 @@ async function runSweep() {
     $('sweep-tbody').innerHTML = state.sweepRows.map((r) => {
       const usable = r.usable !== undefined ? Boolean(r.usable) : Boolean(r.converged);
       const badgeCls = !r.converged ? 'badge-err' : (usable ? 'badge-ok' : 'badge-warn');
-      const badgeTxt = !r.converged ? '未收敛' : (usable ? '工程可用' : '收敛但超限');
+      const badgeTxt = !r.converged
+        ? '未收敛'
+        : (usable ? '工程可用' : (r.design_limits_ok !== false && r.property_domain_valid !== false && r.dp_limits_ok === false ? '压降超限' : '收敛但超限'));
       const tipParts = [
         r.n_segments ? `分段=${r.n_segments}` : '',
         `设计限值=${r.design_limits_ok === false ? '超限' : '通过'}`,
+        `压降限值=${r.dp_limits_ok === false ? '超限' : '达标'}`,
         `物性域=${r.property_domain_valid === false ? '越界' : '正常'}`,
         ...(r.warnings || []),
       ].filter(Boolean).join(' · ');
@@ -843,10 +861,13 @@ async function runPartLoad() {
     $('pl-tbody').innerHTML = (res.points || []).map((pt) => {
       const usable = pt.usable !== undefined ? Boolean(pt.usable) : Boolean(pt.converged);
       const badgeCls = !pt.converged ? 'badge-err' : (usable ? 'badge-ok' : 'badge-warn');
-      const badgeTxt = !pt.converged ? '未收敛' : (usable ? '✓ 可用' : '⚠ 超限');
+      const badgeTxt = !pt.converged
+        ? '未收敛'
+        : (usable ? '✓ 可用' : (pt.design_limits_ok !== false && pt.property_domain_valid !== false && pt.dp_limits_ok === false ? '⚠ 压降超限' : '⚠ 超限'));
       const tipParts = [
         pt.n_segments ? `分段=${pt.n_segments}` : '',
         `设计限值=${pt.design_limits_ok === false ? '超限' : '通过'}`,
+        `压降限值=${pt.dp_limits_ok === false ? '超限' : '达标'}`,
         `物性域=${pt.property_domain_valid === false ? '越界' : '正常'}`,
         ...(pt.warnings || []),
       ].filter(Boolean).join(' · ');
