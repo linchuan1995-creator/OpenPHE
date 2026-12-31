@@ -32,6 +32,7 @@ from ..models.project import SolverSettings
 from ..properties.backend import PropertyEngine
 from .single_phase import eval_single_phase
 from .two_phase import (
+    surface_tension_issue,
     eval_condensation,
     eval_evaporation,
     eval_two_phase_dp_multiplier,
@@ -112,7 +113,7 @@ CORRELATION_METADATA: dict[str, dict[str, str]] = {
     },
     "MuleyManglik1999": {
         "name": "Muley & Manglik (1999)",
-        "range": "β=30°~60°, Φ=1.1~1.5, Re=600~10⁴",
+        "range": "项目对照范围 β=30°~60°, Φ=1.0~1.5, Re≥1000",
         "published": "Nu Eq.18 对照独立 Eq.16；摩擦指数原图待复核",
     },
     "Kumar1984": {
@@ -188,12 +189,12 @@ CORRELATION_METADATA: dict[str, dict[str, str]] = {
     "LockhartMartinelli": {
         "name": "Lockhart-Martinelli (Chisholm C=8)",
         "range": "紧凑流道/BPHE 低至中流速两相压降",
-        "published": "固定 C=8 和摩擦指数的工程适配",
+        "published": "气液按各自质量流速重算板片摩擦，C=8 为工程假设",
     },
     "Homogeneous": {
         "name": "均相流模型 (Homogeneous)",
         "range": "高压力/低气液密度比快速参考",
-        "published": "简化参考模型（中低压常偏低）",
+        "published": "密度、黏度均取质量分数加权调和平均，按所选板片摩擦式重算",
     },
 }
 
@@ -532,6 +533,8 @@ def run_experimental_validation(
 
                 if regime == "evaporation" and h_exp > 0:
                     for c in evap_corrs:
+                        if surface_tension_issue(sat, c, ""):
+                            continue
                         h_pred = eval_evaporation(c, pl, sat, G, x, q_W, settings, fluid_id=fluid)
                         err = 100.0 * (h_pred - h_exp) / h_exp
                         _add(c, "evaporation", BenchmarkPointResult(
@@ -556,6 +559,8 @@ def run_experimental_validation(
                     for c_dp in tp_dp_corrs:
                         if two_phase_dp_for_regime(c_dp, regime == 'evaporation') != c_dp:
                             continue  # boiling-only model: do not pool condensation into MAPE
+                        if surface_tension_issue(sat, "", c_dp):
+                            continue
                         phi2, f_lo = eval_two_phase_dp_multiplier(c_dp, pl, sat, G, x, settings)
                         dp_lo_Pa = f_lo * (L_eff_m / max(De_m, 1e-6)) * (G * G) / (2.0 * max(sat.rho_l, 1.0))
                         dp_pred_kPa = (phi2 * dp_lo_Pa) / 1000.0

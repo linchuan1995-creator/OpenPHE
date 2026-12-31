@@ -158,6 +158,8 @@ def export_result_excel(project: PHEProject, result: SimulationResult, filepath:
             f"N_req={sv.n_segments}, N_act={len(result.segments)}, {'已收敛' if result.converged else '未收敛'} [{result.solver_method}] ({result.iterations} iter)",
             f"物性域: {'正常' if result.property_domain_valid else '⚠超限/回退'} | 标定倍率 ht={sv.calib_ht_scale:.4f}, dp={sv.calib_dp_scale:.4f}",
         ),
+        ("关联式适用性", result.correlation_domain_note or "未触发表面张力保护", "设计限值",
+         "通过" if result.design_limits_ok else "未通过", "详见告警"),
         ("网格加密复核", result.mesh_verification.status, "实际网格序列",
          " → ".join(map(str, result.mesh_verification.grids)), result.mesh_verification.message),
         *[("网格比较", f"{step.coarse_n}→{step.fine_n}",
@@ -165,7 +167,7 @@ def export_result_excel(project: PHEProject, result: SimulationResult, filepath:
            f"ΔTout={step.outlet_temperature_change_K:.3g} K, ΔTwall={step.min_wall_temperature_change_K:.3g} K",
            f"Δ相区={step.zone_change_pp:.3g} pp, Δx={step.outlet_quality_change:.3g}; {'通过' if step.stable else '未通过'}")
           for step in result.mesh_verification.steps],
-        ("耦合验收", f"压力残差 {result.pressure_residual_kPa:.4g} kPa", "多流程网络", "通过" if result.multipass_converged else "未通过", "压力/温度/流程检查通过" if result.design_limits_ok else "压力/温度/流程检查未通过"),
+        ("耦合验收", f"压力残差 {result.pressure_residual_kPa:.4g} kPa", "多流程网络", "通过" if result.multipass_converged else "未通过", "综合设计检查通过" if result.design_limits_ok else "综合设计检查未通过"),
         ("承压与设计限值", f"P_des={a.P_design_MPa:.2f} MPa, T_des={a.T_design_C:.1f}°C", "接管布置", f"{ps.nozzle_layout} 型 ({ps.label})", f"壁面黏度修正: {'启用' if sv.enable_wall_viscosity else '关闭'}"),
         ("工程适用边界说明", "本计算书基于公开文献通用关联式，用于热力/水力校核与方案初筛；正式报价建议结合实测板型标定，且不替代 ASME / GB 150 承压强度机械设计。", "", "", ""),
     ]
@@ -186,7 +188,7 @@ def export_result_excel(project: PHEProject, result: SimulationResult, filepath:
             for c_idx, val in enumerate(row, start=1):
                 cell = ws.cell(row=r_idx, column=c_idx, value=val)
                 cell.font = hdr_font if row[0] == "参数项目" else body_font
-        if len(row) == 5 and row[0] in ("热侧", "冷侧", "参考几何待核实"):
+        if len(row) == 5 and row[0] in ("热侧", "冷侧", "参考几何待核实", "关联式适用性"):
             ws.row_dimensions[r_idx].height = 58
             for cell in ws[r_idx]:
                 cell.alignment = Alignment(wrap_text=True, vertical="center")
@@ -300,6 +302,7 @@ def export_result_summary_csv(project: PHEProject, result: SimulationResult, fil
         ("status", "multipass_converged", str(result.multipass_converged), ""),
         ("status", "design_limits_ok", str(result.design_limits_ok), ""),
         ("status", "dp_limits_ok", str(result.dp_limits_ok), ""),
+        ("status", "correlation_domain_note", result.correlation_domain_note, ""),
         ("status", "property_domain_valid", str(result.property_domain_valid), ""),
         ("status", "dryout_risk_hot", str(bool(result.regime_hot.dryout_risk)), ""),
         ("status", "dryout_risk_cold", str(bool(result.regime_cold.dryout_risk)), ""),

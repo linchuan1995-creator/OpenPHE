@@ -97,7 +97,7 @@ LITERATURE_CATALOG: tuple[dict[str, str], ...] = (
     {
         "category": "两相压降",
         "name": "Amalfi (2016 Part 2) / Müller-Steinhagen & Heck (1986) / Friedel / LM",
-        "citation": "Amalfi, R. L. et al. (2016) Int. J. Refrigeration 61, 185-203 (1,513 PHE points); Müller-Steinhagen & Heck (1986) Chem. Eng. Process. 20, 297-308; Friedel (1979); Chisholm (1967) C=8.",
+        "citation": "Amalfi, R. L. et al. (2016) Int. J. Refrigeration 61, 185-203 (1,513 PHE points); Müller-Steinhagen & Heck (1986) Chem. Eng. Process. 20, 297-308; Friedel (1979); Chisholm (1967). LM 的 C=8 为本项目工程假设。",
         "scope": "含板换专用 Amalfi 两相摩擦关联式（完整含 We_m、Bd^0.255、β*、ρ* 及 f_D=4·f_F，仅沸腾）、宽干度平滑 MSH (1986) 模型及 Friedel / LM 倍增模型。",
         "status": "已内置 (Amalfi2016DP / MSH1986 / Friedel / LM)",
     },

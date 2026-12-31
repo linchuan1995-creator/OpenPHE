@@ -530,6 +530,9 @@ def size_single_plate(
         elif not flash_ok:
             status = "出口目标落在饱和/两相区或闪蒸失败"
             reject_reason = "目标出口温度落在实际出口压力下的饱和/两相边界，目标焓不可唯一确定，请改用 Q_kW 或明确过冷/过热目标"
+        elif getattr(res, "correlation_domain_note", ""):
+            status = "关联式超出工程选型范围"
+            reject_reason = res.correlation_domain_note
         elif not res.design_limits_ok:
             status = "设计压力、温度或流程不符合要求"
             reject_reason = "运行压力、温度、防冻裕度、流道数或估算工质不满足整机设计限值"

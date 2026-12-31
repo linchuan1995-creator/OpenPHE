@@ -24,7 +24,7 @@ SINGLE_PHASE_CORRELATIONS: tuple[tuple[str, str], ...] = (
     ("Martin1996", "Martin (1996) / VDI Heat Atlas N6（推荐通用）"),
     ("Dovic2009", "Dović, Palm & Švaić (2009)（单元流道几何广义模型）"),
     ("Wanniarachchi1995", "Wanniarachchi (1995)（宽Re层流-湍流渐近混合）"),
-    ("MuleyManglik1999", "Muley & Manglik (1999)（人字波纹全角度）"),
+    ("MuleyManglik1999", "Muley & Manglik (1999)（对照角度 30°~60°）"),
     ("Kumar1984", "Kumar (1984)（经典分段幂律）"),
     ("ChisholmWanniarachchi1992", "Chisholm & Wanniarachchi (1992)"),
     ("CustomPowerLaw", "自定义标定幂律 (C·Re^m·Pr^n)"),
@@ -92,14 +92,14 @@ def _muley_manglik_1999(Re: float, Pr: float, beta_deg: float, Phi: float, visc_
     f_b = 2.917 - 0.1277 * b + 2.016e-3 * b * b
     f_p = 5.474 - 19.02 * phi_clamped + 18.93 * phi_clamped ** 2 - 5.341 * phi_clamped ** 3
     n_f = 0.2 + 0.0577 * math.sin((math.pi * b / 45.0) + 2.1)
-    f_fanning = max(f_b, 0.05) * max(f_p, 0.2) * (re ** (-n_f))
+    f_fanning = f_b * f_p * (re ** (-n_f))
     if re < 400.0:
         # Smoothly blend into laminar regime (OpenPHE low-Re extension)
         Nu_lam = 0.44 * ((b / 30.0) ** 0.38) * (re ** 0.5) * (Pr ** (1.0 / 3.0)) * (visc_ratio ** 0.14)
         w = re / 400.0
         Nu = w * Nu + (1.0 - w) * Nu_lam
         f_fanning = max(f_fanning, 24.0 / re)
-    return max(Nu, 3.66), max(4.0 * f_fanning, 0.02)
+    return max(Nu, 3.66), 4.0 * f_fanning
 
 
 def _kumar_1984(Re: float, Pr: float, beta_deg: float, visc_ratio: float) -> tuple[float, float]:

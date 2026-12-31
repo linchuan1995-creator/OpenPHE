@@ -26,6 +26,7 @@ from ..correlations.two_phase import (
     eval_evaporation,
     longo_reference_note,
     eval_two_phase_dp_multiplier,
+    surface_tension_issue,
     two_phase_dp_for_regime,
     oil_correction_factors,
 )
@@ -210,6 +211,7 @@ class SimulationResult:
     multipass_network_converged: bool = True
     multipass_inversion_ok: bool = True
     multipass_note: str = ""
+    correlation_domain_note: str = ""
     design_limits_ok: bool = False
     dp_limits_ok: bool = True
     property_domain_valid: bool = True  # False if final states used extrapolated/out-of-domain properties or invalid pressure
@@ -1033,7 +1035,14 @@ def _solve_project_fixed(
                 Th[k], Tc[k] = best_sh[k].T_C, best_sc[k].T_C
             return best_sh, best_sc, best_dt
 
-        sh_faces, sc_faces, _ = _eval_faces(Hh, Hc)
+        # Repeated cold starts can alternate between phase-front locations.
+        # Rebuild both enthalpy profiles under the current pressure and
+        # recheck pinch, cell, energy and profile residuals as usual.
+        if outer >= 3 and bvp_seed is not None:
+            q_arr = bvp_seed.copy()
+            sh_faces, sc_faces, _ = _enforce_post_relax_2nd_law()
+        else:
+            sh_faces, sc_faces, _ = _eval_faces(Hh, Hc)
         for k in range(n_nodes):
             Th[k], Tc[k] = sh_faces[k].T_C, sc_faces[k].T_C
         sh_slopes, sc_slopes = _compute_slopes(sh_faces, sc_faces)
@@ -1387,6 +1396,7 @@ def _solve_project_fixed(
     dp_c_in_port_kPa = 0.0
     loc_hot = _normalize_inlet_location(getattr(op.hot, "inlet_state_location", "nozzle"))
     loc_cold = _normalize_inlet_location(getattr(op.cold, "inlet_state_location", "nozzle"))
+    bvp_seed: list[float] | None = None
     for outer in range(24):
         _check_cancel()
         p_c_out_est = P_c_prof[0] if is_counter else P_c_prof[-1]
@@ -1428,6 +1438,8 @@ def _solve_project_fixed(
                 total_evals += 1
         else:
             converged = True
+            if outer and solver_method != "bvp":
+                bvp_seed = None
             solver_method = "shooting"
             cell_res_pct = 0.0
 
@@ -1552,6 +1564,7 @@ def _solve_project_fixed(
                 converged = bvp_ok
                 best_Q = sum(s.Q_seg_W for s in segs)
                 total_evals += bvp_n_it
+                bvp_seed = [s.Q_seg_W for s in segs] if bvp_ok else None
                 # Remove transient shooting pinch warning if BVP converged cleanly
                 if bvp_ok:
                     warnings = [w for w in warnings if "逼近热力学夹点极限" not in w and "逆流迭代求解未完全收敛" not in w]
@@ -1923,6 +1936,20 @@ def _solve_project_fixed(
             sat_s = sat_cache.get((op.cold.fluid_id, round(s.P_cold_kPa, 1)))
             cold_tp_samples.append((s.x_cold, s.q_flux_kW_m2 * 1000.0, s.Re_cold, sat_s))
 
+    # Check only final two-phase cells, not discarded BVP trials.
+    domain_notes = []
+    for side, label, spec, samples in (
+        ("hot", "热侧", op.hot, hot_tp_samples), ("cold", "冷侧", op.cold, cold_tp_samples)
+    ):
+        if not samples or spec.phase_mode == "single_phase" or op.duty_mode == "liquid_liquid":
+            continue
+        evap = spec.phase_mode == "evap" or (spec.phase_mode != "cond" and side == "cold")
+        dp_corr = two_phase_dp_for_regime(settings.tp_dp_corr, evap)
+        htc = (settings.evap_corr or "Amalfi2016").strip() if evap else (settings.cond_corr or "").strip()
+        issues = {surface_tension_issue(sat, htc, dp_corr) if sat else "两相段饱和物性不可用"
+                  for _, _, _, sat in samples}
+        domain_notes.extend(label + " " + note for note in sorted(issues) if note)
+    warnings.extend(domain_notes)
     is_evap_h = (op.hot.phase_mode == "evap")
     is_evap_c = (op.cold.phase_mode != "cond")
     regime_h = analyze_two_phase_regime(is_evap_h, plate.hot_channel.De_mm * 1e-3, G_h, hot_tp_samples)
@@ -2167,6 +2194,11 @@ def _solve_project_fixed(
         ("hot", "热侧", settings.sp_corr_hot, plate.hot_channel),
         ("cold", "冷侧", settings.sp_corr_cold, plate.cold_channel),
     ):
+        if corr == "MuleyManglik1999":
+            if (not 1 <= cg.Phi <= 1.5 or not 30 <= cg.beta <= 60 or
+                    any(getattr(cell, "Re_" + side) < 1000 for cell in segs
+                        if getattr(cell, "phase_" + side) != "two_phase")):
+                warnings.append(label + " Muley–Manglik：几何或 Re 超出对照范围，存在几何或低 Re 外推")
         if corr == "Dovic2009":
             angles = [cg.beta] if not plate.thermal_mixing else [
                 plate._normalize_beta_flow(plate.beta_H), plate._normalize_beta_flow(plate.beta_L)]
@@ -2211,8 +2243,9 @@ def _solve_project_fixed(
         multipass_network_converged=mp_network_converged,
         multipass_inversion_ok=mp_inversion_ok,
         multipass_note=mp_failure_reason,
+        correlation_domain_note="；".join(domain_notes),
         design_limits_ok=(
-            passes.n_pass_hot == n_pass_h_eff and passes.n_pass_cold == n_pass_c_eff
+            not domain_notes and passes.n_pass_hot == n_pass_h_eff and passes.n_pass_cold == n_pass_c_eff
             and max(p_max_MPa, max(P_h_prof + P_c_prof) / 1000) <= asm.P_design_MPa
             and not estimated_blend
             and max(t_max_op, st_h_out_term.T_C, st_c_out_term.T_C) <= min(asm.T_design_C, mat_tmax, brz_tmax if asm.is_brazed else gsk_tmax)

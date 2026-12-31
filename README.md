@@ -24,7 +24,7 @@
 
 ## 采用的公开工程文献关联式
 
-原式复现与实验预测精度是不同层次；详见 [关联式核验与限制](docs/correlation-audit-zh.md)。旧工程中的关联式 ID 保持兼容，重新计算的结果可能变化。
+原式复现与实验预测精度是不同层次；详见 [关联式核验与限制](docs/correlation-audit-zh.md) 和 [两相压降复核与近临界选型保护](docs/correlation-audit-II-zh.md)。旧工程中的关联式 ID 保持兼容，重新计算的结果可能变化。
 
 - **单相传热与压降**：Martin (1996) / VDI Heat Atlas N6、Dović, Palm & Švaić (2009)、Wanniarachchi et al. (1995)、Muley & Manglik (1999)、Kumar (1984)、Chisholm & Wanniarachchi (1992)、自定义幂律（可选壁面黏度修正）。
 - **蒸发沸腾**：Amalfi, Vakili-Farahani & Thome (2016)、Longo, Mancin & Righetti (2015)、Han, Lee & Kim (2003)、Huang, Sheer & Bailey-McEwan (2012)。

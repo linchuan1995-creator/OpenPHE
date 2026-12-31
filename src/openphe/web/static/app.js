@@ -501,6 +501,9 @@ function renderResults(res) {
   const wb = $('warnings-banner');
   $('kpi-LMTD-sub').textContent += ' · ΔP残差 ' + res.pressure_residual_kPa.toFixed(3) + ' kPa · ' +
     (res.property_domain_valid ? '物性域正常' : '物性域无效');
+  if (res.correlation_domain_note) {
+    $('kpi-LMTD-sub').textContent += ' · 关联式超限，仅供诊断';
+  }
   const mesh = res.mesh_verification;
   if (mesh) {
     const meshLabel = mesh.status === 'fixed' ? '固定网格（未复核）' : mesh.status === 'stable' ? '网格复核通过' : '网格待复核';
