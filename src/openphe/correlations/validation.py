@@ -16,8 +16,11 @@ importing external user CSV experimental datasets for parity verification.
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import csv
+import io
 import json
+import math
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -58,23 +61,30 @@ class CorrelationValidationStats:
     category_cn: str
     display_name: str
     n_points: int
-    mape_pct: float
-    bias_pct: float
-    within_20_pct: float
-    within_30_pct: float
+    mape_pct: float | None
+    bias_pct: float | None
+    within_20_pct: float | None
+    within_30_pct: float | None
     applicability_range: str
     validated_fluids: str
     dataset_sources: str
     published_benchmark_note: str
-    status_badge: str = "已对照公开实验验证"
+    status_badge: str = "未验证"
     point_results: list[BenchmarkPointResult] = field(default_factory=list)
+    source_kind: str = "unknown"
+    verification_status: str = "unverified"
+    eligible_for_accuracy_claim: bool = False
+
+    def rounded_metrics(self) -> tuple[float | None, ...]:
+        values = self.mape_pct, self.bias_pct, self.within_20_pct, self.within_30_pct
+        return tuple(None if x is None else round(x, n) for x, n in zip(values, (2, 2, 1, 1)))
 
     @property
     def compact_summary(self) -> str:
         if self.n_points <= 0:
-            return f"{self.display_name}: 未对照实验验证（用户自定义模型）"
+            return f"{self.display_name}: 无样本，未验证"
         return (
-            f"{self.display_name}: N={self.n_points}, MAPE={self.mape_pct:.1f}%, "
+            f"{self.display_name}（{self.status_badge}）: N={self.n_points}, MAPE={self.mape_pct:.1f}%, "
             f"Bias={self.bias_pct:+.1f}%, ±30%命中={self.within_30_pct:.0f}% | 适用: {self.applicability_range}"
         )
 
@@ -203,83 +213,128 @@ def load_benchmark_datasets(filepath: Optional[str | Path] = None) -> list[dict[
     """Load structured experimental benchmark datasets from JSON."""
     fp = Path(filepath) if filepath is not None else default_benchmark_json_path()
     data = json.loads(fp.read_text(encoding="utf-8"))
-    return list(data.get("datasets", []))
+    kind = "builtin" if filepath is None else "user"
+    return [dict(ds, source_kind=kind) for ds in data.get("datasets", [])]
 
 
 def load_custom_benchmark_csv(filepath: str | Path) -> list[dict[str, Any]]:
-    """Import a user-provided CSV of experimental (h, dP) points into the benchmark schema.
+    """Strict, atomic import. Column names follow the legacy case-insensitive schema.
 
-    Expected columns (case-insensitive):
-      regime (single_phase|evaporation|condensation), fluid, beta, b_press, pitch, L_eff_mm,
-      and either (T_C, P_kPa, Re, Nu_exp, f_darcy_exp) for single_phase
-      or (T_sat_C, G, q_kW_m2, x, h_exp, dP_fric_kPa_exp) for two-phase.
+    No conversion of units. Optional missing observations are omitted, never imputed.
     """
     fp = Path(filepath)
     raw = fp.read_bytes()
-    text = None
-    for enc in ("utf-8-sig", "utf-8", "gbk", "gb18030"):
+    for encoding in ("utf-8-sig", "gb18030"):
         try:
-            text = raw.decode(enc)
+            stream = io.StringIO(raw.decode(encoding), newline="")
             break
         except UnicodeDecodeError:
             continue
-    if text is None:
-        raise ValueError("无法识别 CSV 文件编码，请使用 UTF-8 或 GBK")
+    else:
+        raise ValueError("无法识别 CSV 编码，请使用 UTF-8 或 GBK")
 
-    by_regime: dict[str, list[dict[str, Any]]] = {}
-    reader = csv.DictReader(text.splitlines())
-    for idx, row in enumerate(reader, start=1):
-        norm = {str(k).strip().lower(): (v.strip() if v is not None else "") for k, v in row.items() if k}
-        regime = norm.get("regime", "evaporation").lower()
-        if regime not in ("single_phase", "evaporation", "condensation"):
+    reader = csv.reader(stream, strict=True)
+    groups: dict[str, list[dict[str, Any]]] = {}
+    ids: dict[str, int] = {}
+    keys: list[str] = []
+    try:
+        for cells in reader:
+            line = reader.line_num
+            if not cells or (len(cells) == 1 and not cells[0].strip()):
+                continue
+            if not keys:
+                for col, name in enumerate(cells, 1):
+                    key = name.strip().casefold()
+                    if not key or key in keys:
+                        raise ValueError(f"第 {line} 行第 {col} 列 {name!r} 为空或重复")
+                    if key.startswith(("dp_fric_", "q_", "p_")) and key not in {
+                        "dp_fric_kpa_exp", "q_kw_m2", "p_kpa",
+                    }:
+                        raise ValueError(f"第 {line} 行第 {col} 列 {name!r} 单位或字段不支持，请用 dP_fric_kPa_exp、q_kW_m2、P_kPa")
+                    keys.append(key)
+                continue
+            if len(cells) != len(keys):
+                raise ValueError(f"第 {line} 行有 {len(cells)} 列，应为 {len(keys)} 列")
+            row = dict(zip(keys, (c.strip() for c in cells)))
+            regime = row.get("regime", "").casefold()
+            if regime not in ("single_phase", "evaporation", "condensation"):
+                raise ValueError(f"第 {line} 行 regime={regime!r}，需指定 single_phase、evaporation 或 condensation")
+            if not row.get("fluid"):
+                raise ValueError(f"第 {line} 行 fluid 为空，请指定工质")
+            pid = row.get("id") or f"USR-{line - 1}"
+            if pid in ids:
+                raise ValueError(f"第 {line} 行 id={pid!r} 与第 {ids[pid]} 行重复")
+            ids[pid] = line
+            point = _benchmark_row(row, regime, line)
+            point.update(id=pid, fluid=row["fluid"], csv_line=line)
+            groups.setdefault(regime, []).append(point)
+    except csv.Error as exc:
+        raise ValueError(f"第 {reader.line_num} 行 CSV 语法错误：{exc}") from exc
+    if not groups:
+        raise ValueError("CSV 中没有实验数据行")
+    return [
+        {"id": f"custom_{reg}", "regime": reg, "source_kind": "user",
+         "citation": f"用户导入数据 ({fp.name})", "provenance": "User CSV", "points": pts}
+        for reg, pts in groups.items()
+    ]
+
+
+def _benchmark_row(row: dict[str, str], regime: str, line: int) -> dict[str, Any]:
+    single = regime == "single_phase"
+    ht, dp = ("Nu_exp", "f_darcy_exp") if single else ("h_exp", "dP_fric_kPa_exp")
+    other = ("h_exp", "dP_fric_kPa_exp") if single else ("Nu_exp", "f_darcy_exp")
+    for name in other:
+        if row.get(name.casefold()):
+            raise ValueError(f"第 {line} 行 {name} 与 {regime} 不匹配，请检查观测列")
+    required = {"b_press", "pitch", "beta"}
+    if single:
+        required.update(("T_C", "P_kPa", "Re"))
+    else:
+        required.update(("T_sat_C", "G", "x"))
+        if row.get(ht.casefold()):
+            required.add("q_kW_m2")
+        if row.get(dp.casefold()):
+            required.add("L_eff_mm")
+    point: dict[str, Any] = {}
+    for field_name in ("b_press", "pitch", "beta", "kb", "L_p", "W_p", "L_eff_mm",
+                       "T_C", "P_kPa", "Re", "T_sat_C", "G", "q_kW_m2", "x", ht, dp):
+        raw = row.get(field_name.casefold(), "")
+        if not raw and field_name not in required:
             continue
+        prefix = f"第 {line} 行 {field_name}={raw!r}"
+        try:
+            value = float(raw)
+        except ValueError as exc:
+            raise ValueError(f"{prefix}，请填写数值") from exc
+        if not math.isfinite(value):
+            raise ValueError(f"{prefix}，必须为有限数")
+        if field_name == "x":
+            if not 0 <= value <= 1:
+                raise ValueError(f"{prefix}，干度应在 [0,1]")
+        elif field_name in ("T_C", "T_sat_C"):
+            if value <= -273.15:
+                raise ValueError(f"{prefix}，温度须高于绝对零度")
+        elif field_name == "beta":
+            if not 0 < value < 90:
+                raise ValueError(f"{prefix}，角度应在 0° 与 90° 之间")
+        elif value <= 0:
+            raise ValueError(f"{prefix}，应为正值，缺测请留空")
+        point[field_name] = value
+    if ht not in point and dp not in point:
+        raise ValueError(f"第 {line} 行至少填写一项有效观测 {ht} 或 {dp}")
+    return point
 
-        def _f(k: str, default: float = 0.0) -> float:
-            try:
-                return float(norm.get(k, "") or default)
-            except ValueError:
-                return default
 
-        pt: dict[str, Any] = {
-            "id": norm.get("id") or f"USR-{idx}",
-            "fluid": norm.get("fluid") or "R134a",
-            "L_p": _f("l_p", 400.0),
-            "W_p": _f("w_p", 120.0),
-            "L_eff_mm": _f("l_eff_mm", 350.0),
-            "b_press": _f("b_press", 2.0),
-            "pitch": _f("pitch", 7.0),
-            "beta": _f("beta", 60.0),
-            "kb": _f("kb", 1.0),
-        }
-        if regime == "single_phase":
-            pt.update({
-                "T_C": _f("t_c", 40.0),
-                "P_kPa": _f("p_kpa", 300.0),
-                "Re": _f("re", 2000.0),
-                "Nu_exp": _f("nu_exp", 0.0),
-                "f_darcy_exp": _f("f_darcy_exp", 0.0),
-            })
-        else:
-            pt.update({
-                "T_sat_C": _f("t_sat_c", 10.0),
-                "G": _f("g", 25.0),
-                "q_kW_m2": _f("q_kw_m2", 10.0),
-                "x": _f("x", 0.5),
-                "h_exp": _f("h_exp", 0.0),
-                "dP_fric_kPa_exp": _f("dp_fric_kpa_exp", 0.0),
-            })
-        by_regime.setdefault(regime, []).append(pt)
-
-    out: list[dict[str, Any]] = []
-    for reg, pts in by_regime.items():
-        out.append({
-            "id": f"custom_{reg}",
-            "regime": reg,
-            "citation": f"用户导入实测数据 ({fp.name})",
-            "provenance": "User CSV experimental dataset",
-            "points": pts,
-        })
-    return out
+@contextmanager
+def _sample_context(point):
+    try:
+        yield
+    except (ValueError, RuntimeError) as exc:
+        if "csv_line" not in point:
+            raise
+        raise ValueError(
+            f"第 {point['csv_line']} 行 fluid={point['fluid']!r}，请核对工质与状态点：{exc}"
+        ) from exc
 
 
 def _aggregate(
@@ -289,6 +344,7 @@ def _aggregate(
     pts: list[BenchmarkPointResult],
     fluids: set[str],
     sources: set[str],
+    source_kind: str = "unknown",
 ) -> CorrelationValidationStats:
     meta = CORRELATION_METADATA.get(corr_id, {"name": corr_id, "range": "通用", "published": ""})
     n = len(pts)
@@ -299,15 +355,16 @@ def _aggregate(
             category_cn=category_cn,
             display_name=meta["name"],
             n_points=0,
-            mape_pct=0.0,
-            bias_pct=0.0,
-            within_20_pct=0.0,
-            within_30_pct=0.0,
+            mape_pct=None,
+            bias_pct=None,
+            within_20_pct=None,
+            within_30_pct=None,
             applicability_range=meta["range"],
             validated_fluids="-",
             dataset_sources="-",
             published_benchmark_note=meta["published"],
-            status_badge="自定义/未验证",
+            source_kind=source_kind,
+            status_badge="无样本/未验证",
         )
     mape = sum(abs(p.err_pct) for p in pts) / n
     bias = sum(p.err_pct for p in pts) / n
@@ -327,7 +384,9 @@ def _aggregate(
         validated_fluids=", ".join(sorted(fluids)),
         dataset_sources="; ".join(sorted(sources)),
         published_benchmark_note=meta["published"],
-        status_badge="已对照公开实验验证",
+        source_kind=source_kind,
+        status_badge={"builtin": "内置参考/待核实", "user": "用户数据/未核实",
+                      "synthetic": "合成数据/仅测试"}.get(source_kind, "来源未知/未验证"),
         point_results=pts,
     )
 
@@ -339,6 +398,15 @@ def run_experimental_validation(
     """Run all built-in OpenPHE correlations against experimental datasets and return MAPE/Bias stats."""
     eng = engine or PropertyEngine("auto")
     ds_list = datasets if datasets is not None else load_benchmark_datasets()
+    # Never pool observations from unlike sources. No imported claim grants verification.
+    groups: dict[str, list[dict[str, Any]]] = {}
+    for ds in ds_list:
+        kind = ds.get("source_kind", "unknown")
+        groups.setdefault(kind, []).append(ds)
+    if len(groups) > 1:
+        return [stat for subset in groups.values()
+                for stat in run_experimental_validation(eng, subset) if stat.n_points]
+    source_kind = next(iter(groups), "unknown")
     settings = SolverSettings(enable_wall_viscosity=False)
 
     sp_corrs = (
@@ -357,16 +425,18 @@ def run_experimental_validation(
     fluids_map: dict[tuple[str, str], set[str]] = {}
     sources_map: dict[tuple[str, str], set[str]] = {}
 
-    def _add(corr_id: str, cat: str, pr: BenchmarkPointResult, cite_short: str) -> None:
+    def _add(corr_id: str, cat: str, pr: BenchmarkPointResult, citation: str) -> None:
+        if not all(math.isfinite(x) for x in (pr.exp_val, pr.pred_val, pr.err_pct)):
+            raise ValueError(f"样本 {pr.point_id} 的 {corr_id} 对照结果非有限，请检查量纲与适用范围")
         key = (corr_id, cat)
         buckets.setdefault(key, []).append(pr)
         fluids_map.setdefault(key, set()).add(pr.fluid.replace("INCOMP::", ""))
-        sources_map.setdefault(key, set()).add(cite_short)
+        sources_map.setdefault(key, set()).add(citation)
 
     for ds in ds_list:
         ds_id = str(ds.get("id", "dataset"))
         regime = str(ds.get("regime", ""))
-        cite_short = str(ds.get("citation", ds_id)).split(".")[0][:42]
+        citation = str(ds.get("citation", ds_id))
         for pt in ds.get("points", []):
             pl = PlateGeometry(
                 name=str(pt.get("id", "bench")),
@@ -383,7 +453,8 @@ def run_experimental_validation(
             fluid = str(pt["fluid"])
 
             if regime == "single_phase":
-                st = eng.state_TP(fluid, float(pt["T_C"]), float(pt.get("P_kPa", 300.0)))
+                with _sample_context(pt):
+                    st = eng.state_TP(fluid, float(pt["T_C"]), float(pt.get("P_kPa", 300.0)))
                 Re_t = float(pt["Re"])
                 G = Re_t * st.mu / max(De_m, 1e-6)
                 nu_exp = float(pt.get("Nu_exp", 0.0))
@@ -394,18 +465,19 @@ def run_experimental_validation(
                         err = 100.0 * (ev.Nu - nu_exp) / nu_exp
                         _add(c, "single_phase_htc", BenchmarkPointResult(
                             str(pt["id"]), ds_id, regime, fluid, c, "Nu", nu_exp, ev.Nu, err,
-                        ), cite_short)
+                        ), citation)
                     if f_exp > 0:
                         err_f = 100.0 * (ev.f_darcy - f_exp) / f_exp
                         _add(c, "single_phase_dp", BenchmarkPointResult(
                             str(pt["id"]), ds_id, regime, fluid, c, "f_darcy", f_exp, ev.f_darcy, err_f,
-                        ), cite_short)
+                        ), citation)
             elif regime in ("evaporation", "condensation"):
                 T_sat = float(pt["T_sat_C"])
-                P_sat = eng.saturation_pressure_at_T(fluid, T_sat)
-                sat = eng.saturation_P(fluid, P_sat)
+                with _sample_context(pt):
+                    P_sat = eng.saturation_pressure_at_T(fluid, T_sat)
+                    sat = eng.saturation_P(fluid, P_sat)
                 G = float(pt["G"])
-                q_W = float(pt["q_kW_m2"]) * 1000.0
+                q_W = float(pt.get("q_kW_m2", 0.0)) * 1000.0  # Unused for pressure-only rows
                 x = float(pt["x"])
                 h_exp = float(pt.get("h_exp", 0.0))
                 dp_exp = float(pt.get("dP_fric_kPa_exp", 0.0))
@@ -416,7 +488,7 @@ def run_experimental_validation(
                         err = 100.0 * (h_pred - h_exp) / h_exp
                         _add(c, "evaporation", BenchmarkPointResult(
                             str(pt["id"]), ds_id, regime, fluid, c, "h_W_m2K", h_exp, h_pred, err,
-                        ), cite_short)
+                        ), citation)
                 elif regime == "condensation" and h_exp > 0:
                     for c in cond_corrs:
                         # Close the film balance without using the target coefficient.
@@ -430,7 +502,7 @@ def run_experimental_validation(
                         err = 100.0 * (h_pred - h_exp) / h_exp
                         _add(c, "condensation", BenchmarkPointResult(
                             str(pt["id"]), ds_id, regime, fluid, c, "h_W_m2K", h_exp, h_pred, err,
-                        ), cite_short)
+                        ), citation)
 
                 if dp_exp > 0:
                     for c_dp in tp_dp_corrs:
@@ -440,7 +512,7 @@ def run_experimental_validation(
                         err_dp = 100.0 * (dp_pred_kPa - dp_exp) / dp_exp
                         _add(c_dp, "two_phase_dp", BenchmarkPointResult(
                             str(pt["id"]), ds_id, regime, fluid, c_dp, "dP_fric_kPa", dp_exp, dp_pred_kPa, err_dp,
-                        ), cite_short)
+                        ), citation)
 
     cat_labels = {
         "single_phase_htc": "单相传热 (Nu/h)",
@@ -464,6 +536,7 @@ def run_experimental_validation(
             buckets.get(key, []),
             fluids_map.get(key, set()),
             sources_map.get(key, set()),
+            source_kind,
         ))
     return results
 
@@ -501,15 +574,15 @@ def get_correlation_stats(
         category_cn=category,
         display_name=meta["name"],
         n_points=0,
-        mape_pct=0.0,
-        bias_pct=0.0,
-        within_20_pct=0.0,
-        within_30_pct=0.0,
+        mape_pct=None,
+        bias_pct=None,
+        within_20_pct=None,
+        within_30_pct=None,
         applicability_range=meta["range"],
         validated_fluids="-",
         dataset_sources="-",
         published_benchmark_note=meta["published"],
-        status_badge="自定义/未验证",
+        status_badge="无样本/未验证",
     )
 
 
@@ -521,13 +594,15 @@ def export_validation_report_csv(stats: list[CorrelationValidationStats], filepa
         w.writerow([
             "类别", "关联式ID", "关联式名称", "验证状态", "实测样本数N",
             "MAPE_%", "Bias_%", "±20%命中率_%", "±30%命中率_%",
-            "适用范围", "验证工质", "实验数据源", "原文献全库说明",
+            "适用范围", "验证工质", "实验数据源", "原文献全库说明", "来源类型", "核实状态", "可用于精度声明",
         ])
         for s in stats:
+            metrics = (s.mape_pct, s.bias_pct, s.within_20_pct, s.within_30_pct)
             w.writerow([
                 s.category_cn, s.corr_id, s.display_name, s.status_badge, s.n_points,
-                f"{s.mape_pct:.2f}", f"{s.bias_pct:+.2f}",
-                f"{s.within_20_pct:.1f}", f"{s.within_30_pct:.1f}",
+                *("" if x is None else format(x, fmt)
+                  for x, fmt in zip(metrics, (".2f", "+.2f", ".1f", ".1f"))),
                 s.applicability_range, s.validated_fluids, s.dataset_sources, s.published_benchmark_note,
+                s.source_kind, s.verification_status, s.eligible_for_accuracy_claim,
             ])
     return out

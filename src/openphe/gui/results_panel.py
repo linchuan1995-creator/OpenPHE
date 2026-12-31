@@ -229,30 +229,24 @@ class ResultsPanel(QWidget):
         sv = project.solver
         st_sp_h = get_correlation_stats(sv.sp_corr_hot, "single_phase_htc")
         st_sp_c = get_correlation_stats(sv.sp_corr_cold, "single_phase_htc")
-        val_h_txt = (
-            f"{sv.sp_corr_hot}: MAPE={st_sp_h.mape_pct:.1f}%, Bias={st_sp_h.bias_pct:+.1f}% (N={st_sp_h.n_points})"
-            if st_sp_h.n_points > 0 else f"{sv.sp_corr_hot} (用户自定义/未验证)"
-        )
-        val_c_txt = (
-            f"{sv.sp_corr_cold}: MAPE={st_sp_c.mape_pct:.1f}%, Bias={st_sp_c.bias_pct:+.1f}% (N={st_sp_c.n_points})"
-            if st_sp_c.n_points > 0 else f"{sv.sp_corr_cold} (用户自定义/未验证)"
-        )
+        val_h_txt = st_sp_h.compact_summary
+        val_c_txt = st_sp_c.compact_summary
         val_notes: list[str] = []
         if res.zones_cold.two_phase_area_pct > 0 or op.duty_mode in ("evaporator", "economizer"):
             st_ev = get_correlation_stats(sv.evap_corr, "evaporation")
-            val_notes.append(f"蒸发 {sv.evap_corr}: MAPE={st_ev.mape_pct:.1f}%, Bias={st_ev.bias_pct:+.1f}% (N={st_ev.n_points})")
+            val_notes.append("蒸发 " + st_ev.compact_summary)
         if res.zones_hot.two_phase_area_pct > 0 or op.duty_mode in ("condenser", "economizer"):
             st_cd = get_correlation_stats(sv.cond_corr, "condensation")
-            val_notes.append(f"冷凝 {sv.cond_corr}: MAPE={st_cd.mape_pct:.1f}%, Bias={st_cd.bias_pct:+.1f}% (N={st_cd.n_points})")
+            val_notes.append("冷凝 " + st_cd.compact_summary)
         if res.is_two_phase_case:
             st_dp = get_correlation_stats(sv.tp_dp_corr, "two_phase_dp")
-            val_notes.append(f"两相ΔP {sv.tp_dp_corr}: MAPE={st_dp.mape_pct:.1f}%, Bias={st_dp.bias_pct:+.1f}% (N={st_dp.n_points})")
+            val_notes.append("两相ΔP " + st_dp.compact_summary)
         val_note_txt = " | ".join(val_notes) if val_notes else f"适用范围: {st_sp_h.applicability_range}"
 
         rows = [
             ("介质", friendly_fluid_label(op.hot.fluid_id), friendly_fluid_label(op.cold.fluid_id), "-"),
             ("物性来源引擎", res.backend_hot, res.backend_cold, "NIST REFPROP / CoolProp"),
-            ("关联式公开实验验证 (MAPE/Bias)", val_h_txt, val_c_txt, val_note_txt),
+            ("关联式参考数据对照 (MAPE/Bias)", val_h_txt, val_c_txt, val_note_txt),
             ("压缩机润滑 / 油膜", oil_h, oil_c, "无油系统=0%无油衰减"),
             ("质量流量", f"{res.m_dot_hot_kgs:.4f} kg/s ({res.m_dot_hot_kgs*3600:.1f} kg/h)", f"{res.m_dot_cold_kgs:.4f} kg/s ({res.m_dot_cold_kgs*3600:.1f} kg/h)", "进口换算"),
             ("体积流量", f"{res.vol_hot_m3h:.3f} m³/h ({res.vol_hot_Lmin:.1f} L/min)", f"{res.vol_cold_m3h:.3f} m³/h ({res.vol_cold_Lmin:.1f} L/min)", f"ρ={res.rho_hot_in:.1f}/{res.rho_cold_in:.1f} kg/m³"),

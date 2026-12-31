@@ -124,12 +124,18 @@ def _serialize_result(proj: PHEProject, res: SimulationResult, engine: PropertyE
     st_ev = get_correlation_stats(sv.evap_corr, "evaporation", engine=engine)
     st_cd = get_correlation_stats(sv.cond_corr, "condensation", engine=engine)
     st_dp = get_correlation_stats(sv.tp_dp_corr, "two_phase_dp", engine=engine)
+
+    def audit_entry(stat):
+        mape, bias, _, _ = stat.rounded_metrics()
+        return {"corr": stat.corr_id, "n": stat.n_points, "mape": mape, "bias": bias,
+                "range": stat.applicability_range, "status_badge": stat.status_badge}
+
     d["validation_audit"] = {
-        "sp_hot": {"corr": sv.sp_corr_hot, "n": st_sp_h.n_points, "mape": round(st_sp_h.mape_pct, 2), "bias": round(st_sp_h.bias_pct, 2), "range": st_sp_h.applicability_range},
-        "sp_cold": {"corr": sv.sp_corr_cold, "n": st_sp_c.n_points, "mape": round(st_sp_c.mape_pct, 2), "bias": round(st_sp_c.bias_pct, 2), "range": st_sp_c.applicability_range},
-        "evap": {"corr": sv.evap_corr, "n": st_ev.n_points, "mape": round(st_ev.mape_pct, 2), "bias": round(st_ev.bias_pct, 2), "range": st_ev.applicability_range},
-        "cond": {"corr": sv.cond_corr, "n": st_cd.n_points, "mape": round(st_cd.mape_pct, 2), "bias": round(st_cd.bias_pct, 2), "range": st_cd.applicability_range},
-        "tp_dp": {"corr": sv.tp_dp_corr, "n": st_dp.n_points, "mape": round(st_dp.mape_pct, 2), "bias": round(st_dp.bias_pct, 2), "range": st_dp.applicability_range},
+        "sp_hot": audit_entry(st_sp_h),
+        "sp_cold": audit_entry(st_sp_c),
+        "evap": audit_entry(st_ev),
+        "cond": audit_entry(st_cd),
+        "tp_dp": audit_entry(st_dp),
     }
     return _sanitize_json(d)
 
@@ -753,15 +759,16 @@ def create_app() -> FastAPI:
                     "category_cn": s.category_cn,
                     "display_name": s.display_name,
                     "n_points": s.n_points,
-                    "mape_pct": round(s.mape_pct, 2),
-                    "bias_pct": round(s.bias_pct, 2),
-                    "within_20_pct": round(s.within_20_pct, 1),
-                    "within_30_pct": round(s.within_30_pct, 1),
+                    **dict(zip(("mape_pct", "bias_pct", "within_20_pct", "within_30_pct"),
+                               s.rounded_metrics())),
                     "applicability_range": s.applicability_range,
                     "validated_fluids": s.validated_fluids,
                     "dataset_sources": s.dataset_sources,
                     "published_benchmark_note": s.published_benchmark_note,
                     "status_badge": s.status_badge,
+                    "source_kind": s.source_kind,
+                    "verification_status": s.verification_status,
+                    "eligible_for_accuracy_claim": s.eligible_for_accuracy_claim,
                     "points": [
                         {
                             "id": p.point_id,

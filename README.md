@@ -58,7 +58,7 @@ uv run python -m openphe.main
 .venv\Scripts\python.exe -m openphe.main
 ```
 
-### 运行全量自动化测试（27 项单元测试、公开实验基准与回归验证）
+### 运行全量自动化测试（单元测试、基准对照与回归验证）
 
 支持 **NIST REFPROP + CoolProp** 与 **纯 CoolProp-only（无 REFPROP 环境）** 双模式全量通过：
 
@@ -71,9 +71,27 @@ $env:OPENPHE_DISABLE_REFPROP="1"; $env:QT_QPA_PLATFORM="offscreen"
 .venv\Scripts\python.exe -m unittest discover -s tests -v
 ```
 
-### 公开实验 `(h, ΔP)` 验证数据集与 CI/CD 构建
+### 参考数据对照与 CSV 导入
 
-- 内置 `data/experimental_benchmarks.json`（涵盖 Muley & Manglik 1999、Focke 1985 / Dović 2009、Longo 2007–2015、Han-Lee-Kim 2003、Yan & Lin 1999 等公开文献实测基准点），软件内「文献与关联式库 → 公开实验数据验证 (MAPE / Bias)」、计算结果页及 Excel 计算书第 3 工作表均自动展示各关联式的 `N / MAPE / Bias / ±30% 命中率 / 适用范围`。
+在桌面端选择「文献与关联式库 → 参考数据对照」。内置参考库尚未完成逐点核实。误差只说明与所选数据的差异，不代表特定产品预测精度。导入的 CSV 始终按用户数据处理。无样本时 API 返回 null，CSV 和 Excel 留空，界面标示未验证；真实零误差仍显示 0%。
+
+CSV 使用 UTF-8（可带 BOM）或 GBK。每行给出工况类型、工质、波纹角、波高及节距。下表的温度为 °C、压力为绝对 kPa、长度为 mm。列名忽略大小写和首尾空格，不自动换算单位。id 可省略，提供时须唯一。kb 缺省沿用验证库约定 1.0，仅当波高可代表净间隙时适用。
+
+|regime|工况列|至少一个正观测值|
+|---|---|---|
+|single_phase|T_C、P_kPa、Re|Nu_exp、f_darcy_exp|
+|evaporation 或 condensation|T_sat_C、G（kg/m²/s）、x；验证 h 时须提供 q_kW_m2，验证压降时须提供 L_eff_mm|h_exp（W/m²/K）、dP_fric_kPa_exp（纯摩擦压降）|
+
+最小混合文件示例，仅供测试，不得合入实验库。
+
+~~~csv
+id,regime,fluid,beta,b_press,pitch,T_C,P_kPa,Re,Nu_exp,f_darcy_exp,T_sat_C,G,x,q_kW_m2,h_exp,L_eff_mm,dP_fric_kPa_exp
+A,single_phase,Water,45,2,8,40,300,2000,50,0.3,,,,,,,
+B,evaporation,R134a,65,2,8,,,,,,10,22,0.52,10,3050,278,1.55
+~~~
+
+缺测留空。遇到重名列、数量错误、非法数值、未知工况或无观测行时整批拒收；物性计算失败仍保留上一组结果。CSV 导出在原有字段之后增加来源类型、核实状态和精度声明资格。目前尚无已核准的精度声明。混合来源的 Python 数据集按来源拆分统计，因此同一模型可能出现多行。
+
 - GitHub Actions（`.github/workflows/ci.yml`）在每次提交自动执行 **Ubuntu + Windows 纯 CoolProp-only 全量测试** 并自动打包上传 `OpenPHE-win64.zip` 独立可执行构建包。
 
 ### 打包 Windows 独立可执行程序

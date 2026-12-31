@@ -17,6 +17,7 @@ const state = {
   derived: null,
   result: null,
   validation: null,
+  validationSeq: 0,
   valCategory: 'all',
   selectedValStat: null,
   sizingCandidates: [],
@@ -517,10 +518,14 @@ function renderResults(res) {
   const zc = res.zones_cold || {};
   const mh = res.mech_hydraulics || {};
   const auditParts = [];
-  if (va.sp_hot) auditParts.push(`热单相 ${va.sp_hot.corr} (MAPE ${va.sp_hot.mape}%, Bias ${va.sp_hot.bias >= 0 ? '+' : ''}${va.sp_hot.bias}%)`);
-  if ((zc.two_phase_area_pct ?? 0) > 1 && va.evap) auditParts.push(`蒸发 ${va.evap.corr} (MAPE ${va.evap.mape}%)`);
-  if ((zh.two_phase_area_pct ?? 0) > 1 && va.cond) auditParts.push(`冷凝 ${va.cond.corr} (MAPE ${va.cond.mape}%)`);
-  if (((zc.two_phase_area_pct ?? 0) > 1 || (zh.two_phase_area_pct ?? 0) > 1) && va.tp_dp) auditParts.push(`两相ΔP ${va.tp_dp.corr} (MAPE ${va.tp_dp.mape}%)`);
+  const auditText = (label, stat) => {
+    const values = stat.n ? `MAPE ${stat.mape}%, Bias ${stat.bias}%` : '未验证';
+    return `${label} ${stat.corr} (${values})`;
+  };
+  if (va.sp_hot) auditParts.push(auditText('热单相', va.sp_hot));
+  if ((zc.two_phase_area_pct ?? 0) > 1 && va.evap) auditParts.push(auditText('蒸发', va.evap));
+  if ((zh.two_phase_area_pct ?? 0) > 1 && va.cond) auditParts.push(auditText('冷凝', va.cond));
+  if (((zc.two_phase_area_pct ?? 0) > 1 || (zh.two_phase_area_pct ?? 0) > 1) && va.tp_dp) auditParts.push(auditText('两相ΔP', va.tp_dp));
 
   const rows = [
     ['介质与物性后端', `${res.hot_fluid_label} [${res.backend_hot}]`, `${res.cold_fluid_label} [${res.backend_cold}]`, 'NIST REFPROP / CoolProp'],
@@ -544,7 +549,7 @@ function renderResults(res) {
     ),
     ['壁面剪切 / 偏流 m²', `${(mh.wall_shear_hot_Pa ?? 0).toFixed(1)} Pa · m²=${res.maldist_m2_hot.toFixed(3)}`, `${(mh.wall_shear_cold_Pa ?? 0).toFixed(1)} Pa · m²=${res.maldist_m2_cold.toFixed(3)}`, `多流程 F_mp=${res.F_multipass.toFixed(3)} · 端板=${res.end_plate_factor.toFixed(3)}`],
     ['内部容积 / 充注量', `${res.vol_internal_hot_L.toFixed(2)} L / ${res.charge_hot_kg.toFixed(3)} kg`, `${res.vol_internal_cold_L.toFixed(2)} L / ${res.charge_cold_kg.toFixed(3)} kg`, `干重 ${res.weight_dry_kg.toFixed(1)} kg / 湿重 ${res.weight_wet_kg.toFixed(1)} kg`],
-    ['公开文献实测精度基准', auditParts.slice(0, 2).join(' ; ') || '-', auditParts.slice(2).join(' ; ') || '可前往「文献实验验证」查看 Parity 图', '实测 (h, ΔP) 基准自动核算'],
+    ['内置参考库（待核实）', auditParts.slice(0, 2).join(' ; ') || '-', auditParts.slice(2).join(' ; ') || '可前往「文献实验验证」查看 Parity 图', '仅作参考数据对照'],
   ];
 
   $('summary-tbody').innerHTML = rows.map(
@@ -767,17 +772,26 @@ async function runSizing(mode) {
 }
 
 async function loadValidation(force = false) {
-  if (state.validation && !force) {
+  const backend = $('s-backend').value || 'auto';
+  const seq = ++state.validationSeq;
+  if (state.validation?.requestedBackend === backend && !force) {
     renderValidation();
     return;
   }
-  $('val-tbody').innerHTML = '<tr><td colspan="8" style="text-align:center;padding:18px">正在实时调用计算引擎核算 5 大类公开文献实测数据集...</td></tr>';
+  state.selectedValStat = null;
+  state.validation = null;
+  $('val-meta').textContent = '';
+  $('val-detail-box').textContent = '';
+  drawParityChart($('chart-parity'), null);
+  $('val-tbody').innerHTML = '<tr><td colspan="8" style="text-align:center;padding:18px">正在实时调用计算引擎核算 5 大类内置参考数据集...</td></tr>';
   try {
-    const data = await api(`/api/validation?backend=${encodeURIComponent($('s-backend').value || 'auto')}`);
-    state.validation = data;
+    const data = await api(`/api/validation?backend=${encodeURIComponent(backend)}`);
+    if (seq !== state.validationSeq || backend !== ($('s-backend').value || 'auto')) return;
+    state.validation = { ...data, requestedBackend: backend };
     $('val-meta').textContent = `引擎: ${data.backend} · 共 ${data.stats.length} 项基准`;
     renderValidation();
   } catch (err) {
+    if (seq !== state.validationSeq) return;
     $('val-tbody').innerHTML = `<tr><td colspan="8" style="color:var(--err);padding:14px">加载失败：${escapeHtml(err.message)}</td></tr>`;
   }
 }
@@ -791,17 +805,17 @@ function renderValidation() {
     state.selectedValStat = list[0] || null;
   }
   $('val-tbody').innerHTML = list.map((s, i) => {
-    const cls = s.mape_pct <= 20 ? 'badge-ok' : s.mape_pct <= 35 ? 'badge-warn' : 'badge-err';
+    const cls = !s.eligible_for_accuracy_claim ? 'badge-slate' : s.mape_pct <= 20 ? 'badge-ok' : s.mape_pct <= 35 ? 'badge-warn' : 'badge-err';
     const sel = s === state.selectedValStat ? 'row-selected' : '';
     return `
       <tr class="${sel}" data-vidx="${i}" style="cursor:pointer">
         <td>${s.category_cn}</td>
         <td><b>${s.display_name}</b></td>
         <td class="mono">${s.n_points}</td>
-        <td class="mono"><b>${s.mape_pct.toFixed(1)}%</b></td>
-        <td class="mono">${s.bias_pct >= 0 ? '+' : ''}${s.bias_pct.toFixed(1)}%</td>
-        <td class="mono">${s.within_20_pct.toFixed(0)}%</td>
-        <td class="mono">${s.within_30_pct.toFixed(0)}%</td>
+        <td class="mono"><b>${s.n_points ? s.mape_pct.toFixed(1) + '%' : '—'}</b></td>
+        <td class="mono">${s.n_points ? s.bias_pct.toFixed(1) + '%' : '—'}</td>
+        <td class="mono">${s.n_points ? s.within_20_pct.toFixed(0) + '%' : '—'}</td>
+        <td class="mono">${s.n_points ? s.within_30_pct.toFixed(0) + '%' : '—'}</td>
         <td><span class="badge ${cls}">${s.status_badge}</span></td>
       </tr>
     `;
@@ -820,8 +834,8 @@ function renderValidation() {
     $('val-detail-box').innerHTML = `
       <div><b>${s.display_name} (${s.category_cn})</b> · ${s.status_badge}</div>
       <div style="margin-top:4px"><b>适用范围：</b>${s.applicability_range}</div>
-      <div style="margin-top:3px"><b>实测工质：</b>${(s.validated_fluids || []).join(', ')}</div>
-      <div style="margin-top:3px"><b>数据集来源：</b>${(s.dataset_sources || []).join(' ; ')}</div>
+      <div style="margin-top:3px"><b>实测工质：</b>${escapeHtml(s.validated_fluids || '—')}</div>
+      <div style="margin-top:3px"><b>数据集来源：</b>${escapeHtml(s.dataset_sources || '—')}</div>
       <div style="margin-top:3px"><b>文献说明：</b>${s.published_benchmark_note || '-'}</div>
     `;
   }
@@ -954,6 +968,9 @@ function switchMainTab(tabName) {
 }
 
 function bindEvents() {
+  $('s-backend').addEventListener('change', () => {
+    if ($('tab-validation').classList.contains('active')) loadValidation();
+  });
   // Dock tabs
   document.querySelectorAll('.dock-tab').forEach((b) => {
     b.onclick = () => {

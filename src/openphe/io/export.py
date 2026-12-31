@@ -82,7 +82,7 @@ def export_result_excel(project: PHEProject, result: SimulationResult, filepath:
         st_v = get_correlation_stats(corr_id, cat)
         if st_v.n_points <= 0:
             return f"{corr_id} (自定义/未对照实验验证)"
-        return f"N={st_v.n_points}, MAPE={st_v.mape_pct:.1f}%, Bias={st_v.bias_pct:+.1f}%, ±30%={st_v.within_30_pct:.0f}%"
+        return f"{st_v.status_badge} N={st_v.n_points}, MAPE={st_v.mape_pct:.1f}%, Bias={st_v.bias_pct:+.1f}%, ±30%={st_v.within_30_pct:.0f}%"
 
     rows: list[tuple[str, ...]] = [
         ("一、结构与几何参数",),
@@ -225,8 +225,7 @@ def export_result_excel(project: PHEProject, result: SimulationResult, filepath:
     for st_v in get_cached_validation_map().values():
         ws3.append([
             st_v.category_cn, st_v.corr_id, st_v.display_name, st_v.status_badge, st_v.n_points,
-            round(st_v.mape_pct, 2), round(st_v.bias_pct, 2),
-            round(st_v.within_20_pct, 1), round(st_v.within_30_pct, 1),
+            *st_v.rounded_metrics(),
             st_v.applicability_range, st_v.validated_fluids, st_v.dataset_sources,
             st_v.published_benchmark_note,
         ])
