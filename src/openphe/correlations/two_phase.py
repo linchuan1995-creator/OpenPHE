@@ -42,7 +42,7 @@ CONDENSATION_CORRELATIONS: tuple[tuple[str, str], ...] = (
 )
 
 TWO_PHASE_DP_CORRELATIONS: tuple[tuple[str, str], ...] = (
-    ("Amalfi2016DP", "Amalfi et al. (2016 Part 2)（板换专用 1513 组两相压降）"),
+    ("Amalfi2016DP", "Amalfi et al. (2016 Part 2)（f_D=4f_F·待验证，建议对照 Friedel/MSH）"),
     ("MSH1986", "Müller-Steinhagen & Heck (1986)（宽干度平滑两相摩擦压降）"),
     ("Friedel1979", "Friedel (1979) 两相摩擦倍增子"),
     ("LockhartMartinelli", "Lockhart-Martinelli (Chisholm C=8)"),
@@ -368,15 +368,16 @@ def eval_two_phase_dp_multiplier(
     rho_h = 1.0 / (xc / max(sat.rho_g, 1e-4) + (1.0 - xc) / max(sat.rho_l, 1e-4))
 
     if name == "Amalfi2016DP":
-        # Amalfi, Vakili-Farahani & Thome (2016, Part 2), Int. J. Refrigeration 61, 185-203
-        # f_tp = 15.698 * C * We_m^(-0.475) * Bd^0.255 * (rho_l/rho_g)^(-0.571)
-        # where dP_fric = f_tp * (dz / De) * (G^2 / rho_h)  =>  f_Darcy = 2.0 * f_tp
+        # Amalfi, Vakili-Farahani & Thome (2016, Part 2), Int. J. Refrigeration 61, 185-203, Eqs. (7)-(8)
+        # f_tp (Fanning) = 15.698 * C * We_m^(-0.475) * Bd^0.255 * (rho_l/rho_g)^(-0.571)
+        # With D_h = 2b/Phi and homogeneous density rho_h:
+        #   dP_fric/dz = 2 * f_F * G^2 / (rho_h * D_h) = (4 * f_F) * G^2 / (2 * rho_h * D_h)  =>  f_Darcy = 4.0 * f_tp (R7-11)
         beta_star = max(0.30, min(1.05, beta_eff / 70.0))
         We_m = max((G_kg_m2s * G_kg_m2s * De_m) / max(rho_h * sat.sigma, 1e-6), 1e-3)
         Bd = max((sat.rho_l - sat.rho_g) * 9.81 * De_m * De_m / max(sat.sigma, 1e-4), 1e-3)
         C_tp = 2.125 * (beta_star ** 9.993) + 0.955
         f_tp = 15.698 * C_tp * (We_m ** (-0.475)) * (Bd ** 0.255) * (rho_ratio ** (-0.571))
-        f_tp_darcy = max(0.04, min(200.0, 2.0 * f_tp)) * max(0.2, min(5.0, float(settings.calib_dp_scale)))
+        f_tp_darcy = max(0.04, min(200.0, 4.0 * f_tp)) * max(0.2, min(5.0, float(settings.calib_dp_scale)))
         # Convert f_tp_darcy * G^2/(2*rho_h) into equivalent phi_lo2 * f_lo * G^2/(2*rho_l)
         phi_core = max(1.0, (f_tp_darcy / max(f_lo, 1e-4)) * (sat.rho_l / max(rho_h, 1e-4)))
         # Narrow smooth blend into single-phase limits outside Amalfi correlation's interior domain

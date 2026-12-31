@@ -166,9 +166,9 @@ CORRELATION_METADATA: dict[str, dict[str, str]] = {
         "published": "宽工质两相压降基准 (±20~30%)",
     },
     "Amalfi2016DP": {
-        "name": "Amalfi et al. (2016) 板换两相压降",
-        "range": "β=20°~70° PHE 两相沸腾 1,513 点（高压冷凝偏高，冷凝宜用 MSH1986/LM）",
-        "published": "全球 1,513 点沸腾压降库原文献 MAE=21.5%",
+        "name": "Amalfi et al. (2016) 板换两相压降（待验证）",
+        "range": "β=20°~70° PHE 两相沸腾（已按原文 Fanning→Darcy f_D=4f_F 换算；在开放基准库存在显著偏差，工程选型请以 Friedel1979/MSH1986 复核）",
+        "published": "原文献 MAE=21.5%（当前开放基准库尚待复核，仅作对照参考）",
     },
     "LockhartMartinelli": {
         "name": "Lockhart-Martinelli (Chisholm C=8)",

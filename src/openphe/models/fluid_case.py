@@ -88,6 +88,7 @@ class FluidStreamSpec:
     use_subcooled_liq_inlet: bool = False  # True -> compute x_in by isenthalpic expansion from T_liq_before_txv_C
     T_liq_before_txv_C: float = 38.0   # Liquid refrigerant temperature before expansion valve (°C)
     dP_distributor_kPa: float = 0.0    # Inlet distributor throttling pressure drop (kPa, e.g. DX evaporator)
+    inlet_state_location: str = "nozzle"  # Measurement plane for T_in_C / x_in: "nozzle" | "post_distributor" | "first_cell_face" (R7-06)
     oil_free: bool = True              # True -> oil-free compressor (magnetic/centrifugal/oil-free scroll, 0% oil)
     oil_conc_pct: float = 0.0          # Lubricant mass fraction (%) when oil_free=False (0..5%)
     dP_allow_kPa: float = 50.0         # Allowable pressure drop (kPa)

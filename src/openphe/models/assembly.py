@@ -60,6 +60,12 @@ class AssemblyConfig:
     # Design rating
     P_design_MPa: float = 3.0
     T_design_C: float = 200.0
+    # Approved plate-library rating snapshot (persisted when loaded from PlateLibrary; cleared when customized, R7-03)
+    library_source_plate: str = ""
+    library_n_min: int = 0
+    library_n_max: int = 0
+    library_P_design_MPa: float = 0.0
+    library_geom_digest: str = ""
     # Installation orientation & vertical flow direction
     orientation: str = "vertical"      # "vertical" (立式) | "horizontal" (卧式)
     hot_flow_dir: str = "down"         # "down" (顺重力向下) | "up" (逆重力向上)

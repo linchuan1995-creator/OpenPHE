@@ -34,6 +34,7 @@ class SizingRequest:
     dp_hot_max_kPa: float = 50.0
     dp_cold_max_kPa: float = 50.0
     strict_minimum: bool = False  # Exhaustive even for large catalogues
+    fixed_mesh: bool = False      # Disable adaptive mesh refinement (for same-grid regression checks, R7-07)
 
 
 @dataclass
@@ -242,6 +243,41 @@ def size_single_plate(
     step = max(1, int(req.n_step))
     n_lo = max(6, int(req.n_min))
     n_hi = int(req.n_max)
+
+    # Enforce approved plate-library rating snapshot when the project is bound to an unmodified library plate (R7-03)
+    expected_src = f"{proj.assembly.exchanger_type}:{proj.plate.name}"
+    if (
+        getattr(proj.assembly, "library_source_plate", "") == expected_src
+        and (
+            not getattr(proj.assembly, "library_geom_digest", "")
+            or proj.assembly.library_geom_digest
+            == PlateLibraryEntry(plate=proj.plate, exchanger_type=proj.assembly.exchanger_type).geometry_digest()
+        )
+    ):
+        lib_pdes = float(getattr(proj.assembly, "library_P_design_MPa", 0.0) or 0.0)
+        if math.isfinite(lib_pdes) and lib_pdes > 0.0:
+            proj.assembly.P_design_MPa = min(float(proj.assembly.P_design_MPa), lib_pdes)
+        lib_min = int(getattr(proj.assembly, "library_n_min", 0) or 0)
+        lib_max = int(getattr(proj.assembly, "library_n_max", 0) or 0)
+        if lib_min >= 4 and lib_max >= lib_min:
+            eff_min_raw = max(n_lo, lib_min)
+            if eff_min_raw > n_lo:
+                rem = (eff_min_raw - n_lo) % step
+                n_lo = eff_min_raw if rem == 0 else eff_min_raw + (step - rem)
+            n_hi = min(n_hi, lib_max)
+            if n_lo > n_hi:
+                return SizingCandidate(
+                    plate=proj.plate, exchanger_type=proj.assembly.exchanger_type,
+                    feasible=False, status="片数区间不相交", n_total_opt=0,
+                    Q_target_kW=Q_target, Q_achieved_kW=0.0, margin_pct=-100.0,
+                    A_total_m2=0.0, U_avg=0.0,
+                    T_hot_out_C=0.0, T_cold_out_C=0.0,
+                    dP_hot_kPa=0.0, dP_cold_kPa=0.0,
+                    v_port_hot=0.0, v_port_cold=0.0,
+                    result=None,
+                    reject_reason=f"请求片数区间 [{req.n_min}, {req.n_max}] 与板片库额定片数 [{lib_min}, {lib_max}] 不相交",
+                )
+
     if n_hi < n_lo:
         return SizingCandidate(
             plate=proj.plate, exchanger_type=proj.assembly.exchanger_type,
@@ -349,7 +385,9 @@ def size_single_plate(
         )
 
     def _needs_high_dp_mesh_check(res: SimulationResult) -> bool:
-        """Trigger bidirectional mesh check on high dP/P (>= 10%) OR near-zero-margin low-dP boundaries (F02, R6-09)."""
+        """Trigger bidirectional mesh check on high dP/P (>= 10%) OR near-zero-margin boundaries (F02, R6-09, R7-07)."""
+        if bool(getattr(req, "fixed_mesh", False)):
+            return False
         cur_nseg = max(len(res.segments) if res.segments else orig_nseg, orig_nseg)
         if cur_nseg >= 120:
             return False
@@ -372,22 +410,26 @@ def size_single_plate(
                 and res.dp_cold.hydraulic_kPa <= 1.10 * req.dp_cold_max_kPa
             )
             return q_near and dp_near
-        # Low-dP boundary sensitivity guard (R6-09): refine coarse grids when Q/dP margin is within +-1.5% of threshold.
-        # Skip replacing the requested grid on exact 0%-margin outlet-temperature self-closure (preserves #05 / P2-3).
-        if cur_nseg < 48 and not (req.target_mode in ("T_hot_out", "T_cold_out") and margin_frac <= 0.0):
-            q_slack_rel = abs(q_act_eff - q_req_eff) / max(abs(q_req_eff), 1e-3)
-            dp_slack_rel = 1.0
-            if req.enforce_dp_limit:
-                dp_slack_rel = min(
-                    abs(req.dp_hot_max_kPa - res.dp_hot.hydraulic_kPa) / max(req.dp_hot_max_kPa, 1.0),
-                    abs(req.dp_cold_max_kPa - res.dp_cold.hydraulic_kPa) / max(req.dp_cold_max_kPa, 1.0),
-                )
-            if q_slack_rel <= 0.015 or dp_slack_rel <= 0.015:
-                return True
+        # Preserve exact machine-precision same-grid temperature self-closure (#05 / P2-3)
+        if req.target_mode in ("T_hot_out", "T_cold_out") and margin_frac <= 0.0:
+            t_actual = res.T_hot_out_C if req.target_mode == "T_hot_out" else res.T_cold_out_C
+            if abs(t_actual - float(req.target_value)) <= 1e-6:
+                return False
+        # Low-dP boundary sensitivity guard (R6-09, R7-07): no <48 cliff; refine whenever slack is within band
+        slack_band = 0.015 if cur_nseg < 48 else 0.005
+        q_slack_rel = abs(q_act_eff - q_req_eff) / max(abs(q_req_eff), 1e-3)
+        dp_slack_rel = 1.0
+        if req.enforce_dp_limit:
+            dp_slack_rel = min(
+                abs(req.dp_hot_max_kPa - res.dp_hot.hydraulic_kPa) / max(req.dp_hot_max_kPa, 1.0),
+                abs(req.dp_cold_max_kPa - res.dp_cold.hydraulic_kPa) / max(req.dp_cold_max_kPa, 1.0),
+            )
+        if q_slack_rel <= slack_band or dp_slack_rel <= slack_band:
+            return True
         return False
 
     def _verify_high_dp_mesh(n_val: int, res: SimulationResult) -> tuple[SimulationResult, int, str]:
-        """Adaptive slack-aware bidirectional mesh check on high dP/P or near-zero-margin boundaries (P1-4, P1-5, F02, R6-09)."""
+        """Adaptive slack-aware bidirectional mesh check on high dP/P or near-zero-margin boundaries (P1-4, P1-5, F02, R6-09, R7-07)."""
         cur_nseg = max(len(res.segments) if res.segments else orig_nseg, orig_nseg)
         dp_ratio = max(
             abs(res.dp_hot.total_kPa) / max(res.P_hot_in_kPa, 1.0),
@@ -401,7 +443,7 @@ def size_single_plate(
         cur_res = res
         ever_flipped = False
         mesh_warn = ""
-        # Step upward until mesh shift is strictly smaller than BOTH 1.5% AND feasibility slack (or reach 120 segs)
+        # Step upward until mesh shift is strictly smaller than BOTH 1.5% AND half the feasibility slack (or reach 120 segs)
         while cur_nseg < 120:
             if cur_nseg < 48:
                 n_next = min(120, max(48, cur_nseg * 2))
@@ -428,8 +470,8 @@ def size_single_plate(
             ever_flipped = ever_flipped or flipped
             cur_res = res_ref
             cur_nseg = n_next
-            # Stop once mesh shift is safely below both 1.5% and the decision slack (and feasibility did not flip)
-            if (not flipped) and dq_rel <= min(0.015, max(q_slack_rel * 0.5, 1e-4)) and ddp_rel <= min(0.015, max(dp_slack_rel * 0.5, 1e-4)):
+            # Stop once mesh shift is safely below both 1.5% and half the decision slack (and feasibility did not flip)
+            if (not flipped) and dq_rel <= min(0.015, max(q_slack_rel * 0.5, 1e-6)) and ddp_rel <= min(0.015, max(dp_slack_rel * 0.5, 1e-6)):
                 if ever_flipped:
                     mesh_warn = (
                         f"临界网格敏感告警：{tag}在加密复核 ({orig_nseg}→{cur_nseg} 段) 过程中发生可行性翻转，"
@@ -712,6 +754,11 @@ def screen_plate_library(
                 proj_entry.assembly.P_design_MPa = min(proj_entry.assembly.P_design_MPa, entry.P_design_MPa)
             else:
                 proj_entry.assembly.P_design_MPa = entry.P_design_MPa
+            proj_entry.assembly.library_source_plate = f"{entry.exchanger_type}:{entry.plate.name}"
+            proj_entry.assembly.library_n_min = int(entry.n_min)
+            proj_entry.assembly.library_n_max = int(entry.n_max)
+            proj_entry.assembly.library_P_design_MPa = float(entry.P_design_MPa)
+            proj_entry.assembly.library_geom_digest = entry.geometry_digest()
             proj_entry.solver = prepare_library_screening_solver(base_project.solver, entry)
             cand = size_single_plate(
                 proj_entry, sub_req, engine=eng,

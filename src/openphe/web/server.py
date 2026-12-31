@@ -396,7 +396,7 @@ def create_app() -> FastAPI:
                     ("Friedel1979", "Friedel (1979) 两相摩擦倍增"),
                     ("MSH1986", "Müller-Steinhagen & Heck (1986) 全干度平滑（推荐）"),
                     ("LockhartMartinelli", "Lockhart-Martinelli (Chisholm C=8)"),
-                    ("Amalfi2016DP", "Amalfi et al. (2016) 板换沸腾压降（仅推荐沸腾）"),
+                    ("Amalfi2016DP", "Amalfi et al. (2016) 板换两相压降（f_D=4f_F·待验证，建议对照 Friedel/MSH）"),
                     ("Homogeneous", "均相流模型 (Homogeneous)"),
                 ],
             },
@@ -423,6 +423,7 @@ def create_app() -> FastAPI:
             d["is_calibrated"] = e.is_calibrated
             d["A_plate_m2"] = round(e.plate.A_plate_m2, 4)
             d["De_mm"] = round(e.plate.De_mm, 2)
+            d["geometry_digest"] = e.geometry_digest()
             out.append(d)
         return {"plates": out, "path": "", "readonly": readonly_library}
 
@@ -600,10 +601,16 @@ def create_app() -> FastAPI:
                     src_dict = c.source_entry.to_dict()
                     src_dict["is_calibrated"] = c.source_entry.is_calibrated
                     src_dict["calibration_badge"] = c.source_entry.calibration_badge
+                    src_dict["geometry_digest"] = c.source_entry.geometry_digest()
                     if c.source_entry.exchanger_type == proj.assembly.exchanger_type:
                         adopted_proj.assembly.P_design_MPa = min(proj.assembly.P_design_MPa, c.source_entry.P_design_MPa)
                     else:
                         adopted_proj.assembly.P_design_MPa = c.source_entry.P_design_MPa
+                    adopted_proj.assembly.library_source_plate = f"{c.source_entry.exchanger_type}:{c.source_entry.plate.name}"
+                    adopted_proj.assembly.library_n_min = int(c.source_entry.n_min)
+                    adopted_proj.assembly.library_n_max = int(c.source_entry.n_max)
+                    adopted_proj.assembly.library_P_design_MPa = float(c.source_entry.P_design_MPa)
+                    adopted_proj.assembly.library_geom_digest = c.source_entry.geometry_digest()
                     adopted_proj.solver = prepare_library_screening_solver(proj.solver, c.source_entry)
                     if c.actual_n_segments > 0:
                         adopted_proj.solver.n_segments = c.actual_n_segments

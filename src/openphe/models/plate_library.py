@@ -12,6 +12,7 @@ import copy
 import csv
 import hashlib
 import json
+import math
 import os
 import shutil
 import sys
@@ -22,6 +23,36 @@ from pathlib import Path
 from typing import Any, Iterator
 
 from .plate import PlateGeometry
+
+
+def validate_plate_ratings(n_min: Any, n_max: Any, P_design_MPa: Any) -> tuple[int, int, float]:
+    """Validate plate rating limits (n_min, n_max, P_design_MPa) strictly before persistence (R7-04).
+
+    Rejects booleans, non-integer plate counts, inverted intervals (n_min > n_max),
+    plate counts below 4, and non-positive or non-finite design pressures.
+    """
+    if isinstance(n_min, bool) or isinstance(n_max, bool):
+        raise ValueError("板片数额定限值 n_min / n_max 必须为整数，不能为布尔值")
+    if isinstance(P_design_MPa, bool):
+        raise ValueError("设计压力 P_design_MPa 必须为正实数，不能为布尔值")
+    try:
+        n_min_f = float(n_min)
+        n_max_f = float(n_max)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"板片数额定限值无法解析为整数: n_min={n_min!r}, n_max={n_max!r}") from exc
+    if not (math.isfinite(n_min_f) and math.isfinite(n_max_f)) or not n_min_f.is_integer() or not n_max_f.is_integer():
+        raise ValueError(f"板片数额定限值必须为有限整数: n_min={n_min!r}, n_max={n_max!r}")
+    n_min_i = int(n_min_f)
+    n_max_i = int(n_max_f)
+    if n_min_i < 4 or n_max_i < 4 or n_min_i > n_max_i:
+        raise ValueError(f"板片数额定区间非法（要求 4 <= n_min <= n_max），当前为 [{n_min_i}, {n_max_i}]")
+    try:
+        p_val = float(P_design_MPa)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"设计压力 P_design_MPa 无法解析为数值: {P_design_MPa!r}") from exc
+    if not math.isfinite(p_val) or p_val <= 0.0:
+        raise ValueError(f"设计压力 P_design_MPa 必须为有限正数，当前为 {P_design_MPa!r}")
+    return n_min_i, n_max_i, p_val
 
 
 def get_default_library_path() -> Path:
@@ -529,6 +560,8 @@ class PlateLibrary:
         self._commit_entries([entry], preserve_calibration)
 
     def _commit_entries(self, entries: list[PlateLibraryEntry], preserve: bool = True) -> None:
+        for entry in entries:
+            validate_plate_ratings(entry.n_min, entry.n_max, entry.P_design_MPa)
         with self._file_lock():
             self._reload_locked()
             previous = copy.deepcopy((self.entries, self.deleted_builtins))
@@ -618,13 +651,46 @@ class PlateLibrary:
                 self.entries, self.deleted_builtins = previous
                 raise
 
+    def clear_calibration_only(
+        self,
+        plate_name: str,
+        exchanger_type: str,
+        expected_geometry_digest: str = "",
+    ) -> PlateLibraryEntry:
+        """Atomically reset ONLY calibration fields on the latest disk record (R7-01).
+
+        Reloads under file lock and strictly preserves disk ``P_design_MPa``, ``n_min``, ``n_max``,
+        ``duty_tags``, ``notes``, ``is_builtin``, and ``plate`` geometry so a stale dialog snapshot
+        can never revert ratings tightened by another process/window.
+        """
+        reset_fields = {
+            "calib_mode": "generic",
+            "calib_ht_scale": 1.0,
+            "calib_dp_scale": 1.0,
+            "custom_C": 0.30,
+            "custom_m": 0.68,
+            "custom_n": 0.333,
+            "custom_K1": 1.20,
+            "custom_n1": -0.25,
+            "calib_mape_pct": 0.0,
+            "calib_note": "",
+            "calib_base_corr_hot": "",
+            "calib_base_corr_cold": "",
+        }
+        return self.update_calibration_only(
+            plate_name,
+            exchanger_type,
+            expected_geometry_digest=expected_geometry_digest,
+            calib_fields=reset_fields,
+        )
+
     def upsert_from_payload(
         self,
         payload: dict[str, Any],
         *,
         allow_rating_overwrite: bool = False,
     ) -> tuple[PlateLibraryEntry, bool]:
-        """Atomically save a plate from Web/API payload without silently widening existing rating limits (F01).
+        """Atomically save a plate from Web/API payload without silently widening existing rating limits (F01, R7-04).
 
         Returns ``(saved_entry, preserved_existing_ratings)``.
         - For an existing ``(plate.name, exchanger_type)`` record: updates geometry (marking calibration stale
@@ -652,19 +718,27 @@ class PlateLibrary:
                         preserved = True
                         if allow_rating_overwrite:
                             preserved = False
-                            if "P_design_MPa" in payload and payload["P_design_MPa"] is not None:
-                                updated.P_design_MPa = float(incoming.P_design_MPa)
-                            if "n_min" in payload and payload["n_min"] is not None:
-                                updated.n_min = int(incoming.n_min)
-                            if "n_max" in payload and payload["n_max"] is not None:
-                                updated.n_max = int(incoming.n_max)
+                            raw_p = payload["P_design_MPa"] if ("P_design_MPa" in payload and payload["P_design_MPa"] is not None) else updated.P_design_MPa
+                            raw_nmin = payload["n_min"] if ("n_min" in payload and payload["n_min"] is not None) else updated.n_min
+                            raw_nmax = payload["n_max"] if ("n_max" in payload and payload["n_max"] is not None) else updated.n_max
+                            nmin_v, nmax_v, pdes_v = validate_plate_ratings(raw_nmin, raw_nmax, raw_p)
+                            updated.P_design_MPa = pdes_v
+                            updated.n_min = nmin_v
+                            updated.n_max = nmax_v
                             if "duty_tags" in payload and payload["duty_tags"] is not None:
                                 updated.duty_tags = str(incoming.duty_tags)
                             if "notes" in payload and payload["notes"] is not None:
                                 updated.notes = str(incoming.notes)
+                        else:
+                            validate_plate_ratings(updated.n_min, updated.n_max, updated.P_design_MPa)
                         self.entries[i] = updated
                         self._write_locked()
                         return copy.deepcopy(updated), preserved
+                raw_p_new = payload["P_design_MPa"] if ("P_design_MPa" in payload and payload["P_design_MPa"] is not None) else incoming.P_design_MPa
+                raw_nmin_new = payload["n_min"] if ("n_min" in payload and payload["n_min"] is not None) else incoming.n_min
+                raw_nmax_new = payload["n_max"] if ("n_max" in payload and payload["n_max"] is not None) else incoming.n_max
+                nmin_v, nmax_v, pdes_v = validate_plate_ratings(raw_nmin_new, raw_nmax_new, raw_p_new)
+                incoming.n_min, incoming.n_max, incoming.P_design_MPa = nmin_v, nmax_v, pdes_v
                 self.entries.append(copy.deepcopy(incoming))
                 self._write_locked()
                 return copy.deepcopy(incoming), False
@@ -724,8 +798,24 @@ class PlateLibrary:
                 ])
         return out
 
-    def import_csv(self, filepath: str | Path, *, update_ratings: bool = False) -> int:
-        """Import plate definitions from CSV (UTF-8 or GBK), supporting SI/British unit conversion & angle conventions."""
+    def import_csv(
+        self,
+        filepath: str | Path,
+        *,
+        update_ratings: bool = False,
+        replace_existing: bool = False,
+    ) -> int:
+        """Import plate definitions from CSV (UTF-8 or GBK), supporting SI/British unit conversion & angle conventions.
+
+        Strict four-state parsing (R7-02, R7-04, R7-05):
+        - Missing / blank columns are distinguished from explicit invalid strings (e.g. ``"1.6MPa"``, ``"bad"``),
+          which raise ``ValueError`` BEFORE any file write transaction.
+        - Existing ``(name, exchanger_type)`` entries receive incremental updates by default (``replace_existing=False``):
+          omitted geometry columns strictly preserve existing disk values instead of resetting to defaults.
+        - Existing rating fields (``P_design_MPa``, ``n_min``, ``n_max``, ``duty_tags``, ``notes``) are preserved
+          unless ``update_ratings=True`` AND the column was explicitly provided with valid values.
+        - Unified rating validation (``4 <= n_min <= n_max``, finite ``P_design_MPa > 0``) runs before commit.
+        """
         fp = Path(filepath)
         raw_bytes = fp.read_bytes()
         text = None
@@ -740,153 +830,293 @@ class PlateLibrary:
 
         self.last_import_warnings: list[str] = []
         reader = csv.DictReader(text.splitlines())
-        pending = []
-        for row in reader:
+        pending: list[dict[str, Any]] = []
+        for row_num, row in enumerate(reader, start=2):
             name = (row.get("name") or row.get("型号") or "").strip()
             if not name:
                 continue
 
-            def _num(keys: tuple[str, ...], default: float) -> float:
+            def _opt_str(keys: tuple[str, ...]) -> tuple[bool, str]:
                 for k in keys:
-                    v = row.get(k)
-                    if v is not None and str(v).strip() != "":
-                        try:
-                            return float(v)
-                        except ValueError:
-                            pass
-                return default
+                    if k in row and row[k] is not None and str(row[k]).strip() != "":
+                        return True, str(row[k]).strip()
+                return False, ""
 
-            us_raw = str(row.get("unit_system") or row.get("单位制") or "SI").strip().lower()
-            is_british = us_raw in ("british", "imperial", "in", "inch", "英制", "2")
+            def _opt_float(keys: tuple[str, ...], field_label: str) -> tuple[bool, float]:
+                present, raw = _opt_str(keys)
+                if not present:
+                    return False, 0.0
+                try:
+                    val = float(raw)
+                except ValueError as exc:
+                    raise ValueError(
+                        f"CSV 第 {row_num} 行 [{name}] 字段 {field_label} 无法解析为数值: {raw!r}"
+                    ) from exc
+                if not math.isfinite(val):
+                    raise ValueError(
+                        f"CSV 第 {row_num} 行 [{name}] 字段 {field_label} 必须为有限数值: {raw!r}"
+                    )
+                return True, val
+
+            def _opt_int(keys: tuple[str, ...], field_label: str) -> tuple[bool, int]:
+                present, val = _opt_float(keys, field_label)
+                if not present:
+                    return False, 0
+                if not val.is_integer():
+                    raise ValueError(
+                        f"CSV 第 {row_num} 行 [{name}] 字段 {field_label} 必须为整数: {val!r}"
+                    )
+                return True, int(val)
+
+            def _opt_bool(keys: tuple[str, ...], field_label: str) -> tuple[bool, bool]:
+                present, raw = _opt_str(keys)
+                if not present:
+                    return False, False
+                low = raw.lower()
+                if low in ("1", "true", "yes", "是"):
+                    return True, True
+                if low in ("0", "false", "no", "否"):
+                    return True, False
+                raise ValueError(
+                    f"CSV 第 {row_num} 行 [{name}] 字段 {field_label} 必须为布尔值 (0/1/true/false): {raw!r}"
+                )
+
+            us_present, us_raw = _opt_str(("unit_system", "单位制"))
+            is_british = us_raw.lower() in ("british", "imperial", "in", "inch", "英制", "2") if us_present else False
             len_k = 25.4 if is_british else 1.0
             area_k = 0.09290304 if is_british else 1.0
 
-            ang_conv = str(row.get("angle_convention") or row.get("角度基准") or "flow_axis").strip().lower()
-            if ang_conv in ("horizontal", "horiz", "水平", "水平轴", "unisim"):
-                ang_conv = "horizontal"
-            else:
-                ang_conv = "flow_axis"
-
-            asym_raw = str(row.get("asymmetric") or row.get("非对称") or "0").strip().lower()
-            is_asym = asym_raw in ("1", "true", "yes", "是")
-            mix_raw = str(row.get("thermal_mixing") or row.get("热混合") or "0").strip().lower()
-            is_mix = mix_raw in ("1", "true", "yes", "是")
-
-            comp_p = _num(("comp_pitch_mm", "CompPlatePitch", "压紧板间距"), 0.0) * len_k
-            delta_v = _num(("delta", "PlateThickness", "板厚"), 0.45 / len_k) * len_k
-            b_press_raw = _num(("b_press", "波纹全深", "波高"), 0.0) * len_k
-            if b_press_raw <= 0.0:
-                b_press_raw = max(0.8, comp_p - delta_v) if comp_p > delta_v + 0.1 else 2.0
-
-            plate = PlateGeometry(
-                name=name,
-                L_p=_num(("L_p", "板长"), 526.0 / len_k) * len_k,
-                W_p=_num(("W_p", "板宽", "FlowWidthBetweengaskets"), 246.0 / len_k) * len_k,
-                b_press=b_press_raw,
-                pitch=_num(("pitch", "波纹节距", "节距"), 7.0 / len_k) * len_k,
-                comp_pitch_mm=comp_p,
-                beta=_num(("beta", "ChevronAngle", "波纹角"), 45.0),
-                angle_convention=ang_conv,
-                delta=delta_v,
-                D_port=_num(("D_port", "PortDiameter", "角孔直径"), 54.0 / len_k) * len_k,
-                w_edge=_num(("w_edge", "封边宽", "垫片槽宽"), 3.5 / len_k) * len_k,
-                kb=_num(("kb", "间隙系数"), 0.90),
-                material=(row.get("material") or row.get("材料") or "SUS316L").strip(),
-                A_plate_override=_num(("A_plate_override", "Areaofplates", "单片面积"), 0.0) * area_k,
-                L_eff_override=_num(("L_eff_override", "有效长度"), 0.0) * len_k,
-                W_eff_override=_num(("W_eff_override", "有效宽度"), 0.0) * len_k,
-                L_v_port=_num(("L_v_port", "VertPortDistance", "垂直孔距"), 0.0) * len_k,
-                L_h_port=_num(("L_h_port", "HorPortdistance", "水平孔距"), 0.0) * len_k,
-                asymmetric=is_asym,
-                b_press_cold=_num(("b_press_cold", "冷侧波深"), 0.0) * len_k,
-                pitch_cold=_num(("pitch_cold", "冷侧节距"), 0.0) * len_k,
-                beta_cold=_num(("beta_cold", "冷侧波纹角"), 0.0),
-                kb_cold=_num(("kb_cold", "冷侧间隙系数"), 0.0),
-                D_port_cold=_num(("D_port_cold", "冷侧角孔"), 0.0) * len_k,
-                thermal_mixing=is_mix,
-                beta_H=_num(("beta_H",), 60.0),
-                beta_L=_num(("beta_L",), 30.0),
-                frac_H=_num(("frac_H",), 0.50),
-                frac_M=_num(("frac_M",), 0.0),
-                frac_L=_num(("frac_L",), 0.50),
+            ang_present, ang_raw = _opt_str(("angle_convention", "角度基准"))
+            ang_conv = (
+                "horizontal"
+                if (ang_present and ang_raw.lower() in ("horizontal", "horiz", "水平", "水平轴", "unisim"))
+                else "flow_axis"
             )
-            p_warns = plate.validate()
-            for pw in p_warns:
-                self.last_import_warnings.append(f"[{name}] {pw}")
 
-            etype = (row.get("exchanger_type") or row.get("类型") or "brazed").strip().lower()
-            if "gasket" in etype or "垫" in etype:
-                etype = "gasketed"
-            else:
-                etype = "brazed"
-            has_duty = bool((row.get("duty_tags") or row.get("适用工况") or "").strip())
-            has_nmin = bool((row.get("n_min") or "").strip())
-            has_nmax = bool((row.get("n_max") or "").strip())
-            has_pdes = bool((row.get("P_design_MPa") or row.get("设计压力") or "").strip())
-            has_notes = bool((row.get("notes") or row.get("备注") or "").strip())
-            entry = PlateLibraryEntry(
-                plate=plate,
-                exchanger_type=etype,
-                duty_tags=(row.get("duty_tags") or row.get("适用工况") or "自定义导入").strip(),
-                n_min=int(_num(("n_min",), 10)),
-                n_max=int(_num(("n_max",), 200)),
-                P_design_MPa=_num(("P_design_MPa", "设计压力"), 3.0 if etype == "brazed" else 1.6),
-                notes=(row.get("notes") or row.get("备注") or "").strip(),
-                is_builtin=False,
-                calibration_stale=(row.get("calibration_stale") or "").lower() in ("1", "true"),
-                calib_mode=(row.get("calib_mode") or "generic").strip(),
-                calib_ht_scale=_num(("calib_ht_scale",), 1.0),
-                calib_dp_scale=_num(("calib_dp_scale",), 1.0),
-                calib_base_corr_hot=(row.get("calib_base_corr_hot") or "").strip(),
-                calib_base_corr_cold=(row.get("calib_base_corr_cold") or "").strip(),
-                custom_C=_num(("custom_C",), 0.30),
-                custom_m=_num(("custom_m",), 0.68),
-                custom_n=_num(("custom_n",), 0.333),
-                custom_K1=_num(("custom_K1",), 1.20),
-                custom_n1=_num(("custom_n1",), -0.25),
-                calib_mape_pct=_num(("calib_mape_pct",), 0.0),
-                calib_note=(row.get("calib_note") or "通用文献(未标定)").strip(),
-            )
-            explicit_ratings = {
-                "duty_tags": has_duty,
-                "n_min": has_nmin,
-                "n_max": has_nmax,
-                "P_design_MPa": has_pdes,
-                "notes": has_notes,
-            }
-            pending.append((entry, explicit_ratings))
+            geom_updates: dict[str, Any] = {}
+            for attr, keys, scale, label in (
+                ("L_p", ("L_p", "板长"), len_k, "L_p"),
+                ("W_p", ("W_p", "板宽", "FlowWidthBetweengaskets"), len_k, "W_p"),
+                ("b_press", ("b_press", "波纹全深", "波高"), len_k, "b_press"),
+                ("pitch", ("pitch", "波纹节距", "节距"), len_k, "pitch"),
+                ("comp_pitch_mm", ("comp_pitch_mm", "CompPlatePitch", "压紧板间距"), len_k, "comp_pitch_mm"),
+                ("beta", ("beta", "ChevronAngle", "波纹角"), 1.0, "beta"),
+                ("delta", ("delta", "PlateThickness", "板厚"), len_k, "delta"),
+                ("D_port", ("D_port", "PortDiameter", "角孔直径"), len_k, "D_port"),
+                ("w_edge", ("w_edge", "封边宽", "垫片槽宽"), len_k, "w_edge"),
+                ("kb", ("kb", "间隙系数"), 1.0, "kb"),
+                ("A_plate_override", ("A_plate_override", "Areaofplates", "单片面积"), area_k, "A_plate_override"),
+                ("L_eff_override", ("L_eff_override", "有效长度"), len_k, "L_eff_override"),
+                ("W_eff_override", ("W_eff_override", "有效宽度"), len_k, "W_eff_override"),
+                ("L_v_port", ("L_v_port", "VertPortDistance", "垂直孔距"), len_k, "L_v_port"),
+                ("L_h_port", ("L_h_port", "HorPortdistance", "水平孔距"), len_k, "L_h_port"),
+                ("b_press_cold", ("b_press_cold", "冷侧波深"), len_k, "b_press_cold"),
+                ("pitch_cold", ("pitch_cold", "冷侧节距"), len_k, "pitch_cold"),
+                ("beta_cold", ("beta_cold", "冷侧波纹角"), 1.0, "beta_cold"),
+                ("kb_cold", ("kb_cold", "冷侧间隙系数"), 1.0, "kb_cold"),
+                ("D_port_cold", ("D_port_cold", "冷侧角孔"), len_k, "D_port_cold"),
+                ("beta_H", ("beta_H",), 1.0, "beta_H"),
+                ("beta_L", ("beta_L",), 1.0, "beta_L"),
+                ("frac_H", ("frac_H",), 1.0, "frac_H"),
+                ("frac_M", ("frac_M",), 1.0, "frac_M"),
+                ("frac_L", ("frac_L",), 1.0, "frac_L"),
+            ):
+                pres, val = _opt_float(keys, label)
+                if pres:
+                    geom_updates[attr] = val * scale
+
+            if ang_present:
+                geom_updates["angle_convention"] = ang_conv
+            mat_pres, mat_val = _opt_str(("material", "材料"))
+            if mat_pres:
+                geom_updates["material"] = mat_val
+            asym_pres, asym_val = _opt_bool(("asymmetric", "非对称"), "asymmetric")
+            if asym_pres:
+                geom_updates["asymmetric"] = asym_val
+            mix_pres, mix_val = _opt_bool(("thermal_mixing", "热混合"), "thermal_mixing")
+            if mix_pres:
+                geom_updates["thermal_mixing"] = mix_val
+
+            _, etype_raw = _opt_str(("exchanger_type", "类型"))
+            etype_low = (etype_raw or "brazed").lower()
+            etype = "gasketed" if ("gasket" in etype_low or "垫" in etype_low) else "brazed"
+
+            # Strict 4-state rating field parsing (always validate syntax before commit, R7-02)
+            has_duty, duty_val = _opt_str(("duty_tags", "适用工况"))
+            has_nmin, nmin_val = _opt_int(("n_min",), "n_min")
+            has_nmax, nmax_val = _opt_int(("n_max",), "n_max")
+            has_pdes, pdes_val = _opt_float(("P_design_MPa", "设计压力"), "P_design_MPa")
+            has_notes, notes_val = _opt_str(("notes", "备注"))
+
+            # Optional calibration fields (for full CSV roundtrip)
+            calib_updates: dict[str, Any] = {}
+            c_stale_pres, c_stale_val = _opt_bool(("calibration_stale",), "calibration_stale")
+            if c_stale_pres:
+                calib_updates["calibration_stale"] = c_stale_val
+            c_mode_pres, c_mode_val = _opt_str(("calib_mode",))
+            if c_mode_pres:
+                calib_updates["calib_mode"] = c_mode_val
+            for c_attr in (
+                "calib_ht_scale", "calib_dp_scale",
+                "custom_C", "custom_m", "custom_n", "custom_K1", "custom_n1", "calib_mape_pct",
+            ):
+                c_pres, c_val = _opt_float((c_attr,), c_attr)
+                if c_pres:
+                    calib_updates[c_attr] = c_val
+            for c_sattr in ("calib_base_corr_hot", "calib_base_corr_cold", "calib_note"):
+                cs_pres, cs_val = _opt_str((c_sattr,))
+                if cs_pres:
+                    calib_updates[c_sattr] = cs_val
+
+            pending.append({
+                "row_num": row_num,
+                "name": name,
+                "etype": etype,
+                "geom_updates": geom_updates,
+                "rating_updates": {
+                    "duty_tags": (has_duty, duty_val),
+                    "n_min": (has_nmin, nmin_val),
+                    "n_max": (has_nmax, nmax_val),
+                    "P_design_MPa": (has_pdes, pdes_val),
+                    "notes": (has_notes, notes_val),
+                },
+                "calib_updates": calib_updates,
+            })
+
         if pending:
             with self._file_lock():
                 self._reload_locked()
                 previous = copy.deepcopy((self.entries, self.deleted_builtins))
                 try:
-                    for entry, explicit_ratings in pending:
+                    for item in pending:
+                        name = item["name"]
+                        etype = item["etype"]
+                        geom_updates = item["geom_updates"]
+                        rating_updates = item["rating_updates"]
+                        calib_updates = item["calib_updates"]
+
                         matched_existing = None
                         for ex in self.entries:
-                            if ex.plate.name == entry.plate.name and ex.exchanger_type == entry.exchanger_type:
+                            if ex.plate.name == name and ex.exchanger_type == etype:
                                 matched_existing = ex
                                 break
-                        if matched_existing is not None:
-                            # Protect existing approved ratings on CSV import (R6-01):
-                            # missing columns NEVER overwrite with defaults; even present columns
-                            # preserve existing ratings unless update_ratings=True is explicitly requested.
-                            if not (update_ratings and explicit_ratings["P_design_MPa"]):
-                                entry.P_design_MPa = matched_existing.P_design_MPa
-                            if not (update_ratings and explicit_ratings["n_min"]):
-                                entry.n_min = matched_existing.n_min
-                            if not (update_ratings and explicit_ratings["n_max"]):
-                                entry.n_max = matched_existing.n_max
-                            if not (update_ratings and explicit_ratings["duty_tags"]):
-                                entry.duty_tags = matched_existing.duty_tags
-                            if not (update_ratings and explicit_ratings["notes"]):
-                                entry.notes = matched_existing.notes
-                            entry.is_builtin = matched_existing.is_builtin
-                            if not update_ratings:
+
+                        if matched_existing is not None and not replace_existing:
+                            # Incremental update on existing plate (R7-05): preserve all omitted geometry & ratings
+                            entry = copy.deepcopy(matched_existing)
+                            for g_key, g_val in geom_updates.items():
+                                setattr(entry.plate, g_key, g_val)
+                            geom_changed = entry.plate != matched_existing.plate
+                            if entry.calib_mode != "generic" and geom_changed:
+                                entry.calibration_stale = True
+                            # Apply calibration columns if explicitly present in CSV
+                            has_explicit_calib = (
+                                "calib_mode" in calib_updates and calib_updates["calib_mode"] != "generic"
+                            )
+                            if has_explicit_calib:
+                                for ck, cv in calib_updates.items():
+                                    setattr(entry, ck, cv)
+                            # Ratings: only overwrite when update_ratings=True AND explicitly provided (R6-01, R7-02)
+                            if update_ratings:
+                                if rating_updates["P_design_MPa"][0]:
+                                    entry.P_design_MPa = rating_updates["P_design_MPa"][1]
+                                if rating_updates["n_min"][0]:
+                                    entry.n_min = rating_updates["n_min"][1]
+                                if rating_updates["n_max"][0]:
+                                    entry.n_max = rating_updates["n_max"][1]
+                                if rating_updates["duty_tags"][0]:
+                                    entry.duty_tags = rating_updates["duty_tags"][1]
+                                if rating_updates["notes"][0]:
+                                    entry.notes = rating_updates["notes"][1]
+                            else:
                                 self.last_import_warnings.append(
-                                    f"[{entry.plate.name}] 已保留板片库既有额定限值"
+                                    f"[{name}] 已保留板片库既有额定限值"
                                     f" ({matched_existing.n_min}–{matched_existing.n_max} 片, {matched_existing.P_design_MPa:.2f} MPa)"
                                 )
-                        self._merge_entry(copy.deepcopy(entry), preserve_calibration=True)
+                            preserve_cal = not has_explicit_calib
+                        else:
+                            # Brand-new plate (or explicit full replacement)
+                            comp_p = float(geom_updates.get("comp_pitch_mm", 0.0))
+                            delta_v = float(geom_updates.get("delta", 0.45))
+                            b_press_raw = float(geom_updates.get("b_press", 0.0))
+                            if b_press_raw <= 0.0:
+                                b_press_raw = max(0.8, comp_p - delta_v) if comp_p > delta_v + 0.1 else 2.0
+                            plate = PlateGeometry(
+                                name=name,
+                                L_p=float(geom_updates.get("L_p", 526.0)),
+                                W_p=float(geom_updates.get("W_p", 246.0)),
+                                b_press=b_press_raw,
+                                pitch=float(geom_updates.get("pitch", 7.0)),
+                                comp_pitch_mm=comp_p,
+                                beta=float(geom_updates.get("beta", 45.0)),
+                                angle_convention=str(geom_updates.get("angle_convention", "flow_axis")),
+                                delta=delta_v,
+                                D_port=float(geom_updates.get("D_port", 54.0)),
+                                w_edge=float(geom_updates.get("w_edge", 3.5)),
+                                kb=float(geom_updates.get("kb", 0.90)),
+                                material=str(geom_updates.get("material", "SUS316L")),
+                                A_plate_override=float(geom_updates.get("A_plate_override", 0.0)),
+                                L_eff_override=float(geom_updates.get("L_eff_override", 0.0)),
+                                W_eff_override=float(geom_updates.get("W_eff_override", 0.0)),
+                                L_v_port=float(geom_updates.get("L_v_port", 0.0)),
+                                L_h_port=float(geom_updates.get("L_h_port", 0.0)),
+                                asymmetric=bool(geom_updates.get("asymmetric", False)),
+                                b_press_cold=float(geom_updates.get("b_press_cold", 0.0)),
+                                pitch_cold=float(geom_updates.get("pitch_cold", 0.0)),
+                                beta_cold=float(geom_updates.get("beta_cold", 0.0)),
+                                kb_cold=float(geom_updates.get("kb_cold", 0.0)),
+                                D_port_cold=float(geom_updates.get("D_port_cold", 0.0)),
+                                thermal_mixing=bool(geom_updates.get("thermal_mixing", False)),
+                                beta_H=float(geom_updates.get("beta_H", 60.0)),
+                                beta_L=float(geom_updates.get("beta_L", 30.0)),
+                                frac_H=float(geom_updates.get("frac_H", 0.50)),
+                                frac_M=float(geom_updates.get("frac_M", 0.0)),
+                                frac_L=float(geom_updates.get("frac_L", 0.50)),
+                            )
+                            base_pdes = (
+                                matched_existing.P_design_MPa
+                                if matched_existing is not None
+                                else (3.0 if etype == "brazed" else 1.6)
+                            )
+                            base_nmin = matched_existing.n_min if matched_existing is not None else 10
+                            base_nmax = matched_existing.n_max if matched_existing is not None else 200
+                            base_duty = matched_existing.duty_tags if matched_existing is not None else "自定义导入"
+                            base_notes = matched_existing.notes if matched_existing is not None else ""
+                            use_rat = (matched_existing is None) or update_ratings
+                            entry = PlateLibraryEntry(
+                                plate=plate,
+                                exchanger_type=etype,
+                                duty_tags=rating_updates["duty_tags"][1] if (use_rat and rating_updates["duty_tags"][0]) else base_duty,
+                                n_min=rating_updates["n_min"][1] if (use_rat and rating_updates["n_min"][0]) else base_nmin,
+                                n_max=rating_updates["n_max"][1] if (use_rat and rating_updates["n_max"][0]) else base_nmax,
+                                P_design_MPa=rating_updates["P_design_MPa"][1] if (use_rat and rating_updates["P_design_MPa"][0]) else base_pdes,
+                                notes=rating_updates["notes"][1] if (use_rat and rating_updates["notes"][0]) else base_notes,
+                                is_builtin=matched_existing.is_builtin if matched_existing is not None else False,
+                                calibration_stale=bool(calib_updates.get("calibration_stale", False)),
+                                calib_mode=str(calib_updates.get("calib_mode", "generic")),
+                                calib_ht_scale=float(calib_updates.get("calib_ht_scale", 1.0)),
+                                calib_dp_scale=float(calib_updates.get("calib_dp_scale", 1.0)),
+                                calib_base_corr_hot=str(calib_updates.get("calib_base_corr_hot", "")),
+                                calib_base_corr_cold=str(calib_updates.get("calib_base_corr_cold", "")),
+                                custom_C=float(calib_updates.get("custom_C", 0.30)),
+                                custom_m=float(calib_updates.get("custom_m", 0.68)),
+                                custom_n=float(calib_updates.get("custom_n", 0.333)),
+                                custom_K1=float(calib_updates.get("custom_K1", 1.20)),
+                                custom_n1=float(calib_updates.get("custom_n1", -0.25)),
+                                calib_mape_pct=float(calib_updates.get("calib_mape_pct", 0.0)),
+                                calib_note=str(calib_updates.get("calib_note", "通用文献(未标定)")),
+                            )
+                            preserve_cal = True
+
+                        hard_errs = entry.plate.hard_errors()
+                        if hard_errs:
+                            raise ValueError(f"CSV 第 {item['row_num']} 行 [{name}] 几何非法: {hard_errs[0]}")
+                        entry.n_min, entry.n_max, entry.P_design_MPa = validate_plate_ratings(
+                            entry.n_min, entry.n_max, entry.P_design_MPa
+                        )
+                        for pw in entry.plate.validate():
+                            self.last_import_warnings.append(f"[{name}] {pw}")
+                        self._merge_entry(copy.deepcopy(entry), preserve_calibration=preserve_cal)
                     self._write_locked()
                 except Exception:
                     self.entries, self.deleted_builtins = previous

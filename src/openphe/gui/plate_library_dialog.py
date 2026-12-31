@@ -191,30 +191,37 @@ class PlateLibraryDialog(QDialog):
             f"确定清除「{entry.plate.name}」的已固化标定（{entry.calibration_badge}），恢复为通用文献关联式吗？",
         )
         if ans == QMessageBox.StandardButton.Yes:
-            for tgt in (entry, self._current_entry):
-                if tgt is None:
-                    continue
-                if tgt is self._current_entry and (
-                    tgt.plate.name != entry.plate.name or tgt.exchanger_type != entry.exchanger_type
-                ):
-                    continue
-                tgt.calib_mode = "generic"
-                tgt.calib_ht_scale = 1.0
-                tgt.calib_dp_scale = 1.0
-                tgt.custom_C = 0.30
-                tgt.custom_m = 0.68
-                tgt.custom_n = 0.333
-                tgt.custom_K1 = 1.20
-                tgt.custom_n1 = -0.25
-                tgt.calib_mape_pct = 0.0
-                tgt.calib_note = ""
-                tgt.calib_base_corr_hot = ""
-                tgt.calib_base_corr_cold = ""
             try:
-                self.library.upsert(entry, preserve_calibration=False)
+                cleared = self.library.clear_calibration_only(
+                    entry.plate.name,
+                    entry.exchanger_type,
+                    expected_geometry_digest=entry.geometry_digest(),
+                )
+                if (
+                    self._current_entry is not None
+                    and self._current_entry.plate.name == cleared.plate.name
+                    and self._current_entry.exchanger_type == cleared.exchanger_type
+                ):
+                    self._current_entry.calib_mode = cleared.calib_mode
+                    self._current_entry.calibration_stale = cleared.calibration_stale
+                    self._current_entry.calib_ht_scale = cleared.calib_ht_scale
+                    self._current_entry.calib_dp_scale = cleared.calib_dp_scale
+                    self._current_entry.custom_C = cleared.custom_C
+                    self._current_entry.custom_m = cleared.custom_m
+                    self._current_entry.custom_n = cleared.custom_n
+                    self._current_entry.custom_K1 = cleared.custom_K1
+                    self._current_entry.custom_n1 = cleared.custom_n1
+                    self._current_entry.calib_mape_pct = cleared.calib_mape_pct
+                    self._current_entry.calib_note = cleared.calib_note
+                    self._current_entry.calib_base_corr_hot = cleared.calib_base_corr_hot
+                    self._current_entry.calib_base_corr_cold = cleared.calib_base_corr_cold
+                    self._current_entry.P_design_MPa = cleared.P_design_MPa
+                    self._current_entry.n_min = cleared.n_min
+                    self._current_entry.n_max = cleared.n_max
                 self._refresh_table()
             except Exception as exc:
-                QMessageBox.warning(self, "更新失败", f"无法写入板片库文件：\n{exc}")
+                self._refresh_table()
+                QMessageBox.warning(self, "更新失败", f"无法清除板片标定（已刷新最新库记录）：\n{exc}")
 
     def _delete_selected(self) -> None:
         row = self.tbl.currentRow()

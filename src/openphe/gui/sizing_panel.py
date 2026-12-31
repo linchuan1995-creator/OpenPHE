@@ -337,27 +337,68 @@ class SizingPanel(QWidget):
         self._populate(cands)
 
     def _populate(self, cands: list[SizingCandidate]) -> None:
+        import math
+
         self._candidates = cands
         self.tbl.setRowCount(len(cands))
         n_ok = sum(1 for c in cands if c.feasible)
         if cands:
-            q_tgt = cands[0].Q_target_kW
+            c0 = cands[0]
+            if getattr(c0, "target_valid", True) and math.isfinite(c0.Q_target_kW):
+                tgt_txt = f"目标换热量 {c0.Q_target_kW:.2f} kW（含 {self.sp_margin.value():.0f}% 余量）"
+            else:
+                reason = getattr(c0, "reject_reason", "") or c0.status
+                tgt_txt = f"出口目标不可由当前温度单独确定（{reason}）"
+            n_dry = sum(1 for c in cands if c.feasible and getattr(c, "dryout_risk", False))
+            dry_hint = f"，其中 {n_dry} 种存在干涸待复核风险" if n_dry else ""
             self.lbl_summary.setText(
-                f"选型完成：目标换热量 {q_tgt:.2f} kW（含 {self.sp_margin.value():.0f}% 余量），"
-                f"共评估 {len(cands)} 种板型，其中 {n_ok} 种完全满足热力与压降约束（已按最紧凑换热面积排序）。"
+                f"选型完成：{tgt_txt}，"
+                f"共评估 {len(cands)} 种板型，其中 {n_ok} 种满足热力与压降约束{dry_hint}（已按最紧凑换热面积排序）。"
             )
         else:
             self.lbl_summary.setText("未找到匹配的板型，请放宽筛选条件。")
 
         for r, c in enumerate(cands):
+            has_dryout = bool(getattr(c, "dryout_risk", False))
+            dry_note = str(getattr(c, "dryout_note", "") or "")
+            rej_reason = str(getattr(c, "reject_reason", "") or "")
+            mesh_warn = str(getattr(c, "mesh_warning", "") or "")
+            warns = list(getattr(c, "warnings", None) or [])
+            if c.feasible and has_dryout:
+                status_txt = "✅ 满足设计（⚠干涸待复核）"
+                status_color = "#b45309"
+            elif c.feasible:
+                status_txt = f"✅ {c.status}"
+                status_color = "#0f766e"
+            else:
+                status_txt = f"⚠ {c.status}"
+                status_color = "#b45309"
+
+            if getattr(c, "target_valid", True) and math.isfinite(c.margin_pct):
+                margin_txt = f"{c.margin_pct:+.1f}%"
+            else:
+                margin_txt = "不可确定"
+
+            tip_parts: list[str] = []
+            if has_dryout:
+                tip_parts.append(f"干涸风险: {dry_note or '存在两相干涸风险，请复核局部热流密度与分液'}")
+            if rej_reason:
+                tip_parts.append(f"判定说明: {rej_reason}")
+            if mesh_warn:
+                tip_parts.append(mesh_warn)
+            for w_txt in warns:
+                if w_txt and w_txt not in tip_parts:
+                    tip_parts.append(w_txt)
+            row_tip = "\n".join(tip_parts)
+
             vals = [
-                f"✅ {c.status}" if c.feasible else f"⚠ {c.status}",
+                status_txt,
                 c.plate.name,
                 "BPHE" if c.exchanger_type == "brazed" else "GPHE",
                 str(c.n_total_opt),
                 f"{c.A_total_m2:.3f}",
                 f"{c.Q_achieved_kW:.2f}",
-                f"{c.margin_pct:+.1f}%",
+                margin_txt,
                 f"{c.U_avg:.0f}",
                 f"{c.T_hot_out_C:.2f}",
                 f"{c.T_cold_out_C:.2f}",
@@ -367,8 +408,10 @@ class SizingPanel(QWidget):
             for col, txt in enumerate(vals):
                 it = QTableWidgetItem(txt)
                 it.setFlags(it.flags() & ~Qt.ItemFlag.ItemIsEditable)
+                if row_tip:
+                    it.setToolTip(row_tip)
                 if col == 0:
-                    it.setForeground(QColor("#0f766e" if c.feasible else "#b45309"))
+                    it.setForeground(QColor(status_color))
                 self.tbl.setItem(r, col, it)
 
         if cands:

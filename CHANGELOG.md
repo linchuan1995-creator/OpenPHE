@@ -1,5 +1,22 @@
 # OpenPHE 变更记录
 
+## v0.1.9（第七轮独立审计全量闭环版）
+
+- **板片库事务安全、严格校验与增量导入（`R7-01`、`R7-02`、`R7-04`、`R7-05`）**：
+  - 新增文件锁内原子方法 `PlateLibrary.clear_calibration_only`，清除标定时按 `(plate_name, exchanger_type, geometry_digest)` 定位磁盘最新记录且仅重置标定白名单字段，杜绝旧对话框覆盖并发收紧的 `P_design_MPa`、`n_min`、`n_max`；
+  - 重写 `PlateLibrary.import_csv` 的四态解析器与统一额定验证器 `validate_plate_ratings`：不可解析压力（如 `"1.6MPa"`、`"bad"`）、颠倒片数区间（如 `65–30`）或非正压力在事务落盘前直接抛错拒绝（Web `/api/plates/upsert` 返回 `HTTP 400`），磁盘文件逐字节不变；
+  - 区分已有板型的 CSV 增量合并与全量替换（`replace_existing=True`）：缺省四列 CSV 仅更新已提供且合法的字段，严格保留未提供列的 `beta`、`D_port`、`b_press` 及额定参数，不再静默回填为默认值。
+- **单板/库选型额定一致、无门槛断层网格复核与跨端透传（`R7-03`、`R7-07`、`R7-08`、`R7-09`、`R7-10`）**：
+  - `AssemblyConfig` 持久化板片库来源与额定快照（`library_source_plate`、`library_n_min/max`、`library_P_design_MPa`、`library_geom_digest`），Qt `StructurePanel`、Web `app.js`、`size_single_plate` 与 `screen_plate_library` 均按统一区间交集与承压上限执行校验；用户自定义修改板型后自动解除库绑定并恢复自由探索；
+  - 移除低压降临界网格复核的 `< 48` 段门槛断层与零余量温度目标全域豁免（仅保留 `<= 1e-6 K` 精确同网格自闭合保护，并新增 `SizingRequest.fixed_mesh` 显式开关），确保 12/48/120 段在换热量与出口温度近边界上判定一致；
+  - Qt `SizingPanel` 补全干涸待复核状态（`✅ 满足设计（⚠干涸待复核）`）与全 12 列单元格完整提示，无效温度目标按 `target_valid` 与 `isfinite` 拦截不再显示 `nan kW` / `+nan%`；`export_result_summary_csv` 同步导出 `dryout_risk_*`、`dryout_note_*`、`warning_count` 与 `warnings`；
+  - `tests/test_web_api.py` 的快照正确性测试隔离至 2 板片最小临时库（耗时从 349s 降至 55s），避免并行 CI 触发 300s 截止时间。
+- **统一三平面入口测点、Amalfi Darcy 换算修正、几何 `p/b/kb` 解耦与 Web 3D 实物比例重构（`R7-06`、`R7-11`、`R7-12`）**：
+  - `FluidStreamSpec` 新增 `inlet_state_location`（`nozzle` / `post_distributor` / `first_cell_face`，默认 `nozzle`），Qt 与 Web 同步支持选择；正饱和边界检查严格绑定至所选测点压力，并由单一守恒入口焓 `h_in` 等焓回算三平面状态且完整导出至摘要 CSV；
+  - 修正 `Amalfi2016DP` 的 Fanning→Darcy 换算（`2.0 * f_tp` → `4.0 * f_tp`，保留 `D_h = 2b/Φ`），并在两相求解结果告警、验证元数据及界面下拉中显式标注该分支在开放基准库尚待台架复核；
+  - 解除压紧节距模式下 `ChannelGeometry.X` 对 `kb` 的反除耦合（直接使用 `b_press` 计算 `Φ` 与 `D_h`），并在摘要 CSV 输出各侧最终 `b`、`Φ`、`D_h` 及取值来源；
+  - 重构 `viewer3d.js` 的 `_renderPlate3D()`：改用真实毫米坐标与统一视窗缩放，移除 `0.32–0.82` 宽长比钳制与 `3.2 mm` 波高截断，采用纵轴基准人字相位 `2π(|x|cosβ − y sinβ)/λ`、节距自适应细分与真实 `D_port` 角孔开孔/直径，并在浮层标明 Z 向浮雕倍数与孔位来源；新增 `tests/test_round7.py` 11 项回归测试（全量 118 项单测全部闭环）。
+
 ## v0.1.8（第六轮独立审计全量闭环版）
 
 - **板片库额定限值全路径闭环（`R6-01`、`R6-02`）**：

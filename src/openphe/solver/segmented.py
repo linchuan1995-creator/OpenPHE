@@ -225,6 +225,19 @@ class SimulationResult:
     h_cold_channel_in_J_kg: float = 0.0
     x_cold_channel_in: float = -1.0
     phase_cold_channel_in: str = ""
+    # True first heat-transfer cell inlet face states (after distributor + inlet port & distribution loss) (R7-06)
+    inlet_state_location_hot: str = "nozzle"
+    inlet_state_location_cold: str = "nozzle"
+    P_hot_first_cell_in_kPa: float = 0.0
+    T_hot_first_cell_in_C: float = 0.0
+    h_hot_first_cell_in_J_kg: float = 0.0
+    x_hot_first_cell_in: float = -1.0
+    phase_hot_first_cell_in: str = ""
+    P_cold_first_cell_in_kPa: float = 0.0
+    T_cold_first_cell_in_C: float = 0.0
+    h_cold_first_cell_in_J_kg: float = 0.0
+    x_cold_first_cell_in: float = -1.0
+    phase_cold_first_cell_in: str = ""
     # True channel exit face states (before exit nozzle/collector loss, flashed at exit face pressure) (R6-08)
     T_hot_channel_out_C: float = 0.0
     T_cold_channel_out_C: float = 0.0
@@ -242,35 +255,73 @@ class SimulationResult:
         return self.Q_total_W / 1000.0
 
 
-def _resolve_inlet_state(spec: FluidStreamSpec, eng: PropertyEngine) -> FluidState:
-    """Evaluate inlet FluidState from (T_in, P_in), (P_in, x_in), or TXV subcooled liquid expansion."""
-    P_in = float(spec.P_in_kPa)
+VALID_INLET_STATE_LOCATIONS: tuple[str, ...] = ("nozzle", "post_distributor", "first_cell_face")
+
+
+def _normalize_inlet_location(value: str | None) -> str:
+    loc = str(value or "nozzle").strip().lower()
+    if loc not in VALID_INLET_STATE_LOCATIONS:
+        raise ValueError(
+            f"不支持的入口测点位置: {value!r}（有效值: {', '.join(VALID_INLET_STATE_LOCATIONS)}）"
+        )
+    return loc
+
+
+def _resolve_inlet_state(
+    spec: FluidStreamSpec,
+    eng: PropertyEngine,
+    *,
+    dp_in_port_kPa: float = 0.0,
+) -> FluidState:
+    """Evaluate post-distributor channel-inlet FluidState while honoring spec.inlet_state_location (R7-06)."""
+    loc = _normalize_inlet_location(getattr(spec, "inlet_state_location", "nozzle"))
+    P_nozzle = float(spec.P_in_kPa)
     dp_dist = max(0.0, float(spec.dP_distributor_kPa))
-    if not math.isfinite(P_in) or P_in <= 0.0:
+    dp_in_p = max(0.0, float(dp_in_port_kPa))
+    if not math.isfinite(P_nozzle) or P_nozzle <= 0.0:
         raise ValueError(f"介质 {friendly_fluid_label(spec.fluid_id)} 进口绝对压力必须为正 (当前 {spec.P_in_kPa} kPa)")
-    P_ch_in = P_in - dp_dist
-    if not math.isfinite(P_ch_in) or P_ch_in < 10.0:
+    P_post_dist = P_nozzle - dp_dist
+    if not math.isfinite(P_post_dist) or P_post_dist < 10.0:
         raise ValueError(
             f"介质 {friendly_fluid_label(spec.fluid_id)} 入口压力不可实现："
-            f"进口绝压 {P_in:.2f} kPa 扣除分液器压降 {dp_dist:.2f} kPa 后为 {P_ch_in:.2f} kPa (< 10 kPa)"
+            f"进口绝压 {P_nozzle:.2f} kPa 扣除分液器压降 {dp_dist:.2f} kPa 后为 {P_post_dist:.2f} kPa (< 10 kPa)"
         )
+    P_first_face = P_post_dist - dp_in_p
+    if loc == "first_cell_face" and (not math.isfinite(P_first_face) or P_first_face < 10.0):
+        raise ValueError(
+            f"介质 {friendly_fluid_label(spec.fluid_id)} 首段流道入口压力不可实现："
+            f"扣除分液器 ({dp_dist:.2f} kPa) 与入口角孔/分配压降 ({dp_in_p:.2f} kPa) 后为 {P_first_face:.2f} kPa (< 10 kPa)"
+        )
+    if loc == "nozzle":
+        P_ref = P_nozzle
+    elif loc == "post_distributor":
+        P_ref = P_post_dist
+    else:
+        P_ref = P_first_face
+
+    def _to_post_distributor(st_ref: FluidState) -> FluidState:
+        if abs(P_post_dist - st_ref.P_kPa) <= 1e-9:
+            return st_ref
+        return eng.state_HP(spec.fluid_id, st_ref.h, P_post_dist, T_guess_C=st_ref.T_C)
+
     if not eng.is_incompressible(spec.fluid_id):
         if spec.use_subcooled_liq_inlet:
-            # Isenthalpic expansion from subcooled liquid at T_liq_before_txv_C into channel pressure P_ch_in
+            # Isenthalpic expansion from subcooled liquid at T_liq_before_txv_C into post-distributor pressure
             try:
                 P_sat_liq = eng.saturation_pressure_at_T(spec.fluid_id, spec.T_liq_before_txv_C)
-                st_liq = eng.state_TP(spec.fluid_id, spec.T_liq_before_txv_C, max(P_sat_liq * 1.05, P_ch_in + 50.0))
-                return eng.state_HP(spec.fluid_id, st_liq.h, P_ch_in, T_guess_C=spec.T_in_C)
+                st_liq = eng.state_TP(spec.fluid_id, spec.T_liq_before_txv_C, max(P_sat_liq * 1.05, P_post_dist + 50.0))
+                return eng.state_HP(spec.fluid_id, st_liq.h, P_post_dist, T_guess_C=spec.T_in_C)
             except Exception as exc:
                 raise ValueError(
                     f"介质 {friendly_fluid_label(spec.fluid_id)} 膨胀阀 (TXV) 入口闪蒸失败"
-                    f"（阀前液温 {spec.T_liq_before_txv_C:.2f}°C → 通道压力 {P_ch_in:.1f} kPa）: {exc}"
+                    f"（阀前液温 {spec.T_liq_before_txv_C:.2f}°C → 通道压力 {P_post_dist:.1f} kPa）: {exc}"
                 ) from exc
         if spec.use_inlet_quality:
             x_in = float(spec.x_in)
             if not math.isfinite(x_in) or x_in < 0.0 or x_in > 1.0:
                 raise ValueError(f"介质 {friendly_fluid_label(spec.fluid_id)} 进口干度 x_in={spec.x_in} 超出 [0, 1] 范围")
-            return eng.state_PQ(spec.fluid_id, P_ch_in, x_in)
+            st_ref = eng.state_PQ(spec.fluid_id, P_ref, x_in)
+            return _to_post_distributor(st_ref)
     T_in = float(spec.T_in_C)
     if not math.isfinite(T_in):
         raise ValueError(f"介质 {friendly_fluid_label(spec.fluid_id)} 进口温度无效: {spec.T_in_C}")
@@ -280,20 +331,21 @@ def _resolve_inlet_state(spec: FluidStreamSpec, eng: PropertyEngine) -> FluidSta
             f"介质 {friendly_fluid_label(spec.fluid_id)} 进口温度 {T_in:.2f}°C 低于冰点/最低物性下限 ({T_frz:.2f}°C)，"
             f"请提高进口温度或调整溶液浓度"
         )
-    # Reject ambiguous pure-fluid exact-saturation (T, P) inlets instead of silently nudging to vapor (R6-03)
+    # Reject ambiguous pure-fluid exact-saturation (T, P) inlets at the user-selected reference plane (R6-03, R7-06)
     if not eng.is_incompressible(spec.fluid_id):
         try:
-            sat_chk = eng.saturation_P(spec.fluid_id, P_ch_in)
+            sat_chk = eng.saturation_P(spec.fluid_id, P_ref)
         except Exception:
             sat_chk = None
         if sat_chk is not None and abs(sat_chk.T_dew_C - sat_chk.T_bub_C) < 0.05:
             t_sat_mid = 0.5 * (sat_chk.T_bub_C + sat_chk.T_dew_C)
             if abs(T_in - t_sat_mid) <= 2e-4:
                 raise ValueError(
-                    f"介质 {friendly_fluid_label(spec.fluid_id)} 进口温度 {T_in:.4f}°C 落在 {P_ch_in:.2f} kPa 饱和边界"
+                    f"介质 {friendly_fluid_label(spec.fluid_id)} 进口温度 {T_in:.4f}°C 落在测点 {loc} 压力 {P_ref:.2f} kPa 饱和边界"
                     f" ({t_sat_mid:.4f}°C)，仅靠 (T, P) 无法唯一确定液相/汽相或干度，请改用「按进口干度 x_in」模式或提供明确过冷/过热温度"
                 )
-    return eng.state_TP(spec.fluid_id, T_in, P_ch_in)
+    st_ref = eng.state_TP(spec.fluid_id, T_in, P_ref)
+    return _to_post_distributor(st_ref)
 
 
 def _local_htc_and_dp(
@@ -1267,6 +1319,10 @@ def solve_project(
     last_delta = 0.0
     p_h_ch_exit_face = P_h_ch_in
     p_c_ch_exit_face = P_c_ch_in
+    dp_h_in_port_kPa = 0.0
+    dp_c_in_port_kPa = 0.0
+    loc_hot = _normalize_inlet_location(getattr(op.hot, "inlet_state_location", "nozzle"))
+    loc_cold = _normalize_inlet_location(getattr(op.cold, "inlet_state_location", "nozzle"))
     for outer in range(24):
         _check_cancel()
         p_c_out_est = P_c_prof[0] if is_counter else P_c_prof[-1]
@@ -1452,6 +1508,15 @@ def solve_project(
                 dp_h_in_port_kPa = losses_h["inlet_port"] + losses_h["distribution"]
             if losses_c:
                 dp_c_in_port_kPa = losses_c["inlet_port"] + losses_c["distribution"]
+            inlet_dh = 0.0
+            if loc_hot == "first_cell_face":
+                st_h_in_new = _resolve_inlet_state(op.hot, eng, dp_in_port_kPa=dp_h_in_port_kPa)
+                inlet_dh = max(inlet_dh, abs(st_h_in_new.h - st_h_in.h))
+                st_h_in = st_h_in_new
+            if loc_cold == "first_cell_face":
+                st_c_in_new = _resolve_inlet_state(op.cold, eng, dp_in_port_kPa=dp_c_in_port_kPa)
+                inlet_dh = max(inlet_dh, abs(st_c_in_new.h - st_c_in.h))
+                st_c_in = st_c_in_new
             new_P_h: list[float] = [P_h_ch_in] * N
             new_P_c: list[float] = [P_c_ch_in] * N
             profile_valid = True
@@ -1592,7 +1657,7 @@ def solve_project(
                     for a, b, scale in zip(old, new, (.05, .05, .05, .05, 50., 50.))
                 )
             previous_profile = profile
-            if outer >= 1 and max_dp_change < 0.25 and dF_eff < 1e-3 and profile_residual < 1:
+            if outer >= 1 and max_dp_change < 0.25 and dF_eff < 1e-3 and profile_residual < 1 and inlet_dh < 5.0:
                 pressure_ok = True
                 if mp_net_converged or (mp_network_converged and not mp_inversion_ok):
                     break
@@ -1981,7 +2046,8 @@ def solve_project(
             prop_domain_ok = False
             warnings.append(f"冷侧接管出口 (h, P={p_c_out_nozzle:.2f} kPa) 物性闪蒸失败: {exc}")
 
-    # Separate upstream nozzle inlet from post-distributor channel inlet when dP_distributor > 0 (R6-08)
+    # Separate all three inlet planes from single conserved inlet enthalpy h_in:
+    #   1) nozzle (P_in_kPa), 2) post_distributor (P_in_kPa - dP_dist), 3) first_cell_face (post_dist - dp_in_port) (R6-08, R7-06)
     st_h_nozzle_in = st_h_in
     st_c_nozzle_in = st_c_in
     if dp_hot.distributor_kPa > 1e-6 and math.isfinite(st_h_in.h):
@@ -1995,11 +2061,32 @@ def solve_project(
         except Exception:
             st_c_nozzle_in = st_c_in
 
+    p_h_first_cell = max(10.0, P_h_ch_in - max(0.0, dp_h_in_port_kPa))
+    p_c_first_cell = max(10.0, P_c_ch_in - max(0.0, dp_c_in_port_kPa))
+    st_h_first_cell_in = st_h_in
+    st_c_first_cell_in = st_c_in
+    if abs(p_h_first_cell - st_h_in.P_kPa) > 1e-6 and math.isfinite(st_h_in.h):
+        try:
+            st_h_first_cell_in = eng.state_HP(op.hot.fluid_id, st_h_in.h, p_h_first_cell, T_guess_C=st_h_in.T_C)
+        except Exception:
+            st_h_first_cell_in = st_h_in
+    if abs(p_c_first_cell - st_c_in.P_kPa) > 1e-6 and math.isfinite(st_c_in.h):
+        try:
+            st_c_first_cell_in = eng.state_HP(op.cold.fluid_id, st_c_in.h, p_c_first_cell, T_guess_C=st_c_in.T_C)
+        except Exception:
+            st_c_first_cell_in = st_c_in
+
+    if settings.tp_dp_corr == "Amalfi2016DP" and is_tp_case:
+        warnings.append(
+            "两相压降分支提示：当前手动选用 Amalfi2016DP（已按原文 Fanning→Darcy f_D=4f_F 换算），"
+            "该分支在内置开放基准库上尚存在系统偏差、有待独立台架复核，工程选型请以 Friedel1979 / MSH1986 对照复核"
+        )
+
     dp_limits_ok = (dp_hot.hydraulic_kPa <= op.hot.dP_allow_kPa) and (dp_cold.hydraulic_kPa <= op.cold.dP_allow_kPa)
 
     for side_label, st_chk in (
-        ("热侧进口", st_h_in), ("热侧出口", st_h_out_term),
-        ("冷侧进口", st_c_in), ("冷侧出口", st_c_out_term),
+        ("热侧接管进口", st_h_nozzle_in), ("热侧进口", st_h_in), ("热侧出口", st_h_out_term),
+        ("冷侧接管进口", st_c_nozzle_in), ("冷侧进口", st_c_in), ("冷侧出口", st_c_out_term),
     ):
         if not getattr(st_chk, "valid_domain", True):
             prop_domain_ok = False
@@ -2127,6 +2214,18 @@ def solve_project(
         h_cold_channel_in_J_kg=st_c_in.h,
         x_cold_channel_in=st_c_in.quality,
         phase_cold_channel_in=st_c_in.phase,
+        inlet_state_location_hot=loc_hot,
+        inlet_state_location_cold=loc_cold,
+        P_hot_first_cell_in_kPa=st_h_first_cell_in.P_kPa,
+        T_hot_first_cell_in_C=st_h_first_cell_in.T_C,
+        h_hot_first_cell_in_J_kg=st_h_first_cell_in.h,
+        x_hot_first_cell_in=st_h_first_cell_in.quality,
+        phase_hot_first_cell_in=st_h_first_cell_in.phase,
+        P_cold_first_cell_in_kPa=st_c_first_cell_in.P_kPa,
+        T_cold_first_cell_in_C=st_c_first_cell_in.T_C,
+        h_cold_first_cell_in_J_kg=st_c_first_cell_in.h,
+        x_cold_first_cell_in=st_c_first_cell_in.quality,
+        phase_cold_first_cell_in=st_c_first_cell_in.phase,
         T_hot_channel_out_C=st_h_ch_out.T_C,
         T_cold_channel_out_C=st_c_ch_out.T_C,
         P_hot_channel_out_kPa=st_h_ch_out.P_kPa,

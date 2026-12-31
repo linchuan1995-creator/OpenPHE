@@ -243,6 +243,8 @@ function loadSideToForm(side, stream) {
   $(`${side}-dpmax`).value = stream.dP_allow_kPa ?? 50;
   $(`${side}-foul`).value = ((stream.R_fouling ?? 0) * 1e5).toFixed(2);
   $(`${side}-dist`).value = stream.dP_distributor_kPa ?? 0;
+  const locEl = $(`${side}-inlet-loc`);
+  if (locEl) locEl.value = stream.inlet_state_location || 'nozzle';
   updateSpecVisibility(side);
   refreshFluidPreview(side);
 }
@@ -295,6 +297,29 @@ function formToProject() {
   a.gasket_material = $('a-gasket').value;
   a.P_design_MPa = numOr($('a-pdes').value, 3.0);
   a.T_design_C = numOr($('a-tdes').value, 150);
+
+  const prevPlate = state.project?.plate;
+  const prevType = state.project?.assembly?.exchanger_type;
+  if (a.library_source_plate && prevPlate) {
+    const geomKeys = [
+      'name', 'L_p', 'W_p', 'L_eff_override', 'W_eff_override', 'b_press', 'pitch', 'beta',
+      'delta', 'D_port', 'kb', 'w_edge', 'material', 'asymmetric', 'b_press_cold', 'pitch_cold',
+      'beta_cold', 'kb_cold', 'thermal_mixing', 'beta_H', 'beta_L', 'frac_H', 'frac_M', 'frac_L',
+    ];
+    const plateChanged = a.exchanger_type !== prevType || geomKeys.some((k) => {
+      const nv = p[k], ov = prevPlate[k];
+      return (typeof nv === 'number' && typeof ov === 'number')
+        ? Math.abs(nv - ov) > 1e-12
+        : String(nv ?? '') !== String(ov ?? '');
+    });
+    if (plateChanged) {
+      a.library_source_plate = '';
+      a.library_n_min = 0;
+      a.library_n_max = 0;
+      a.library_P_design_MPa = 0;
+      a.library_geom_digest = '';
+    }
+  }
 
   ps.arrangement = $('ps-arr').value;
   ps.n_pass_hot = Math.max(1, parseInt($('ps-nh').value, 10) || 1);
@@ -376,6 +401,8 @@ function readSideFromForm(side, stream) {
   stream.dP_allow_kPa = numOr($(`${side}-dpmax`).value, 50);
   stream.R_fouling = numOr($(`${side}-foul`).value, 0) * 1e-5;
   stream.dP_distributor_kPa = numOr($(`${side}-dist`).value, 0);
+  const locEl = $(`${side}-inlet-loc`);
+  if (locEl) stream.inlet_state_location = locEl.value || 'nozzle';
 }
 
 async function refreshFluidPreview(side, targetBasis = null) {
@@ -603,6 +630,11 @@ function applyLibraryEntry(entry, opts = {}) {
   proj.plate = structuredClone(entry.plate);
   proj.assembly.exchanger_type = entry.exchanger_type;
   proj.assembly.P_design_MPa = entry.P_design_MPa;
+  proj.assembly.library_source_plate = `${entry.exchanger_type}:${entry.plate.name}`;
+  proj.assembly.library_n_min = Number.isFinite(Number(entry.n_min)) ? parseInt(entry.n_min, 10) : 0;
+  proj.assembly.library_n_max = Number.isFinite(Number(entry.n_max)) ? parseInt(entry.n_max, 10) : 0;
+  proj.assembly.library_P_design_MPa = Number.isFinite(Number(entry.P_design_MPa)) ? Number(entry.P_design_MPa) : 0;
+  proj.assembly.library_geom_digest = entry.geometry_digest || '';
   if (nTotal !== null && nTotal >= 4) {
     proj.assembly.n_total = nTotal;
   }

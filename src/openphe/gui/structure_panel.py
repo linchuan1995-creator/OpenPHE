@@ -512,6 +512,16 @@ class StructurePanel(QWidget):
             if n_total is not None:
                 self.sp_ntotal.setValue(int(n_total))
             self._sync_exchanger_type_visibility()
+            if from_library:
+                self._lib_rating_snap = (
+                    f"{entry.exchanger_type}:{entry.plate.name}",
+                    int(entry.n_min),
+                    int(entry.n_max),
+                    float(entry.P_design_MPa),
+                    entry.geometry_digest(),
+                )
+            else:
+                self._lib_rating_snap = None
         finally:
             self._loading = False
         self._refresh_derived()
@@ -612,8 +622,24 @@ class StructurePanel(QWidget):
         )
 
     def get_assembly(self) -> AssemblyConfig:
+        etype = str(self.cmb_type.currentData() or "brazed")
+        lib_src = ""
+        lib_nmin = 0
+        lib_nmax = 0
+        lib_pdes = 0.0
+        lib_dig = ""
+        snap = getattr(self, "_lib_rating_snap", None)
+        if snap is not None:
+            s_key, s_nmin, s_nmax, s_pdes, s_dig = snap
+            cur_plate = self.get_plate()
+            cur_key = f"{etype}:{cur_plate.name}"
+            cur_dig = PlateLibraryEntry(plate=cur_plate, exchanger_type=etype).geometry_digest()
+            if cur_key == s_key and (not s_dig or cur_dig == s_dig):
+                lib_src, lib_nmin, lib_nmax, lib_pdes, lib_dig = s_key, s_nmin, s_nmax, s_pdes, s_dig
+            else:
+                self._lib_rating_snap = None
         return AssemblyConfig(
-            exchanger_type=str(self.cmb_type.currentData() or "brazed"),
+            exchanger_type=etype,
             n_total=self.sp_ntotal.value(),
             braze_filler=str(self.cmb_braze.currentData() or "Cu"),
             t_cover_mm=self.sp_tcover.value(),
@@ -624,6 +650,11 @@ class StructurePanel(QWidget):
             t_frame_movable_mm=self.sp_tmov.value(),
             P_design_MPa=self.sp_Pdes.value(),
             T_design_C=self.sp_Tdes.value(),
+            library_source_plate=lib_src,
+            library_n_min=lib_nmin,
+            library_n_max=lib_nmax,
+            library_P_design_MPa=lib_pdes,
+            library_geom_digest=lib_dig,
             orientation=str(self.cmb_orient.currentData() or "vertical"),
             hot_flow_dir=str(self.cmb_hdir.currentData() or "down"),
             cold_flow_dir=str(self.cmb_cdir.currentData() or "up"),
@@ -695,6 +726,16 @@ class StructurePanel(QWidget):
             self.sp_tmov.setValue(a.t_frame_movable_mm)
             self.sp_Pdes.setValue(a.P_design_MPa)
             self.sp_Tdes.setValue(a.T_design_C)
+            if a.library_source_plate and a.library_n_min > 0 and a.library_n_max >= a.library_n_min:
+                self._lib_rating_snap = (
+                    a.library_source_plate,
+                    int(a.library_n_min),
+                    int(a.library_n_max),
+                    float(a.library_P_design_MPa or a.P_design_MPa),
+                    a.library_geom_digest,
+                )
+            else:
+                self._lib_rating_snap = None
             self.cmb_orient.setCurrentIndex(max(0, self.cmb_orient.findData(a.orientation)))
             self.cmb_hdir.setCurrentIndex(max(0, self.cmb_hdir.findData(a.hot_flow_dir)))
             self.cmb_cdir.setCurrentIndex(max(0, self.cmb_cdir.findData(a.cold_flow_dir)))

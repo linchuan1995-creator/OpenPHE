@@ -12,7 +12,7 @@
     <div class="brand">
       <div class="brand-logo">PHE</div>
       <div>
-        <div class="brand-title">OpenPHE Web Studio <span id="app-version" class="badge badge-teal">v0.1.8</span></div>
+        <div class="brand-title">OpenPHE Web Studio <span id="app-version" class="badge badge-teal">v0.1.9</span></div>
         <div class="brand-sub" id="backend-status">正在连接本地计算引擎...</div>
       </div>
     </div>
@@ -265,6 +265,14 @@
                 <label>附加/分液器压降 (kPa)</label>
                 <input type="number" step="1" id="h-dist" />
               </div>
+              <div class="field">
+                <label>进口测点位置</label>
+                <select id="h-inlet-loc">
+                  <option value="nozzle">接管入口 (nozzle)</option>
+                  <option value="post_distributor">分液器后 (post_distributor)</option>
+                  <option value="first_cell_face">首段流道面 (first_cell_face)</option>
+                </select>
+              </div>
             </div>
             <div class="hint-line" id="h-flow-hint"></div>
           </div>
@@ -335,6 +343,14 @@
               <div class="field">
                 <label>分液器压降 ΔP_dist (kPa)</label>
                 <input type="number" step="1" id="c-dist" />
+              </div>
+              <div class="field">
+                <label>进口测点位置</label>
+                <select id="c-inlet-loc">
+                  <option value="nozzle">接管入口 (nozzle)</option>
+                  <option value="post_distributor">分液器后 (post_distributor)</option>
+                  <option value="first_cell_face">首段流道面 (first_cell_face)</option>
+                </select>
               </div>
             </div>
             <div class="hint-line" id="c-flow-hint"></div>
@@ -697,6 +713,6 @@
   <div id="chart-tooltip" class="chart-tooltip"></div>
   <div id="toast" class="toast"></div>
 
-  <script type="module" src="/static/app.js?v=0.1.8"></script>
+  <script type="module" src="/static/app.js?v=0.1.9"></script>
 </body>
 </html>

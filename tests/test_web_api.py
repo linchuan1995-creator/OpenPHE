@@ -175,19 +175,40 @@ class TestOpenPHEWebAPI(unittest.TestCase):
         r_zero = self.client.post("/api/solve", json=zero_proj)
         self.assertEqual(r_zero.status_code, 400)
 
-        # Sizing candidate returns adopted_project snapshot (#06)
-        rsz = self.client.post(
-            "/api/sizing",
-            json={
-                "project": proj,
-                "mode": "library",
-                "target_mode": "Q_kW",
-                "target_value": 120.0,
-                "safety_margin_pct": 0.0,
-                "n_min": 10,
-                "n_max": 120,
-            },
-        )
+        # Sizing candidate returns adopted_project snapshot (#06, R7-10: isolated small library)
+        import tempfile
+        from pathlib import Path
+        from openphe.models.plate_library import PlateLibrary, PlateLibraryEntry
+        from openphe.models.project import make_template_project
+
+        with tempfile.TemporaryDirectory() as td:
+            lib_fp = Path(td) / "snap_plates.json"
+            snap_lib = PlateLibrary(lib_fp)
+            tpl_p = make_template_project("glycol_chiller")
+            cal_p = make_template_project("glycol_chiller").plate
+            cal_p.name = "SnapCalibPlate"
+            snap_lib.entries = [
+                PlateLibraryEntry(plate=tpl_p.plate, exchanger_type="brazed", n_min=10, n_max=120, P_design_MPa=3.0),
+                PlateLibraryEntry(
+                    plate=cal_p, exchanger_type="brazed", n_min=10, n_max=120, P_design_MPa=3.0,
+                    calib_mode="scale", calib_ht_scale=1.15, calib_dp_scale=1.0,
+                ),
+            ]
+            snap_lib.save()
+            with patch("openphe.web.server.PlateLibrary", side_effect=lambda: PlateLibrary(lib_fp)):
+                snap_client = TestClient(create_app())
+                rsz = snap_client.post(
+                    "/api/sizing",
+                    json={
+                        "project": proj,
+                        "mode": "library",
+                        "target_mode": "Q_kW",
+                        "target_value": 120.0,
+                        "safety_margin_pct": 0.0,
+                        "n_min": 10,
+                        "n_max": 120,
+                    },
+                )
         self.assertEqual(rsz.status_code, 200)
         c0 = rsz.json()["candidates"][0]
         self.assertIn("adopted_project", c0)

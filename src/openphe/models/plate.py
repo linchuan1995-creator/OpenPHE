@@ -69,11 +69,24 @@ class ChannelGeometry:
         if self.pitch <= 0:
             return 0.0
         if self.comp_pitch_mm > self.delta_mm + 0.1:
-            # Recover effective pressing depth b_press = b / kb consistent with X = pi * b_press / pitch
-            b_eff = self.b_mm / max(self.kb, 0.5)
+            # Compressed pitch p explicitly fixes net gap b = p - delta; use measured corrugation
+            # full height b_press (or b_mm fallback) without dividing by kb so kb cannot distort Phi/De.
+            b_eff = self.b_press if self.b_press > 0.0 else self.b_mm
         else:
             b_eff = self.b_press
         return math.pi * b_eff / self.pitch
+
+    @property
+    def b_source(self) -> str:
+        if self.comp_pitch_mm > self.delta_mm + 0.1:
+            return "comp_pitch (p - delta)"
+        return "b_press * kb"
+
+    @property
+    def phi_source(self) -> str:
+        if self.phi_override > 1.0:
+            return "A_plate_override / A_proj"
+        return "Martin_3pt(h, pitch)"
 
     @property
     def Phi(self) -> float:

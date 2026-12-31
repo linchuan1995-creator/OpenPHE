@@ -154,6 +154,15 @@ class StreamEditorWidget(QWidget):
         self.sp_dp_dist.setSpecialValueText("0.0 (无分液器)")
         form.addRow(self.lbl_dp_dist, self.sp_dp_dist)
 
+        # Inlet state measurement plane (R7-06)
+        self.lbl_inlet_loc = QLabel("进口测点位置:")
+        self.cmb_inlet_loc = QComboBox()
+        self.cmb_inlet_loc.addItem("接管入口 (nozzle · 含分液器前)", "nozzle")
+        self.cmb_inlet_loc.addItem("分液器后 (post_distributor)", "post_distributor")
+        self.cmb_inlet_loc.addItem("首段流道面 (first_cell_face)", "first_cell_face")
+        self.cmb_inlet_loc.setToolTip("指定进口温度 T_in 或干度 x_in 对应的压力基准面，其余断面按同一入口焓等焓回算")
+        form.addRow(self.lbl_inlet_loc, self.cmb_inlet_loc)
+
         # Compressor lubrication mode: Oil-free (default 0%) vs Oil-lubricated (0.5%~5.0%)
         self.lbl_oil_mode = QLabel("润滑油系统:")
         self.oil_row = QWidget()
@@ -195,6 +204,7 @@ class StreamEditorWidget(QWidget):
         for w in (self.sp_flow, self.sp_Tin, self.sp_xin, self.sp_Tliq, self.sp_Pin, self.sp_dp_dist, self.sp_oil_pct, self.sp_dp_allow, self.sp_rfoul):
             w.valueChanged.connect(self._on_value_changed)
         self.cmb_phase.currentIndexChanged.connect(self._on_value_changed)
+        self.cmb_inlet_loc.currentIndexChanged.connect(self._on_value_changed)
         self.losses.editingFinished.connect(self._on_value_changed)
         self.inventory.currentIndexChanged.connect(self._on_value_changed)
 
@@ -440,6 +450,7 @@ class StreamEditorWidget(QWidget):
             use_subcooled_liq_inlet=(mode == "txv_liq"),
             T_liq_before_txv_C=self.sp_Tliq.value(),
             dP_distributor_kPa=self.sp_dp_dist.value(),
+            inlet_state_location=str(self.cmb_inlet_loc.currentData() or "nozzle"),
             local_loss_k=local_loss_k,
             inventory_model=str(self.inventory.currentData() or "homogeneous"),
             oil_free=is_oil_free,
@@ -489,6 +500,7 @@ class StreamEditorWidget(QWidget):
             self.sp_Tliq.setValue(spec.T_liq_before_txv_C)
             self.sp_Pin.setValue(spec.P_in_kPa)
             self.sp_dp_dist.setValue(spec.dP_distributor_kPa)
+            self.cmb_inlet_loc.setCurrentIndex(max(0, self.cmb_inlet_loc.findData(getattr(spec, "inlet_state_location", "nozzle"))))
             self.losses.setText(",".join(map(str, spec.local_loss_k or [])))
             self.inventory.setCurrentIndex(max(0, self.inventory.findData(spec.inventory_model)))
             self.cmb_oil_mode.setCurrentIndex(0 if (spec.oil_free or spec.oil_conc_pct <= 0) else 1)
