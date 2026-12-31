@@ -23,6 +23,7 @@ from ..correlations.single_phase import eval_single_phase
 from ..correlations.two_phase import (
     eval_condensation,
     eval_evaporation,
+    longo_reference_note,
     eval_two_phase_dp_multiplier,
     oil_correction_factors,
 )
@@ -1974,6 +1975,15 @@ def solve_project(
         warnings.append(f"冷侧{regime_c.dryout_note}")
     zh_sum = _summarize_zones(True)
     zc_sum = _summarize_zones(False)
+    if op.duty_mode != "liquid_liquid" and (settings.evap_corr or "").strip() == "Longo2015":
+        for label, spec, zones, default_evap in (
+            ("热侧", op.hot, zh_sum, False), ("冷侧", op.cold, zc_sum, True)
+        ):
+            evaporating = spec.phase_mode == "evap" or (spec.phase_mode not in ("cond", "single_phase") and default_evap)
+            if evaporating and zones.two_phase_area_pct > 0:
+                note = longo_reference_note(spec.fluid_id)
+                if note:
+                    warnings.append(label + note)
     is_tp_case = (zh_sum.two_phase_area_pct > 0.0) or (zc_sum.two_phase_area_pct > 0.0)
     if op.duty_mode == "evaporator" and zc_sum.two_phase_area_pct <= 0.0:
         warnings.append("当前工况类型为「蒸发器」，但冷侧未进入两相沸腾区，请核对冷侧工质、蒸发压力或进口状态")

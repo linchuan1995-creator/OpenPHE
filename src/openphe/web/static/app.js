@@ -138,6 +138,7 @@ function projectToForm(proj) {
     $('p-beta').value = p.beta;
     $('p-delta').value = p.delta;
     $('p-Dport').value = p.D_port;
+    $('p-comp').value = p.comp_pitch_mm || '';
     $('p-kb').value = p.kb;
     $('p-wedge').value = p.w_edge;
     $('p-material').value = p.material;
@@ -270,6 +271,8 @@ function formToProject() {
   p.beta = parseFloat($('p-beta').value) || 45;
   p.delta = parseFloat($('p-delta').value) || 0.4;
   p.D_port = parseFloat($('p-Dport').value) || 40;
+  p.comp_pitch_mm = numOr($('p-comp').value, 0);
+  if (p.comp_pitch_mm < 0 || (p.comp_pitch_mm > 0 && p.comp_pitch_mm < p.delta + 0.2 - 1e-9)) throw new Error('压紧板节距应留空、填 0 或至少比板厚大 0.2 mm');
   p.kb = parseFloat($('p-kb').value) || 1.0;
   p.w_edge = parseFloat($('p-wedge').value) || 4.0;
   p.material = $('p-material').value;
@@ -304,7 +307,7 @@ function formToProject() {
   if (a.library_source_plate && prevPlate) {
     const geomKeys = [
       'name', 'L_p', 'W_p', 'L_eff_override', 'W_eff_override', 'b_press', 'pitch', 'beta',
-      'delta', 'D_port', 'kb', 'w_edge', 'material', 'asymmetric', 'b_press_cold', 'pitch_cold',
+      'delta', 'D_port', 'kb', 'comp_pitch_mm', 'w_edge', 'material', 'asymmetric', 'b_press_cold', 'pitch_cold',
       'beta_cold', 'kb_cold', 'thermal_mixing', 'beta_H', 'beta_L', 'frac_H', 'frac_M', 'frac_L',
     ];
     const plateChanged = a.exchanger_type !== prevType || geomKeys.some((k) => {
@@ -449,9 +452,10 @@ function renderDerivedGeometry(d) {
   if ($('p-Weff') && d.W_eff_mm) $('p-Weff').placeholder = `自动: ${d.W_eff_mm} mm`;
   $('derived-geo-box').innerHTML = `
     <div>净间隙 b: ${d.b_hot_mm}${d.b_cold_mm !== d.b_hot_mm ? '/' + d.b_cold_mm : ''} mm</div>
+    <div>净间隙来源 (热/冷): ${escapeHtml(d.b_hot_source)} / ${escapeHtml(d.b_cold_source)}</div>
     <div>有效流道: ${d.L_eff_mm}×${d.W_eff_mm} mm</div>
-    <div>当量直径 De: ${d.De_hot_mm} mm</div>
-    <div>扩展系数 Φ: ${d.Phi_hot}</div>
+    <div>当量直径 De (热/冷): ${d.De_hot_mm} / ${d.De_cold_mm} mm</div>
+    <div>扩展系数 Φ (热/冷): ${d.Phi_hot} / ${d.Phi_cold}</div>
     <div>单片面积: ${d.A_plate_m2} m²</div>
     <div>总换热面积: ${d.A_total_m2} m²</div>
     <div>流道 (热/冷): ${d.n_channels_hot}/${d.n_channels_cold}</div>

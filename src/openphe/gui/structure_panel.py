@@ -82,8 +82,9 @@ class StructurePanel(QWidget):
         self.chk_asym = QCheckBox("启用非对称通道（冷热侧独立几何）")
         self.chk_asym.setToolTip("启用后可分别为冷侧和热侧设置不同的波纹全深、节距、波纹角、间隙系数和角孔直径")
         self.chk_asym.setStyleSheet("color: #0f766e; font-weight: bold;")
-        self.lbl_bpress = QLabel("波纹全深 b_press (mm):")
+        self.lbl_bpress = QLabel("中面峰谷高 b_press (mm):")
         self.sp_bpress = _dspin(0.6, 10.0, 2, 0.1, 2.0)
+        self.sp_bpress.setToolTip("板片中面峰谷高 = 2 × 半振幅，不含板厚。无压紧节距时净间隙 b = b_press × kb。")
         self.lbl_pitch = QLabel("波纹节距 pitch (mm):")
         self.sp_pitch = _dspin(2.5, 40.0, 2, 0.5, 7.0)
         self.lbl_beta = QLabel("波纹角 β (°):")
@@ -167,6 +168,7 @@ class StructurePanel(QWidget):
         self.grp_asym = QGroupBox("冷侧独立通道几何（非对称模式）")
         af_c = QFormLayout(self.grp_asym)
         self.sp_bpress_c = _dspin(0.6, 10.0, 2, 0.1, 1.50)
+        self.sp_bpress_c.setToolTip(self.sp_bpress.toolTip() + " 冷侧单设全深或 kb 时不继承压紧节距。")
         self.sp_bpress_c.setMinimum(0.0)
         self.sp_bpress_c.setSpecialValueText("继承")
         self.sp_bpress_c.setValue(0.0)
@@ -177,7 +179,7 @@ class StructurePanel(QWidget):
         self.sp_kb_c.setSpecialValueText("继承")
         self.sp_kb_c.setValue(0.0)
         self.sp_Dport_c = _dspin(10.0, 500.0, 1, 2.0, 36.0)
-        af_c.addRow("冷侧波纹全深 b_c (mm):", self.sp_bpress_c)
+        af_c.addRow("冷侧峰谷高 b_press,c (mm):", self.sp_bpress_c)
         af_c.addRow("冷侧波纹节距 pitch_c (mm):", self.sp_pitch_c)
         af_c.addRow("冷侧波纹角 β_c (°):", self.sp_beta_c)
         af_c.addRow("冷侧间隙系数 kb_c:", self.sp_kb_c)
@@ -364,7 +366,7 @@ class StructurePanel(QWidget):
     def _sync_asym_visibility(self) -> None:
         asym = self.chk_asym.isChecked()
         self.grp_asym.setVisible(asym)
-        self.lbl_bpress.setText("热侧波纹全深 b_h (mm):" if asym else "波纹全深 b_press (mm):")
+        self.lbl_bpress.setText("热侧峰谷高 b_press,h (mm):" if asym else "中面峰谷高 b_press (mm):")
         self.lbl_pitch.setText("热侧波纹节距 pitch_h (mm):" if asym else "波纹节距 pitch (mm):")
         self.lbl_beta.setText("热侧波纹角 β_h (°):" if asym else "波纹角 β (°):")
         self.lbl_Dport.setText("热侧角孔直径 D_p,h (mm):" if asym else "角孔直径 D_port (mm):")
@@ -564,6 +566,9 @@ class StructurePanel(QWidget):
                 f"有效尺寸 {p.L_eff_mm:.1f}×{p.W_eff_mm:.1f} mm | 单片面积 {p.A_plate_m2:.4f} m²\n"
                 f"单流道截面积 {p.A_channel_m2 * 1e6:.1f} mm² | 导热系数 {p.k_wall:.1f} W/(m·K)"
             )
+        txt += f"\n净间隙来源：{ch_h.b_source}"
+        if p.asymmetric:
+            txt += f"（热） / {ch_c.b_source}（冷）"
         warns = p.validate()
         if warns:
             txt += "\n⚠ " + "；".join(warns[:2])

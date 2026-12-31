@@ -71,6 +71,13 @@ $env:OPENPHE_DISABLE_REFPROP="1"; $env:QT_QPA_PLATFORM="offscreen"
 .venv\Scripts\python.exe -m unittest discover -s tests -v
 ```
 
+### 板片几何与 Longo2015 参考值
+
+- `b_press` 为板片中面峰谷高，不含板厚，半振幅为其一半。图纸若标外包高度，请先核对测量基准。波纹节距 `pitch` 沿板面测量，压紧板节距 `comp_pitch_mm` 沿叠片方向测量。
+- 压紧板节距为零时，净间隙按峰谷高乘 kb 估算。输入有效压紧节距时，净间隙取节距减板厚，不再乘 kb。冷侧另设峰谷高或 kb 时，该侧采用乘积法。Web 表单和工程选型要求非零节距至少比板厚大 0.2 mm，以免低于模型可表示的间隙下限。
+- Longo2015 沸腾分项保留已有数值。使用旧版参考值、来源待核验的输入或 Cooper 回退时，检查结果告警和计算书。详见 [VDI 算例与来源核对](docs/VDI-review-zh.md)。
+- Web 回归可执行 `node tests/test_pitch_form.mjs` 和 `node tests/test_validation_view.mjs`。
+
 ### 参考数据对照与 CSV 导入
 
 在桌面端选择「文献与关联式库 → 参考数据对照」。内置参考库尚未完成逐点核实。误差只说明与所选数据的差异，不代表特定产品预测精度。导入的 CSV 始终按用户数据处理。无样本时 API 返回 null，CSV 和 Excel 留空，界面标示未验证；真实零误差仍显示 0%。

@@ -316,8 +316,8 @@ class PlateGeometry:
         errs: list[str] = []
         if self.L_p <= 0.0 or self.W_p <= 0.0 or self.delta <= 0.0:
             errs.append(f"严重几何错误：板长/板宽/板厚必须为正 (L_p={self.L_p}, W_p={self.W_p}, δ={self.delta})")
-        if self.comp_pitch_mm > 0.0 and self.comp_pitch_mm <= self.delta + 0.1:
-            errs.append(f"严重几何错误：压紧板间距 p_comp={self.comp_pitch_mm:.2f} mm 未大于板厚 δ={self.delta:.2f} mm")
+        if self._invalid_compressed_pitch():
+            errs.append("严重几何错误：压紧板节距应为 0 或至少比板厚大 0.2 mm，避免净间隙被限幅")
         sides = [("热侧", self.hot_channel), ("冷侧", self.cold_channel)] if self.asymmetric else [("", self.hot_channel)]
         for prefix, cg in sides:
             if cg.D_port <= 0.0:
@@ -332,10 +332,14 @@ class PlateGeometry:
                 errs.append(f"严重几何干涉：{prefix}垂直孔距+角孔直径 ({self.L_v_port + cg.D_port:.1f} mm) 超过板长 L_p ({self.L_p:.1f} mm)")
         return errs
 
+    def _invalid_compressed_pitch(self) -> bool:
+        p = self.comp_pitch_mm
+        return not math.isfinite(p) or (p != 0 and p < self.delta + 0.2 - 1e-9)
+
     def validate(self) -> list[str]:
         warns: list[str] = []
-        if self.comp_pitch_mm > 0 and self.comp_pitch_mm <= self.delta + 0.2:
-            warns.append(f"压紧板间距 p_comp={self.comp_pitch_mm:.2f} mm 未大于板厚 δ={self.delta:.2f} mm，无法形成有效流道")
+        if self._invalid_compressed_pitch():
+            warns.append("压紧板节距应为 0 或至少比板厚大 0.2 mm，当前净间隙可能已回退或限幅")
         sides = [("热侧", self.hot_channel), ("冷侧", self.cold_channel)] if self.asymmetric else [("", self.hot_channel)]
         for prefix, cg in sides:
             if cg.beta < 15.0 or cg.beta > 75.0:

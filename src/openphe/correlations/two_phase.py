@@ -98,7 +98,7 @@ def oil_correction_factors(
     return htc_mult, dp_mult
 
 
-# Gorenflo (1993) / VDI Heat Atlas Section H2 reference nucleate-boiling HTC h_0 (W/(m²·K))
+# Legacy Longo inputs, W/(m²·K). Only a subset matches VDI H2 Table 1.
 # at p*_0 = 0.1, q_0 = 20,000 W/m², Ra_0 = 0.4 µm — used by Longo et al. (2015) BPHE boiling model.
 _GORENFLO_H0_W_M2K: dict[str, float] = {
     "water": 5600.0,
@@ -133,6 +133,39 @@ _GORENFLO_H0_W_M2K: dict[str, float] = {
     "r454c": 4400.0,
     "r513a": 4300.0,
 }
+
+
+# VDI H2 Table 1, experimental columns, pp. 767–768. Never substitute
+# these pool-boiling values for a BPHE calibration automatically.
+_VDI_H2_EXP = {
+    "water": (5600, 5600),
+    "r134a": (4500, 4200),
+    "r32": (None, 5000),
+    "co2": (5100, 5500),
+    "r744": (5100, 5500),
+    "r1234yf": (None, 3000),
+}
+
+
+def _fluid_key(fluid_id: str) -> str:
+    return str(fluid_id or "").strip().lower().replace("(", "").replace(")", "")
+
+
+def longo_reference_note(fluid_id: str) -> str:
+    """Report the selected nucleate-boiling input independently of h_cb."""
+    key = _fluid_key(fluid_id)
+    h0 = _GORENFLO_H0_W_M2K.get(key)
+    prefix = f"Longo2015 {fluid_id}"
+    if h0 is None:
+        return f"{prefix} 未收录 h₀，核沸腾项使用 Cooper 回退估算"
+    old, updated = _VDI_H2_EXP.get(key, (None, None))
+    if h0 == updated:
+        return ""
+    prefix += f" 核沸腾参考 h₀={h0:g} W/(m²·K)"
+    if updated is None:
+        return f"{prefix}，来源未核验，选型前请用实测数据复核"
+    status = "匹配 1991/1993 实验列" if h0 == old else "来源待核验"
+    return f"{prefix}（{status}），VDI H2 表1 的 2009 实验列为 {updated} W/(m²·K)"
 
 
 def _equiv_mass_flux(G: float, x: float, sat: SaturationState) -> float:
@@ -200,10 +233,10 @@ def eval_evaporation(
         # Longo, Mancin, Righetti & Zilio (2015), Int. J. Heat Mass Transfer 91, 144-149
         h_cb = 0.122 * cg.Phi * (sat.k_l / De_m) * (Re_eq ** 0.8) * (sat.Pr_l ** (1.0 / 3.0))
         p_r = max(0.01, min(0.92, sat.P_kPa / max(sat.P_crit_kPa, 100.0)))
-        fid_key = str(fluid_id or "").strip().lower().replace("(", "").replace(")", "")
+        fid_key = _fluid_key(fluid_id)
         h0 = _GORENFLO_H0_W_M2K.get(fid_key)
         if h0 is not None:
-            # Exact Longo (2015) Gorenflo nucleate boiling form:
+            # Gorenflo-type nucleate term used by this implementation:
             # h_nb = 0.58 * Phi * h_0 * (Ra/Ra_0)^(2/15) * F(p*) * (q/q_0)^0.467
             # Stainless-steel BPHE typical arithmetic roughness Ra = 0.4 µm -> C_Ra = 1.0
             f_pr = 1.2 * (p_r ** 0.27) + (2.5 + 1.0 / max(1.0 - p_r, 0.05)) * p_r

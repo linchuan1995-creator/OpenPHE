@@ -81,6 +81,8 @@ def _derived_geometry(proj: PHEProject) -> dict[str, Any]:
     ch_h = p.hot_channel
     ch_c = p.cold_channel
     return {
+        "b_hot_source": ch_h.b_source,
+        "b_cold_source": ch_c.b_source,
         "b_hot_mm": round(ch_h.b_mm, 3),
         "b_cold_mm": round(ch_c.b_mm, 3),
         "De_hot_mm": round(ch_h.De_mm, 3),
