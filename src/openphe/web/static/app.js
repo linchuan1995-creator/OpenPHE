@@ -517,19 +517,12 @@ function renderResults(res) {
   drawResistanceChart($('chart-res'), res);
 
   // Summary Table
-  const va = res.validation_audit || {};
-  const zh = res.zones_hot || {};
+  const refs = res.reference_rows || [];
   const zc = res.zones_cold || {};
   const mh = res.mech_hydraulics || {};
-  const auditParts = [];
-  const auditText = (label, stat) => {
-    const values = stat.n ? `MAPE ${stat.mape}%, Bias ${stat.bias}%` : '未验证';
-    return `${label} ${stat.corr} (${values})`;
-  };
-  if (va.sp_hot) auditParts.push(auditText('热单相', va.sp_hot));
-  if ((zc.two_phase_area_pct ?? 0) > 1 && va.evap) auditParts.push(auditText('蒸发', va.evap));
-  if ((zh.two_phase_area_pct ?? 0) > 1 && va.cond) auditParts.push(auditText('冷凝', va.cond));
-  if (((zc.two_phase_area_pct ?? 0) > 1 || (zh.two_phase_area_pct ?? 0) > 1) && va.tp_dp) auditParts.push(auditText('两相ΔP', va.tp_dp));
+  const auditSide = side => refs.filter(r => r.side === side)
+    .map(r => `${r.label} ${r.corr} · ${r.summary}`).join(' / ') || '—';
+  const geoNotes = [...new Set(refs.flatMap(r => r.geometry_notes || []))];
 
   const rows = [
     ['介质与物性后端', `${res.hot_fluid_label} [${res.backend_hot}]`, `${res.cold_fluid_label} [${res.backend_cold}]`, 'NIST REFPROP / CoolProp'],
@@ -553,7 +546,8 @@ function renderResults(res) {
     ),
     ['壁面剪切 / 偏流 m²', `${(mh.wall_shear_hot_Pa ?? 0).toFixed(1)} Pa · m²=${res.maldist_m2_hot.toFixed(3)}`, `${(mh.wall_shear_cold_Pa ?? 0).toFixed(1)} Pa · m²=${res.maldist_m2_cold.toFixed(3)}`, `多流程 F_mp=${res.F_multipass.toFixed(3)} · 端板=${res.end_plate_factor.toFixed(3)}`],
     ['内部容积 / 充注量', `${res.vol_internal_hot_L.toFixed(2)} L / ${res.charge_hot_kg.toFixed(3)} kg`, `${res.vol_internal_cold_L.toFixed(2)} L / ${res.charge_cold_kg.toFixed(3)} kg`, `干重 ${res.weight_dry_kg.toFixed(1)} kg / 湿重 ${res.weight_wet_kg.toFixed(1)} kg`],
-    ['内置参考库（待核实）', auditParts.slice(0, 2).join(' ; ') || '-', auditParts.slice(2).join(' ; ') || '可前往「文献实验验证」查看 Parity 图', '仅作参考数据对照'],
+    ['同工质参考（待核实）', auditSide('hot'), auditSide('cold'),
+      ['按相态及指标分组，未匹配工况', ...geoNotes].join(' / ')],
   ];
 
   $('summary-tbody').innerHTML = rows.map(
@@ -838,9 +832,9 @@ function renderValidation() {
     $('val-detail-box').innerHTML = `
       <div><b>${s.display_name} (${s.category_cn})</b> · ${s.status_badge}</div>
       <div style="margin-top:4px"><b>适用范围：</b>${s.applicability_range}</div>
-      <div style="margin-top:3px"><b>实测工质：</b>${escapeHtml(s.validated_fluids || '—')}</div>
+      <div style="margin-top:3px"><b>参考工质：</b>${escapeHtml(s.validated_fluids || '—')}</div>
       <div style="margin-top:3px"><b>数据集来源：</b>${escapeHtml(s.dataset_sources || '—')}</div>
-      <div style="margin-top:3px"><b>文献说明：</b>${s.published_benchmark_note || '-'}</div>
+      <div style="margin-top:3px"><b>文献说明：</b>${escapeHtml(s.published_benchmark_note || '-')}</div>
     `;
   }
 }

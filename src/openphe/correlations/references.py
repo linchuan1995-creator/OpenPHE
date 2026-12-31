@@ -56,8 +56,15 @@ LITERATURE_CATALOG: tuple[dict[str, str], ...] = (
         "category": "两相蒸发沸腾",
         "name": "Longo, Mancin, Righetti & Zilio (2015) — 蒸发",
         "citation": "Longo, G. A., Mancin, S., Righetti, G., & Zilio, C. (2015). A new model for refrigerant boiling inside Brazed Plate Heat Exchangers (BPHEs). Int. J. Heat Mass Transfer, 91, 144-149 (DOI: 10.1016/j.ijheatmasstransfer.2015.07.078).",
-        "scope": "核态沸腾（VDI/Gorenflo 1993 原式 0.58·Φ·h₀·F(p*)·(q/q₀)^0.467 + 未知工质 Cooper 回退）与对流沸腾取包络，对 HFC/HFO/HC 低 GWP 制冷剂吻合度佳。",
+        "scope": "程序取核沸腾与对流沸腾两者较大值。系数 0.58 和指数 0.467 与日本冷冻空调学会报告所列公式相符，h₀ 需逐工质核验。缺少 h₀ 时采用 Cooper 回退。",
         "status": "已内置 (Longo2015)",
+    },
+    {
+        "category": "两相蒸发沸腾",
+        "name": "Longo 等 (2016) — R1234ze(E) 板换蒸发实验",
+        "citation": "Longo, Mancin, Righetti & Zilio (2016), International Journal of Refrigeration. DOI: 10.1016/j.ijrefrig.2016.04.002",
+        "scope": "论文报告 Longo 模型对所测沸腾换热系数的平均绝对百分比偏差为 7.2%。未收录逐点原始数据，不计入软件误差统计。",
+        "status": "仅文献，未复算",
     },
     {
         "category": "两相蒸发沸腾",

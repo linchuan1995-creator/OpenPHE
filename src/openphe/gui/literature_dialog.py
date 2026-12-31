@@ -41,7 +41,7 @@ class LiteratureDialog(QDialog):
 
     def __init__(self, parent: Optional[QWidget] = None, engine: Optional[PropertyEngine] = None) -> None:
         super().__init__(parent)
-        self.setWindowTitle("OpenPHE — 权威公开文献库与实验数据精度验证 (MAPE / Bias)")
+        self.setWindowTitle("OpenPHE — 文献库与参考数据对照 (MAPE / Bias)")
         self.resize(1160, 680)
         self._engine = engine or PropertyEngine("auto")
         self._filtered: list[dict[str, str]] = []
@@ -53,8 +53,8 @@ class LiteratureDialog(QDialog):
         root.setSpacing(8)
 
         hdr = QLabel(
-            "OpenPHE 全部计算引擎严格基于国际公开发表的工程传热文献与开源/标准物性库构建，不含任何商业软件私有数据。"
-            "您可在下方查看参考文献目录，或实时核验各关联式对照公开实验 (h, ΔP) 数据集的 MAPE、Bias 与适用范围。"
+            "本页列出文献与关联式的全库参考统计。内置数据尚未逐点核验。"
+            "项目结果仅对照同工质、同相态的参考点，不能据此承诺特定板型的预测精度。"
         )
         hdr.setWordWrap(True)
         hdr.setStyleSheet("color: #334155; background: #e2f1ef; padding: 8px 10px; border-radius: 6px;")
@@ -257,7 +257,7 @@ class LiteratureDialog(QDialog):
         ax.plot([lo, hi], [lo * 0.80, hi * 0.80], color="#0f766e", linestyle="--", linewidth=0.9)
         ax.plot([lo, hi], [lo * 1.30, hi * 1.30], color="#f59e0b", linestyle=":", linewidth=0.9, label="±30% 误差带")
         ax.plot([lo, hi], [lo * 0.70, hi * 0.70], color="#f59e0b", linestyle=":", linewidth=0.9)
-        ax.scatter(xs, ys, color="#dc2626", s=34, alpha=0.85, zorder=5, label=f"N={st.n_points} 实测点")
+        ax.scatter(xs, ys, color="#dc2626", s=34, alpha=0.85, zorder=5, label=f"N={st.n_points} 参考点")
         ax.set_xlim(lo, hi)
         ax.set_ylim(lo, hi)
         unit = pts[0].metric

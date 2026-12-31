@@ -19,7 +19,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from ..correlations.validation import get_correlation_stats
+from ..correlations.validation import get_correlation_stats, project_reference_rows
 from ..models.project import PHEProject
 from ..properties.catalog import friendly_fluid_label
 from ..solver.segmented import SimulationResult
@@ -225,28 +225,18 @@ class ResultsPanel(QWidget):
             dry_summary = rgh.dryout_note
         else:
             dry_summary = "单相工况"
-        # Active correlations experimental validation audit (MAPE / Bias / Applicability Range)
-        sv = project.solver
-        st_sp_h = get_correlation_stats(sv.sp_corr_hot, "single_phase_htc")
-        st_sp_c = get_correlation_stats(sv.sp_corr_cold, "single_phase_htc")
-        val_h_txt = st_sp_h.compact_summary
-        val_c_txt = st_sp_c.compact_summary
-        val_notes: list[str] = []
-        if res.zones_cold.two_phase_area_pct > 0 or op.duty_mode in ("evaporator", "economizer"):
-            st_ev = get_correlation_stats(sv.evap_corr, "evaporation")
-            val_notes.append("蒸发 " + st_ev.compact_summary)
-        if res.zones_hot.two_phase_area_pct > 0 or op.duty_mode in ("condenser", "economizer"):
-            st_cd = get_correlation_stats(sv.cond_corr, "condensation")
-            val_notes.append("冷凝 " + st_cd.compact_summary)
-        if res.is_two_phase_case:
-            st_dp = get_correlation_stats(sv.tp_dp_corr, "two_phase_dp")
-            val_notes.append("两相ΔP " + st_dp.compact_summary)
-        val_note_txt = " | ".join(val_notes) if val_notes else f"适用范围: {st_sp_h.applicability_range}"
+        refs = project_reference_rows(project, res, lookup=get_correlation_stats)
+
+        def side_notes(side):
+            return " / ".join(f"{r['label']} {r['corr']} {r['summary']}" for r in refs if r["side"] == side) or "—"
+
+        geo_notes = sorted({note for r in refs for note in r["geometry_notes"]})
+        val_note_txt = " | ".join(["同工质及相态，未匹配工况，数据待核实", *geo_notes])
 
         rows = [
             ("介质", friendly_fluid_label(op.hot.fluid_id), friendly_fluid_label(op.cold.fluid_id), "-"),
             ("物性来源引擎", res.backend_hot, res.backend_cold, "NIST REFPROP / CoolProp"),
-            ("关联式参考数据对照 (MAPE/Bias)", val_h_txt, val_c_txt, val_note_txt),
+            ("关联式参考数据对照 (MAPE/Bias)", side_notes("hot"), side_notes("cold"), val_note_txt),
             ("压缩机润滑 / 油膜", oil_h, oil_c, "无油系统=0%无油衰减"),
             ("质量流量", f"{res.m_dot_hot_kgs:.4f} kg/s ({res.m_dot_hot_kgs*3600:.1f} kg/h)", f"{res.m_dot_cold_kgs:.4f} kg/s ({res.m_dot_cold_kgs*3600:.1f} kg/h)", "进口换算"),
             ("体积流量", f"{res.vol_hot_m3h:.3f} m³/h ({res.vol_hot_Lmin:.1f} L/min)", f"{res.vol_cold_m3h:.3f} m³/h ({res.vol_cold_Lmin:.1f} L/min)", f"ρ={res.rho_hot_in:.1f}/{res.rho_cold_in:.1f} kg/m³"),

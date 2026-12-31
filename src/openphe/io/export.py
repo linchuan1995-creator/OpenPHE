@@ -9,7 +9,7 @@ from pathlib import Path
 from openpyxl import Workbook
 from openpyxl.styles import Alignment, Font, PatternFill
 
-from ..correlations.validation import get_cached_validation_map, get_correlation_stats
+from ..correlations.validation import get_cached_validation_map, get_correlation_stats, project_reference_rows, reference_engine
 from ..models.project import PHEProject
 from ..properties.catalog import friendly_fluid_label
 from ..solver.segmented import SimulationResult
@@ -78,11 +78,7 @@ def export_result_excel(project: PHEProject, result: SimulationResult, filepath:
     oil_h_txt = "无油系统 (0%)" if op.hot.oil_free or op.hot.oil_conc_pct <= 0 else f"含油 {op.hot.oil_conc_pct:.1f}%"
     oil_c_txt = "无油系统 (0%)" if op.cold.oil_free or op.cold.oil_conc_pct <= 0 else f"含油 {op.cold.oil_conc_pct:.1f}%"
 
-    def _fmt_val(corr_id: str, cat: str) -> str:
-        st_v = get_correlation_stats(corr_id, cat)
-        if st_v.n_points <= 0:
-            return f"{corr_id} (自定义/未对照实验验证)"
-        return f"{st_v.status_badge} N={st_v.n_points}, MAPE={st_v.mape_pct:.1f}%, Bias={st_v.bias_pct:+.1f}%, ±30%={st_v.within_30_pct:.0f}%"
+    refs = project_reference_rows(project, result, lookup=get_correlation_stats)
 
     rows: list[tuple[str, ...]] = [
         ("一、结构与几何参数",),
@@ -152,8 +148,9 @@ def export_result_excel(project: PHEProject, result: SimulationResult, filepath:
         ("",),
         ("四、采用文献关联式、物性引擎与工程校核审计信息",),
         ("单相关联式 (热/冷)", f"{sv.sp_corr_hot} / {sv.sp_corr_cold}", "蒸发 / 冷凝关联式", f"{sv.evap_corr} / {sv.cond_corr}", f"两相压降: {sv.tp_dp_corr}"),
-        ("单相传热实验验证 (热/冷)", _fmt_val(sv.sp_corr_hot, "single_phase_htc"), "单相摩擦实验验证 (热/冷)", _fmt_val(sv.sp_corr_hot, "single_phase_dp"), f"适用范围: {get_correlation_stats(sv.sp_corr_hot, 'single_phase_htc').applicability_range}"),
-        ("两相传热实验验证 (蒸/冷)", f"蒸: {_fmt_val(sv.evap_corr, 'evaporation')} | 冷: {_fmt_val(sv.cond_corr, 'condensation')}", "两相压降实验验证", _fmt_val(sv.tp_dp_corr, "two_phase_dp"), f"适用: {get_correlation_stats(sv.evap_corr, 'evaporation').applicability_range}"),
+        ("同工质参考（待核实）", "按相态及指标分组", "未匹配工况", "全库统计见表三", "不可作为精度承诺"),
+        *[("热侧" if r["side"] == "hot" else "冷侧", r["fluid"], r["label"], r["corr"], r["summary"]) for r in refs],
+        *[("参考几何待核实", note, "", "", "") for note in sorted({n for r in refs for n in r["geometry_notes"]})],
         (
             "物性模式 / 实际后端",
             f"{sv.property_backend} ({result.backend_hot} + {result.backend_cold})",
@@ -182,6 +179,10 @@ def export_result_excel(project: PHEProject, result: SimulationResult, filepath:
             for c_idx, val in enumerate(row, start=1):
                 cell = ws.cell(row=r_idx, column=c_idx, value=val)
                 cell.font = hdr_font if row[0] == "参数项目" else body_font
+        if len(row) == 5 and row[0] in ("热侧", "冷侧", "参考几何待核实"):
+            ws.row_dimensions[r_idx].height = 58
+            for cell in ws[r_idx]:
+                cell.alignment = Alignment(wrap_text=True, vertical="center")
         r_idx += 1
 
     for col_letter, width in (("A", 26), ("B", 24), ("C", 24), ("D", 18), ("E", 34)):
@@ -215,14 +216,14 @@ def export_result_excel(project: PHEProject, result: SimulationResult, filepath:
     # Sheet 3: Open-Literature Experimental Validation Benchmark (MAPE / Bias / Scope)
     ws3 = wb.create_sheet("实验验证基准 (MAPE_Bias)")
     ws3.append([
-        "验证维度", "关联式 ID", "关联式名称", "验证状态", "实测样本数 N",
+        "验证维度", "关联式 ID", "关联式名称", "验证状态", "全库参考点 N",
         "MAPE (%)", "Bias (%)", "±20% 命中率 (%)", "±30% 命中率 (%)",
-        "适用范围", "验证工质", "实验数据源", "原文献全库说明",
+        "适用范围", "参考工质", "参考数据源", "原文献全库说明",
     ])
     for c in ws3[1]:
         c.font = hdr_font
         c.fill = sec_fill
-    for st_v in get_cached_validation_map().values():
+    for st_v in get_cached_validation_map(reference_engine(sv.property_backend)).values():
         ws3.append([
             st_v.category_cn, st_v.corr_id, st_v.display_name, st_v.status_badge, st_v.n_points,
             *st_v.rounded_metrics(),
@@ -383,6 +384,17 @@ def export_result_summary_csv(project: PHEProject, result: SimulationResult, fil
         ("cold_hydraulics", "local_loss_k", k_cold_json, "json"),
         ("cold_hydraulics", "local_losses_kPa", dp_loc_cold_json, "json"),
     ]
+
+    for ref in project_reference_rows(project, result, lookup=get_correlation_stats):
+        section = f"reference_{ref['side']}_{ref['category']}"
+        for key in ("fluid", "regime", "corr", "status_badge", "n", "mape", "bias", "quality_range", "geometry_notes"):
+            value = ref[key]
+            if key == "quality_range" and value is not None:
+                value = json.dumps(value)
+            if key == "geometry_notes":
+                value = " | ".join(value)
+            summary_rows.append((section, key, "" if value is None else str(value),
+                                 "%" if key in ("mape", "bias") else ""))
 
     with out.open("w", newline="", encoding="utf-8-sig") as f:
         w = csv.writer(f)

@@ -32,6 +32,7 @@ from ..correlations.references import LITERATURE_CATALOG
 from ..correlations.validation import (
     export_validation_report_csv,
     get_correlation_stats,
+    project_reference_rows,
     run_experimental_validation,
 )
 from ..io.export import export_result_csv, export_result_excel, export_result_summary_csv
@@ -120,24 +121,22 @@ def _serialize_result(proj: PHEProject, res: SimulationResult, engine: PropertyE
     d["cold_fluid_label"] = friendly_fluid_label(proj.operating.cold.fluid_id)
     d["derived_geometry"] = _derived_geometry(proj)
 
+    rows = project_reference_rows(proj, res, lookup=get_correlation_stats, engine=engine)
+    d["reference_rows"] = rows
+    # Keep legacy fields, but never pool different sides into a single statistic.
+    def single(category, corr, side=None):
+        matches = [r for r in rows if r["category"] == category and (not side or r["side"] == side)]
+        if len(matches) == 1:
+            return matches[0]
+        return dict(corr=corr, n=0, mape=None, bias=None, status_badge="按侧查看或未使用", range="")
+
     sv = proj.solver
-    st_sp_h = get_correlation_stats(sv.sp_corr_hot, "single_phase_htc", engine=engine)
-    st_sp_c = get_correlation_stats(sv.sp_corr_cold, "single_phase_htc", engine=engine)
-    st_ev = get_correlation_stats(sv.evap_corr, "evaporation", engine=engine)
-    st_cd = get_correlation_stats(sv.cond_corr, "condensation", engine=engine)
-    st_dp = get_correlation_stats(sv.tp_dp_corr, "two_phase_dp", engine=engine)
-
-    def audit_entry(stat):
-        mape, bias, _, _ = stat.rounded_metrics()
-        return {"corr": stat.corr_id, "n": stat.n_points, "mape": mape, "bias": bias,
-                "range": stat.applicability_range, "status_badge": stat.status_badge}
-
     d["validation_audit"] = {
-        "sp_hot": audit_entry(st_sp_h),
-        "sp_cold": audit_entry(st_sp_c),
-        "evap": audit_entry(st_ev),
-        "cond": audit_entry(st_cd),
-        "tp_dp": audit_entry(st_dp),
+        "sp_hot": single("single_phase_htc", sv.sp_corr_hot, "hot"),
+        "sp_cold": single("single_phase_htc", sv.sp_corr_cold, "cold"),
+        "evap": single("evaporation", sv.evap_corr),
+        "cond": single("condensation", sv.cond_corr),
+        "tp_dp": single("two_phase_dp", sv.tp_dp_corr),
     }
     return _sanitize_json(d)
 
@@ -774,6 +773,7 @@ def create_app() -> FastAPI:
                     "points": [
                         {
                             "id": p.point_id,
+                            "dataset_id": p.dataset_id, "regime": p.regime, "geometry_note": p.geometry_note,
                             "fluid": p.fluid.replace("INCOMP::", ""),
                             "metric": p.metric,
                             "exp": round(p.exp_val, 4),

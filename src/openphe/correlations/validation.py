@@ -1,7 +1,7 @@
 """Open-literature experimental (h, dP) benchmark validation engine for OpenPHE.
 
 Evaluates every built-in single-phase, evaporation, condensation, and two-phase
-pressure-drop correlation against curated published experimental datasets
+pressure-drop correlation against reference datasets with unverified point-level provenance
 (Muley & Manglik 1999, Focke et al. 1985, Dović et al. 2009, Longo et al. 2007-2015,
 Han-Lee-Kim 2003, Yan & Lin 1999, Yan-Lio-Lin 1999) and computes auditable:
   - Sample size N
@@ -17,6 +17,7 @@ importing external user CSV experimental datasets for parity verification.
 from __future__ import annotations
 
 from contextlib import contextmanager
+from functools import lru_cache
 import csv
 import io
 import json
@@ -50,6 +51,9 @@ class BenchmarkPointResult:
     exp_val: float
     pred_val: float
     err_pct: float              # signed: (pred - exp) / exp * 100
+    citation: str = ""
+    geometry_note: str = ""
+    quality: float | None = None
 
 
 @dataclass
@@ -133,7 +137,7 @@ CORRELATION_METADATA: dict[str, dict[str, str]] = {
     "Longo2015": {
         "name": "Longo, Mancin, Righetti & Zilio (2015)",
         "range": "β=45°~70° BPHE, G=10~50, q=4~30 kW/m²",
-        "published": "Padova BPHE 实验库原文献 MAPE≈10~16%",
+        "published": "R1234ze(E) 论文偏差 7.2%（2016，DOI 10.1016/j.ijrefrig.2016.04.002），非本程序验证结果",
     },
     "HanLeeKim2003": {
         "name": "Han, Lee & Kim (2003) 蒸发",
@@ -366,6 +370,7 @@ def _aggregate(
             source_kind=source_kind,
             status_badge="无样本/未验证",
         )
+    notes = sorted({p.geometry_note for p in pts if p.geometry_note})
     mape = sum(abs(p.err_pct) for p in pts) / n
     bias = sum(p.err_pct for p in pts) / n
     w20 = 100.0 * sum(1 for p in pts if abs(p.err_pct) <= 20.0) / n
@@ -383,7 +388,7 @@ def _aggregate(
         applicability_range=meta["range"],
         validated_fluids=", ".join(sorted(fluids)),
         dataset_sources="; ".join(sorted(sources)),
-        published_benchmark_note=meta["published"],
+        published_benchmark_note=" | ".join([*notes, meta["published"]]),
         source_kind=source_kind,
         status_badge={"builtin": "内置参考/待核实", "user": "用户数据/未核实",
                       "synthetic": "合成数据/仅测试"}.get(source_kind, "来源未知/未验证"),
@@ -429,6 +434,9 @@ def run_experimental_validation(
         if not all(math.isfinite(x) for x in (pr.exp_val, pr.pred_val, pr.err_pct)):
             raise ValueError(f"样本 {pr.point_id} 的 {corr_id} 对照结果非有限，请检查量纲与适用范围")
         key = (corr_id, cat)
+        pr.citation = citation
+        pr.geometry_note = geometry_note
+        pr.quality = None if regime == "single_phase" else float(pt["x"])
         buckets.setdefault(key, []).append(pr)
         fluids_map.setdefault(key, set()).add(pr.fluid.replace("INCOMP::", ""))
         sources_map.setdefault(key, set()).add(citation)
@@ -448,6 +456,10 @@ def run_experimental_validation(
                 kb=float(pt.get("kb", 1.0)),
                 L_eff_override=float(pt.get("L_eff_mm", 350.0)),
             )
+            geometry_note = ""
+            reported_phi = ds.get("reported_phi")
+            if reported_phi is not None and not math.isclose(pl.Phi, reported_phi, abs_tol=0.005):
+                geometry_note = f"{ds_id} 库注 Φ={reported_phi:g}，计算 Φ={pl.Phi:.6f}，几何待核实"
             De_m = pl.De_mm * 1e-3
             L_eff_m = pl.L_eff_mm * 1e-3
             fluid = str(pt["fluid"])
@@ -455,6 +467,8 @@ def run_experimental_validation(
             if regime == "single_phase":
                 with _sample_context(pt):
                     st = eng.state_TP(fluid, float(pt["T_C"]), float(pt.get("P_kPa", 300.0)))
+                    if not st.valid_domain:
+                        raise ValueError(f"物性域外样本不能计入误差统计：{st.domain_note}")
                 Re_t = float(pt["Re"])
                 G = Re_t * st.mu / max(De_m, 1e-6)
                 nu_exp = float(pt.get("Nu_exp", 0.0))
@@ -584,6 +598,61 @@ def get_correlation_stats(
         published_benchmark_note=meta["published"],
         status_badge="无样本/未验证",
     )
+
+
+def _fluid_key(name: str) -> str:
+    # Preserve composition, concentration and stereoisomers. Only fold spelling aliases.
+    key = name.strip().casefold().removeprefix("incomp::")
+    return {"r1234ze(e)": "r1234zee", "co2": "r744", "ammonia": "r717"}.get(key, key)
+
+
+@lru_cache(maxsize=3)
+def reference_engine(mode: str) -> PropertyEngine:
+    """Match the project backend preference without accepting DLL paths from project files."""
+    return PropertyEngine(mode if mode in ("coolprop", "refprop") else "auto")
+
+
+def project_reference_rows(project, result, *, lookup, engine=None):
+    """Match only the project fluid and regime. No claim of matching geometry or operating range."""
+    sv, op = project.solver, project.operating
+    if engine is None:
+        engine = reference_engine(sv.property_backend)
+    rows = []
+    for side, stream, zones, sp in (
+        ("hot", op.hot, result.zones_hot, sv.sp_corr_hot),
+        ("cold", op.cold, result.zones_cold, sv.sp_corr_cold),
+    ):
+        tp = zones.two_phase_area_pct
+        forced = op.duty_mode == "liquid_liquid" or stream.phase_mode == "single_phase"
+        metrics = []
+        if forced or tp < 100:
+            metrics.extend([(sp, "single_phase_htc", "single_phase", "单相传热"),
+                            (sp, "single_phase_dp", "single_phase", "单相摩擦")])
+        if not forced and tp > 0:
+            evap = stream.phase_mode == "evap" or (stream.phase_mode != "cond" and side == "cold")
+            regime = "evaporation" if evap else "condensation"
+            label = "蒸发" if evap else "冷凝"
+            metrics.extend([(sv.evap_corr if evap else sv.cond_corr, regime, regime, label + "传热"),
+                            (sv.tp_dp_corr, "two_phase_dp", regime, label + "摩擦")])
+        for corr, category, regime, label in metrics:
+            pool = lookup(corr, category, engine=engine)
+            points = [p for p in pool.point_results if p.regime == regime
+                      and _fluid_key(p.fluid) == _fluid_key(stream.fluid_id)]
+            stat = _aggregate(corr, category, label, points, {stream.fluid_id},
+                              {p.citation for p in points}, pool.source_kind)
+            mape, bias, _, _ = stat.rounded_metrics()
+            summary = (f"N={len(points)}, MAPE={mape}%, Bias={bias}%" if points
+                       else "N=0，无同工质同相态样本")
+            qualities = [p.quality for p in points if p.quality is not None]
+            bounds = [min(qualities), max(qualities)] if qualities else None
+            if bounds:
+                summary += f"，样本 x={bounds[0]:g}–{bounds[1]:g}"
+            rows.append(dict(quality_range=bounds, side=side, fluid=stream.fluid_id, category=category, regime=regime,
+                             label=label, corr=corr, n=len(points), mape=mape, bias=bias,
+                             status_badge=stat.status_badge, summary=summary,
+                             geometry_notes=sorted({p.geometry_note for p in points if p.geometry_note}),
+                             eligible_for_accuracy_claim=False, range=stat.applicability_range))
+    return rows
 
 
 def export_validation_report_csv(stats: list[CorrelationValidationStats], filepath: str | Path) -> Path:
