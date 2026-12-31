@@ -26,6 +26,7 @@ from ..correlations.two_phase import (
     eval_evaporation,
     longo_reference_note,
     eval_two_phase_dp_multiplier,
+    two_phase_dp_for_regime,
     oil_correction_factors,
 )
 from ..models.assembly import BRAZE_MAX_TEMP_C, GASKET_MAX_TEMP_C
@@ -398,7 +399,7 @@ def _local_htc_and_dp(
             else:
                 dT_film = abs(state.T_C - T_wall_est) if T_wall_est is not None else 5.0
                 h_val = eval_condensation(settings.cond_corr, plate, sat, G, state.quality, settings, side=side, dT_film_K=dT_film)
-            phi_lo2, f_lo = eval_two_phase_dp_multiplier(settings.tp_dp_corr, plate, sat, G, state.quality, settings, side=side)
+            phi_lo2, f_lo = eval_two_phase_dp_multiplier(two_phase_dp_for_regime(settings.tp_dp_corr, is_evap), plate, sat, G, state.quality, settings, side=side)
             # Apply compressor oil correction (exact 1.0, 1.0 for oil-free compressors!)
             oil_h, oil_dp = oil_correction_factors(spec.oil_free, spec.oil_conc_pct, is_evap=is_evap, x=state.quality)
             h_val *= oil_h
@@ -2148,11 +2149,45 @@ def _solve_project_fixed(
         except Exception:
             st_c_first_cell_in = st_c_in
 
-    if settings.tp_dp_corr == "Amalfi2016DP" and is_tp_case:
-        warnings.append(
-            "两相压降分支提示：当前手动选用 Amalfi2016DP（已按原文 Fanning→Darcy f_D=4f_F 换算），"
-            "该分支在内置开放基准库上尚存在系统偏差、有待独立台架复核，工程选型请以 Friedel1979 / MSH1986 对照复核"
-        )
+    if two_phase_dp_for_regime(settings.tp_dp_corr, True) == "Amalfi2016DP" and is_tp_case:
+        for side, label, spec, zones in (
+            ("hot", "热侧", op.hot, zh_sum), ("cold", "冷侧", op.cold, zc_sum)
+        ):
+            if spec.phase_mode == "single_phase" or zones.two_phase_area_pct <= 0:
+                continue
+            evap = spec.phase_mode == "evap" or (spec.phase_mode != "cond" and side == "cold")
+            if evap:
+                warnings.append(label + " Amalfi2016DP：原式仅流动沸腾（f_D=4f_F），"
+                                "内置未溯源数据偏差较大，工程选型请以 Friedel1979 / MSH1986 对照复核")
+            else:
+                warnings.append(label + "冷凝超出 Amalfi2016DP 原式适用范围；实际摩擦压降采用 MSH1986，"
+                                "请以实测复核")
+    # These are range/implementation notes, not claims of experimentally verified accuracy.
+    for side, label, corr, cg in (
+        ("hot", "热侧", settings.sp_corr_hot, plate.hot_channel),
+        ("cold", "冷侧", settings.sp_corr_cold, plate.cold_channel),
+    ):
+        if corr == "Dovic2009":
+            angles = [cg.beta] if not plate.thermal_mixing else [
+                plate._normalize_beta_flow(plate.beta_H), plate._normalize_beta_flow(plate.beta_L)]
+            if not (.26 <= cg.b_mm/cg.pitch <= .40 and all(15 <= a <= 67 for a in angles)):
+                warnings.append(label + " Dovic2009：几何超出原文对照实验范围 "
+                                "(β=15°–67°, b/λ=0.26–0.40)，外推结果须复核")
+            res = [getattr(cell, "Re_" + side) for cell in segs
+                   if getattr(cell, "phase_" + side) != "two_phase"]
+            if any(re < 2 or re > 10000 for re in res):
+                warnings.append(label + " Dovic2009：单相分段 Re 超出原文对照范围 2–10000，须复核")
+        if corr in ("Kumar1984", "ChisholmWanniarachchi1992"):
+            warnings.append(label + f" {corr}：当前实现尚未逐式核验原论文，仅供工程对照")
+    if settings.evap_corr in ("Longo2015", "Huang2012") and is_tp_case:
+        for side, label, spec, zones in (("hot", "热侧", op.hot, zh_sum),
+                                         ("cold", "冷侧", op.cold, zc_sum)):
+            if zones.two_phase_area_pct > 0 and (spec.phase_mode == "evap" or
+                 (spec.phase_mode not in ("cond", "single_phase") and side == "cold")):
+                if settings.evap_corr == "Longo2015":
+                    warnings.append(label + " Longo2015：原论文面积基准及核沸腾参考参数仍需独立核验")
+                else:
+                    warnings.append(label + " Huang2012：原文为过量供液核态沸腾；干式蒸发/高干度结果须复核")
 
     dp_limits_ok = (dp_hot.hydraulic_kPa <= op.hot.dP_allow_kPa) and (dp_cold.hydraulic_kPa <= op.cold.dP_allow_kPa)
 

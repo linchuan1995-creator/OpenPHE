@@ -14,7 +14,7 @@ LITERATURE_CATALOG: tuple[dict[str, str], ...] = (
         "category": "单相传热与压降",
         "name": "Dović, Palm & Švaić (2009)",
         "citation": "Dović, D., Palm, B., & Švaić, S. (2009). Generalized correlations for predicting heat transfer and pressure drop in plate heat exchanger channels of arbitrary geometry. Int. J. Heat Mass Transfer, 52(19-20), 4553-4563.",
-        "scope": "基于正弦单元流道高宽比 b/Λ 与波纹角 β 的广义关联式，覆盖 Re=10~10⁴ 任意几何板型。",
+        "scope": "基于正弦单元流道高宽比 b/Λ 与波纹角 β 的广义关联式，原文对照 Re=2~10⁴、β=15°~67°、b/λ=0.26~0.40；域外须复核。",
         "status": "已内置 (Dovic2009)",
     },
     {
@@ -68,8 +68,8 @@ LITERATURE_CATALOG: tuple[dict[str, str], ...] = (
     },
     {
         "category": "两相蒸发沸腾",
-        "name": "Huang, Sheen & Wang (2012)",
-        "citation": "Huang, J., Sheen, J. H., & Wang, C. C. (2012). Heat transfer and pressure drop of R134a and R507A in brazed plate heat exchangers. Int. J. Heat Mass Transfer, 55, 5819-5830.",
+        "name": "Huang, Sheer & Bailey-McEwan (2012)",
+        "citation": "Huang, J., Sheer, T. J., & Bailey-McEwan, M. (2012). Int. J. Refrigeration 35, 325-335. DOI: 10.1016/j.ijrefrig.2011.11.002.",
         "scope": "针对 R134a / R507A 等制冷剂钎焊板换蒸发器的核态沸腾主导关联式。",
         "status": "已内置 (Huang2012)",
     },
@@ -77,7 +77,7 @@ LITERATURE_CATALOG: tuple[dict[str, str], ...] = (
         "category": "两相冷凝",
         "name": "Longo, Righetti & Zilio (2015) — 冷凝",
         "citation": "Longo, G. A., Righetti, G., & Zilio, C. (2015). A new computational procedure for refrigerant condensation inside herringbone-type Brazed Plate Heat Exchangers. Int. J. Heat Mass Transfer, 82, 530-536 (DOI: 10.1016/j.ijheatmasstransfer.2014.11.032).",
-        "scope": "按当量雷诺数 Re_eq=1600 清晰区分重力主导膜状冷凝与蒸汽剪切强制对流冷凝。",
+        "scope": "按 Re_eq=1600 区分重力/剪切冷凝；原式投影面积 HTC 已换算为程序展开面积 HTC。",
         "status": "已内置 (LongoCond2015)",
     },
     {
@@ -89,16 +89,16 @@ LITERATURE_CATALOG: tuple[dict[str, str], ...] = (
     },
     {
         "category": "两相冷凝",
-        "name": "Shah (1979/2016 修正) & Yan, Lio & Lin (1999)",
-        "citation": "Shah, M. M. (1979) Int. J. Heat Mass Transfer 22, 547-556 / (2016) ASHRAE Trans.; Yan, Y. Y., Lio, H. C., & Lin, T. F. (1999) Int. J. Heat Mass Transfer 42, 993-1006.",
-        "scope": "Shah 膜状冷凝倍增法（基于板换液相 h_lo）与 Yan-Lio-Lin 板换冷凝对比模型。",
+        "name": "Shah (1979 板换适配) & Yan, Lio & Lin (1999)",
+        "citation": "Shah, M. M. (1979) Int. J. Heat Mass Transfer 22, 547-556; Yan, Y. Y., Lio, H. C., & Lin, T. F. (1999) Int. J. Heat Mass Transfer 42, 993-1006.",
+        "scope": "Shah 1979 圆管倍增法（基于板换液相 h_lo 的工程适配，非2016原式）与 Yan-Lio-Lin 板换冷凝对比模型。",
         "status": "已内置 (Shah2016 / YanLioLin1999)",
     },
     {
         "category": "两相压降",
         "name": "Amalfi (2016 Part 2) / Müller-Steinhagen & Heck (1986) / Friedel / LM",
         "citation": "Amalfi, R. L. et al. (2016) Int. J. Refrigeration 61, 185-203 (1,513 PHE points); Müller-Steinhagen & Heck (1986) Chem. Eng. Process. 20, 297-308; Friedel (1979); Chisholm (1967) C=8.",
-        "scope": "含板换专用 Amalfi 两相摩擦关联式（完整含 We_m、Bd^0.255、β*、ρ* 及 f_D=2·f_tp）、宽干度平滑 MSH (1986) 模型及 Friedel / LM 倍增模型。",
+        "scope": "含板换专用 Amalfi 两相摩擦关联式（完整含 We_m、Bd^0.255、β*、ρ* 及 f_D=4·f_F，仅沸腾）、宽干度平滑 MSH (1986) 模型及 Friedel / LM 倍增模型。",
         "status": "已内置 (Amalfi2016DP / MSH1986 / Friedel / LM)",
     },
     {

@@ -5,11 +5,11 @@ Implemented purely from open heat-transfer literature:
   * Amalfi, Vakili-Farahani & Thome (2016) — Int. J. Refrigeration 61, 166-203
   * Han, Lee & Kim (2003) — Appl. Therm. Eng. 23, 1209-1225
   * Longo, Mancin, Righetti & Zilio (2015) — Int. J. Heat Mass Transfer 91, 144-149
-  * Huang, Sheen & Wang (2012) — Int. J. Heat Mass Transfer 55, 5819-5830
+  * Huang, Sheer & Bailey-McEwan (2012) — Int. J. Refrigeration 35, 325-335
 - Condensation:
   * Longo, Righetti & Zilio (2015) — Int. J. Heat Mass Transfer 82, 530-536
-  * Han, Lee & Kim (2003) — Int. J. Refrigeration 26, 738-746
-  * Shah (1979 / 2016) adapted for chevron plate channels
+  * Han, Lee & Kim (2003) — J. Korean Phys. Soc. 43, 66-73
+  * Shah (1979) adapted for chevron plate channels
   * Yan, Lio & Lin (1999) — Int. J. Heat Mass Transfer 42, 993-1006
 - Two-phase frictional pressure drop:
   * Amalfi, Vakili-Farahani & Thome (2016, Part 2) — Int. J. Refrigeration 61, 185-203
@@ -31,18 +31,18 @@ EVAPORATION_CORRELATIONS: tuple[tuple[str, str], ...] = (
     ("Amalfi2016", "Amalfi, Vakili-Farahani & Thome (2016)（1903组数据通用推荐）"),
     ("HanLeeKim2003", "Han, Lee & Kim (2003)（钎焊板换蒸发经典）"),
     ("Longo2015", "Longo et al. (2015)（核态+对流复合沸腾）"),
-    ("Huang2012", "Huang, Sheen & Wang (2012)（R134a/R507A 板换核态沸腾）"),
+    ("Huang2012", "Huang, Sheer & Bailey-McEwan (2012)（R134a/R507A 核态沸腾）"),
 )
 
 CONDENSATION_CORRELATIONS: tuple[tuple[str, str], ...] = (
     ("LongoCond2015", "Longo, Righetti & Zilio (2015)（重力/剪切分区冷凝）"),
     ("HanLeeKimCond2003", "Han, Lee & Kim (2003)（人字板换冷凝经典）"),
-    ("Shah2016", "Shah (1979/2016 修正膜状冷凝)"),
+    ("Shah2016", "Shah (1979 圆管模型·板换适配，非2016原式)"),
     ("YanLioLin1999", "Yan, Lio & Lin (1999)（人字板换冷凝）"),
 )
 
 TWO_PHASE_DP_CORRELATIONS: tuple[tuple[str, str], ...] = (
-    ("Amalfi2016DP", "Amalfi et al. (2016 Part 2)（f_D=4f_F·待验证，建议对照 Friedel/MSH）"),
+    ("Amalfi2016DP", "Amalfi et al. (2016 Part 2)（仅沸腾；冷凝用 MSH 对照）"),
     ("MSH1986", "Müller-Steinhagen & Heck (1986)（宽干度平滑两相摩擦压降）"),
     ("Friedel1979", "Friedel (1979) 两相摩擦倍增子"),
     ("LockhartMartinelli", "Lockhart-Martinelli (Chisholm C=8)"),
@@ -248,13 +248,12 @@ def eval_evaporation(
             h_nb = cg.Phi * 55.0 * (p_r ** 0.12) * (log_pr ** (-0.55)) * (molar_m ** (-0.5)) * (q_eff ** 0.67)
         h_tp = max(h_cb, h_nb)
     elif name == "Huang2012":
-        # Huang, Sheen & Wang (2012), Int. J. Heat Mass Transfer 55, 5819-5830
+        # Huang, Sheer & Bailey-McEwan (2012), DOI 10.1016/j.ijrefrig.2011.11.002.
+        # Author thesis Eq. 7.2: no chevron-angle multiplier.
         d_b = 0.0146 * 35.0 * math.sqrt(max(2.0 * sat.sigma / max(9.81 * (sat.rho_l - sat.rho_g), 1.0), 1e-9))
-        beta_fac = (max(25.0, min(70.0, beta_eff)) / 45.0) ** 0.25
         alpha_l = max(sat.k_l / max(sat.rho_l * sat.cp_l, 1.0), 1e-10)
         h_tp = (
             1.87e-3
-            * beta_fac
             * (sat.k_l / max(d_b, 1e-5))
             * ((q_eff * d_b / max(sat.k_l * (sat.T_bub_C + 273.15), 1e-3)) ** 0.56)
             * ((sat.h_fg * d_b * d_b / (alpha_l * alpha_l)) ** 0.31)
@@ -320,11 +319,18 @@ def eval_condensation(
         # Longo, Righetti & Zilio (2015), Int. J. Heat Mass Transfer 82, 530-536
         G_eq = _equiv_mass_flux(G_kg_m2s, xc, sat)
         Re_eq = max(G_eq * De_m / max(sat.mu_l, 1e-7), 20.0)
+        # Original Eqs. 6–8 use PROJECTED area coefficients. The segmented
+        # solver uses A_plate_m2 (developed or catalog area) for both films.
+        # Preserve h*A even with a catalog area override/asymmetric geometry.
+        area_ratio = plate.A_plate_m2 / plate.A_proj_m2
         if Re_eq < 1600.0:
-            h_tp = cg.Phi * h_nusselt
+            # Eq. 6 uses rho_l² (negligible vapor density approximation).
+            h_grav = .943 * (sat.rho_l**2 * g * sat.h_fg * sat.k_l**3
+                             / max(sat.mu_l * L_m * dT_eff, 1e-9))**.25
+            h_projected = area_ratio * h_grav
         else:
-            h_fc = 1.875 * cg.Phi * (sat.k_l / max(De_m, 1e-5)) * (Re_eq ** 0.445) * (sat.Pr_l ** (1.0 / 3.0))
-            h_tp = max(h_fc, cg.Phi * h_nusselt)
+            h_projected = 1.875 * area_ratio * (sat.k_l / max(De_m, 1e-5)) * (Re_eq ** 0.445) * (sat.Pr_l ** (1.0 / 3.0))
+        h_tp = h_projected * plate.A_proj_m2 / plate.A_plate_m2
     elif name == "HanLeeKimCond2003":
         # Han, Lee & Kim (2003), J. Korean Phys. Soc. 43(1), 66-73 (BPHE condensation, beta in [45, 70] deg)
         G_eq = _equiv_mass_flux(G_kg_m2s, xc, sat)
@@ -345,15 +351,24 @@ def eval_condensation(
         Nu = 4.118 * beta_factor * (Re_eq ** 0.4) * (sat.Pr_l ** (1.0 / 3.0))
         h_tp = max(Nu * sat.k_l / max(De_m, 1e-5), h_lo)
     elif name in ("Shah2016", "Shah1979"):
-        # Shah (1979/2016) film condensation multiplier applied to unscaled all-liquid plate h_lo
+        # Shah (1979) tube multiplier (legacy ID Shah2016) adapted to plate channels applied to unscaled all-liquid plate h_lo
         mult = ((1.0 - xc) ** 0.8) + (3.8 * (xc ** 0.76) * ((1.0 - xc) ** 0.04)) / (p_r ** 0.38)
         h_tp = h_lo * max(mult, 0.2)
     else:
         raise ValueError(f"未知冷凝关联式: {name}")
 
-    h_tp = max(h_tp, h_nusselt)
+    # Other adapted models retain their engineering film floor. Longo uses
+    # the original regime selection on the normalized area basis.
+    if name != "LongoCond2015":
+        h_tp = max(h_tp, h_nusselt)
     h_tp *= max(0.2, min(5.0, float(settings.calib_ht_scale)))
     return _endpoint_htc(max(400.0, min(65000.0, h_tp)), plate, sat, G_kg_m2s, settings, side, x)
+
+
+def two_phase_dp_for_regime(corr_name: str, is_evap: bool) -> str:
+    """Use a documented broad-regime fallback for the boiling-only Amalfi DP."""
+    name = (corr_name or "Amalfi2016DP").strip()
+    return "MSH1986" if name == "Amalfi2016DP" and not is_evap else name
 
 
 def eval_two_phase_dp_multiplier(

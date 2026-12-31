@@ -28,6 +28,8 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, FiniteFloat
 
 from .. import __version__
+from ..correlations.single_phase import SINGLE_PHASE_CORRELATIONS
+from ..correlations.two_phase import (EVAPORATION_CORRELATIONS, CONDENSATION_CORRELATIONS, TWO_PHASE_DP_CORRELATIONS)
 from ..correlations.references import LITERATURE_CATALOG
 from ..correlations.validation import (
     export_validation_report_csv,
@@ -378,34 +380,10 @@ def create_app() -> FastAPI:
             "braze_fillers": list(BRAZE_FILLERS),
             "gasket_materials": list(GASKET_MATERIALS),
             "correlations": {
-                "single_phase": [
-                    ("Martin1996", "Martin (1996) / VDI Heat Atlas N6（推荐通用）"),
-                    ("Dovic2009", "Dović, Palm & Švaić (2009) 广义单元流道"),
-                    ("Wanniarachchi1995", "Wanniarachchi et al. (1995) 高黏/过渡区平滑"),
-                    ("MuleyManglik1999", "Muley & Manglik (1999) 显式 Φ 多项式"),
-                    ("Kumar1984", "Kumar (1984) Kakaç 分段幂律"),
-                    ("ChisholmWanniarachchi1992", "Chisholm & Wanniarachchi (1992)"),
-                    ("CustomPowerLaw", "自定义幂律 (CustomPowerLaw)"),
-                ],
-                "evaporation": [
-                    ("Amalfi2016", "Amalfi, Vakili-Farahani & Thome (2016)（1903点推荐）"),
-                    ("Longo2015", "Longo, Mancin, Righetti & Zilio (2015) BPHE 沸腾"),
-                    ("HanLeeKim2003", "Han, Lee & Kim (2003) 蒸发"),
-                    ("Huang2012", "Huang, Sheen & Wang (2012) 核态主导"),
-                ],
-                "condensation": [
-                    ("LongoCond2015", "Longo, Righetti & Zilio (2015) 重力/剪切分区（推荐）"),
-                    ("Shah2016", "Shah (1979/2016 修正) 液膜倍增"),
-                    ("YanLioLin1999", "Yan, Lio & Lin (1999) 高流速剪切冷凝"),
-                    ("HanLeeKimCond2003", "Han, Lee & Kim (2003) 冷凝"),
-                ],
-                "two_phase_dp": [
-                    ("Friedel1979", "Friedel (1979) 两相摩擦倍增"),
-                    ("MSH1986", "Müller-Steinhagen & Heck (1986) 全干度平滑（推荐）"),
-                    ("LockhartMartinelli", "Lockhart-Martinelli (Chisholm C=8)"),
-                    ("Amalfi2016DP", "Amalfi et al. (2016) 板换两相压降（f_D=4f_F·待验证，建议对照 Friedel/MSH）"),
-                    ("Homogeneous", "均相流模型 (Homogeneous)"),
-                ],
+                "single_phase": list(SINGLE_PHASE_CORRELATIONS),
+                "evaporation": list(EVAPORATION_CORRELATIONS),
+                "condensation": list(CONDENSATION_CORRELATIONS),
+                "two_phase_dp": list(TWO_PHASE_DP_CORRELATIONS),
             },
             "literature": list(LITERATURE_CATALOG),
         }

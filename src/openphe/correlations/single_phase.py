@@ -68,12 +68,12 @@ def _martin_1996(Re: float, Pr: float, beta_deg: float, visc_ratio: float) -> tu
 def _muley_manglik_1999(Re: float, Pr: float, beta_deg: float, Phi: float, visc_ratio: float) -> tuple[float, float]:
     """Muley & Manglik (1999) turbulent/transitional chevron plate correlation.
 
-    Uses the original Muley & Manglik (1999) ASME J. Heat Transfer 121(1), Eq. (11)
+    Uses the original Muley & Manglik (1999) ASME J. Heat Transfer 121(1), Eq. (18)
     enlargement-factor polynomial ``20.78 - 50.94*Phi + 41.16*Phi^2 - 10.51*Phi^3``,
     which normalizes to ``C_Phi(1.29) = 1.0001`` at the authors' own test plates
-    (Phi=1.29, consistent with ``f_p(1.29) = 0.974``) and achieves ~18.0% MAPE on
-    MM99 experimental data (whereas the ``-10.1507*Phi^3`` variant reported in
-    Palm & Claesson 2005 / ht yields ``C_Phi(1.29) = 1.773`` and +53.9% bias).
+    (Phi=1.29, consistent with ``f_p(1.29) = 0.974``) as reproduced independently from Eq. (16). The alternative coefficient
+    -10.1507 changes the multiplier to approximately 1.773 at Phi=1.29;
+    neither comparison establishes universal predictive accuracy.
 
     Note: Clamping ``beta in [30, 65]``, ``Phi in [1.0, 1.5]`` and the ``Re < 400``
     laminar blend are OpenPHE numerical extensions outside the original paper's
@@ -200,30 +200,41 @@ def _wanniarachchi_1995(Re: float, Pr: float, beta_deg: float, Phi: float, visc_
 
 
 def _dovic_2009(Re: float, Pr: float, beta_deg: float, b_mm: float, pitch_mm: float, Phi: float, visc_ratio: float) -> tuple[float, float]:
-    """Dović, Palm & Švaić (2009) generalized chevron cell-geometry correlation.
+    """Dović et al. (2009), DOI 10.1016/j.ijheatmasstransfer.2009.03.074.
 
-    Int. J. Heat Mass Transfer 52(19-20), 4553-4563. Uses explicit channel aspect ratio
-    (b / pitch) and chevron angle beta (relative to main flow axis, 28°~65°) across Re=10..10^4.
+    Eqs. (2)-(11), (17), (19), (23)-(24), (26)-(30): sine-duct apparent
+    Fanning factor, then conversion to channel Nu and Darcy factor.
+    beta is measured from the main flow axis; b is the full channel gap,
+    lambda is the corrugation wavelength (not pitch projected on that axis).
+    Original comparisons: Re 2-10000, beta 15-67 deg, b/lambda 0.26-0.40.
+    The polynomial domain is 0 < b/lambda < 0.75; outside it reject rather
+    than fabricate a pressure drop.
     """
-    re = max(Re, 1.0)
-    beta_rad = math.radians(max(22.0, min(72.0, beta_deg)))
-    sin_b = max(math.sin(beta_rad), 0.25)
-    cos_b = max(math.cos(beta_rad), 0.25)
-    # Effective sinusoidal cell aspect ratio gamma = b / pitch
-    gamma = max(0.12, min(0.85, b_mm / max(pitch_mm, 1.0)))
-    # Dović generalized friction coefficient (Darcy = 4 * f_Fanning)
-    # Combines furrowed-channel helical flow (low beta) and cross-corrugation swirl (high beta)
-    c_f_lam = (24.0 + 48.0 * (sin_b ** 2.6) * (gamma ** 0.55)) / re
-    c_f_turb = (0.34 + 4.80 * (sin_b ** 3.6)) * (gamma ** 0.42) * (re ** (-0.21))
-    f_fanning = (c_f_lam ** 2.0 + c_f_turb ** 2.0) ** 0.5
-    f_darcy = max(4.0 * f_fanning, 0.015)
-
-    # Dović generalized Lévêque-type Nusselt number
-    sin_2b = max(math.sin(2.0 * beta_rad), 0.18)
-    Nu = 0.38 * (0.40377 * (4.0 * f_fanning * re * re * sin_2b / max(Phi, 1.0)) ** 0.375) * (Pr ** (1.0 / 3.0)) * (visc_ratio ** 0.14)
-    # Blend smoothly with laminar asymptote at very low Re
-    Nu_lam = 1.62 * (cos_b ** 0.2) * ((re * Pr * gamma) ** (1.0 / 3.0)) * (visc_ratio ** 0.14)
-    return max(Nu, Nu_lam, 3.66), f_darcy
+    if not all(math.isfinite(v) and v > 0 for v in
+               (Re, Pr, b_mm, pitch_mm, Phi, visc_ratio)) or not 0 < beta_deg < 90:
+        raise ValueError("Dovic2009: 无效雷诺数、物性或几何")
+    gamma = b_mm / pitch_mm
+    if not 0 < gamma < .75:
+        raise ValueError("Dovic2009: b/λ 超出原式多项式范围 (0, 0.75)，请选其他关联式")
+    theta = math.radians(beta_deg)
+    c = math.cos(theta)
+    dh = 2. * b_mm / Phi
+    dh_sine = pitch_mm * (.1429*gamma**3 - .6235*gamma**2 + 1.0871*gamma - .0014)
+    if dh_sine <= 0:
+        raise ValueError("Dovic2009: 正弦流道水力直径非正")
+    # Eqs. 2, 3: the prevailing flow path changes at beta=60 deg.
+    L_cell = pitch_mm / (math.sin(2.*theta) if beta_deg <= 60. else math.sin(theta))
+    C = 2.6624*gamma**4 - 10.586*gamma**3 + 11.262*gamma**2 - .1036*gamma + 9.6
+    Ke = -5.888*gamma**4 + 9.4613*gamma**3 - 4.248*gamma**2 - .1333*gamma + 2.648
+    Kd = -1.7237*gamma**4 + 2.7669*gamma**3 - 1.2651*gamma**2 - .0097*gamma + 1.512
+    B = 2.*(Ke-Kd)*dh_sine / (4.*L_cell)
+    C1 = .25804 * (dh_sine/L_cell)**.375
+    Re_sine = Re*dh_sine/(dh*c)
+    f_app = C/Re_sine+B
+    Nu_sine = C1*(C+Re_sine*B)**.375*Re_sine**.375*Pr**(1./3.)*visc_ratio**.14
+    # Eqs. 19, 23, 24, and Fanning -> Darcy (factor 4, exactly once).
+    factor = 1./(2.*c**3) if beta_deg <= 60. else 1./c**2
+    return Nu_sine*dh/dh_sine, 4.*f_app*dh/dh_sine*factor
 
 
 def _eval_sp_single_angle(

@@ -35,6 +35,7 @@ from .two_phase import (
     eval_condensation,
     eval_evaporation,
     eval_two_phase_dp_multiplier,
+    two_phase_dp_for_regime,
 )
 
 
@@ -97,32 +98,32 @@ CORRELATION_METADATA: dict[str, dict[str, str]] = {
     "Martin1996": {
         "name": "Martin (1996) / VDI N6",
         "range": "β=15°~78°, Re=10~10⁴, Pr=0.7~500",
-        "published": "VDI Heat Atlas N6 通用基准 (原文献 ±15~20%)",
+        "published": "VDI N6 示例已独立复算；非工程精度保证",
     },
     "Dovic2009": {
         "name": "Dović, Palm & Švaić (2009)",
-        "range": "β=25°~65°, Re=10~10⁴, 任意 b/Λ",
-        "published": "原文献宽雷诺数多板型 ±15~20%",
+        "range": "原文对照 β=15°~67°, Re=2~10⁴, b/λ=0.26~0.40",
+        "published": "原式 (2–30) 核验；数学外推及实际精度仍需独立验证",
     },
     "Wanniarachchi1995": {
         "name": "Wanniarachchi et al. (1995)",
         "range": "β=20°~65°, Re=1~10⁴, 高黏/过渡区平滑",
-        "published": "ASME HTD-314 全区渐近关联式 (±15~25%)",
+        "published": "ASHRAE 手册转录式已核对，原会议论文待核验",
     },
     "MuleyManglik1999": {
         "name": "Muley & Manglik (1999)",
         "range": "β=30°~60°, Φ=1.1~1.5, Re=600~10⁴",
-        "published": "ASME JHT 水湍流实验 ±10~15%",
+        "published": "Nu Eq.18 对照独立 Eq.16；摩擦指数原图待复核",
     },
     "Kumar1984": {
         "name": "Kumar (1984)",
         "range": "β=30°~65°, Re=10~10⁴ (Kakaç Table 10.6)",
-        "published": "经典分段幂律基准 (±15~25%)",
+        "published": "分段表、角度定义待原文逐项核验",
     },
     "ChisholmWanniarachchi1992": {
         "name": "Chisholm & Wanniarachchi (1992)",
         "range": "β=30°~65°, Re=10³~10⁴",
-        "published": "经典湍流单相关联式 (±15~25%)",
+        "published": "原式未完全核验，不建议作为唯一选型依据",
     },
     "CustomPowerLaw": {
         "name": "自定义幂律 (CustomPowerLaw)",
@@ -142,12 +143,12 @@ CORRELATION_METADATA: dict[str, dict[str, str]] = {
     "HanLeeKim2003": {
         "name": "Han, Lee & Kim (2003) 蒸发",
         "range": "β=45°~70° (主流轴), G=13~34, x=0.15~0.9",
-        "published": "R410A/R22 原文献 Nu ±25% (β<45° 为外推)",
+        "published": "R410A/R22 实验范围；软板外推属程序适配",
     },
     "Huang2012": {
-        "name": "Huang, Sheen & Wang (2012)",
-        "range": "R134a/R507A BPHE 核态主导沸腾, q=2~20 kW/m²",
-        "published": "R134a/R507A 核态沸腾实验 ±15~20%",
+        "name": "Huang, Sheer & Bailey-McEwan (2012)",
+        "range": "R134a/R507A 工业板换过量供液/池沸腾主导，干式蒸发需复核",
+        "published": "作者学位论文 Eq.7.2 及附录 G 单点对照；不是全面精度验证",
     },
     "LongoCond2015": {
         "name": "Longo, Righetti & Zilio (2015) 冷凝",
@@ -157,27 +158,27 @@ CORRELATION_METADATA: dict[str, dict[str, str]] = {
     "HanLeeKimCond2003": {
         "name": "Han, Lee & Kim (2003) 冷凝",
         "range": "β=45°~70° (主流轴), G=14~34, x=0.2~0.85",
-        "published": "R410A/R22 原文献 ±20~25%",
+        "published": "原式系数对照；额外下限及角度外推需复核",
     },
     "Shah2016": {
-        "name": "Shah (1979/2016 修正) 冷凝",
+        "name": "Shah (1979) 圆管模型·板换适配",
         "range": "通用管/板换液膜冷凝倍增, p_r=0.01~0.8",
-        "published": "经典广义冷凝模型 (±20~30%)",
+        "published": "1979 倍增法适配板换，不是2016原式",
     },
     "YanLioLin1999": {
         "name": "Yan, Lio & Lin (1999) 冷凝",
         "range": "β=60° BPHE, G=60~120 kg/(m²s), R134a",
-        "published": "高流速剪切冷凝实验 (±15~25%)",
+        "published": "特定板型 R134a 实验；角度因子为程序适配",
     },
     "Friedel1979": {
         "name": "Friedel (1979) 两相摩擦倍增",
         "range": "通用两相流 μ_l/μ_g<1000, x=0~1",
-        "published": "经典通用两相压降基准 (±25~35%)",
+        "published": "圆管倍增关联式的板换适配，依赖所选单相摩擦因子",
     },
     "MSH1986": {
         "name": "Müller-Steinhagen & Heck (1986)",
         "range": "全干度 x=0~1 平滑插值, 宽工质范围",
-        "published": "宽工质两相压降基准 (±20~30%)",
+        "published": "圆管模型板换适配，宽干度对照；实际精度待核验",
     },
     "Amalfi2016DP": {
         "name": "Amalfi et al. (2016) 板换两相压降（待验证）",
@@ -187,7 +188,7 @@ CORRELATION_METADATA: dict[str, dict[str, str]] = {
     "LockhartMartinelli": {
         "name": "Lockhart-Martinelli (Chisholm C=8)",
         "range": "紧凑流道/BPHE 低至中流速两相压降",
-        "published": "经典两相压降倍增模型 (±25~35%)",
+        "published": "固定 C=8 和摩擦指数的工程适配",
     },
     "Homogeneous": {
         "name": "均相流模型 (Homogeneous)",
@@ -371,6 +372,15 @@ def _aggregate(
             status_badge="无样本/未验证",
         )
     notes = sorted({p.geometry_note for p in pts if p.geometry_note})
+    if category == "two_phase_dp":
+        # Preserve aggregate for legacy consumers, always expose its regime composition.
+        for reg, label in (("evaporation", "蒸发"), ("condensation", "冷凝")):
+            errs = [p.err_pct for p in pts if p.regime == reg]
+            if errs:
+                notes.append(f"{label}子集 N={len(errs)}，MAPE={sum(map(abs, errs))/len(errs):.1f}%，"
+                             f"Bias={sum(errs)/len(errs):+.1f}%（未核实参考）")
+            elif reg == "condensation" and corr_id == "Amalfi2016DP":
+                notes.append("冷凝不适用，不计入 Amalfi2016DP 统计")
     mape = sum(abs(p.err_pct) for p in pts) / n
     bias = sum(p.err_pct for p in pts) / n
     w20 = 100.0 * sum(1 for p in pts if abs(p.err_pct) <= 20.0) / n
@@ -455,6 +465,10 @@ def run_experimental_validation(
                 beta=float(pt.get("beta", 45.0)),
                 kb=float(pt.get("kb", 1.0)),
                 L_eff_override=float(pt.get("L_eff_mm", 350.0)),
+                W_eff_override=float(pt.get("W_eff_mm", 0.0)),
+                A_plate_override=float(pt.get("A_plate_m2", 0.0)),
+                comp_pitch_mm=float(pt.get("comp_pitch_mm", 0.0)),
+                delta=float(pt.get("delta_mm", .45)),
             )
             geometry_note = ""
             reported_phi = ds.get("reported_phi")
@@ -474,6 +488,12 @@ def run_experimental_validation(
                 nu_exp = float(pt.get("Nu_exp", 0.0))
                 f_exp = float(pt.get("f_darcy_exp", 0.0))
                 for c in sp_corrs:
+                    if c == "Dovic2009":
+                        cg = pl.hot_channel
+                        gamma = cg.b_mm/cg.pitch
+                        if not (0 < gamma < .75 and 0 < cg.beta < 90 and
+                                .1429*gamma**3-.6235*gamma**2+1.0871*gamma-.0014 > 0):
+                            continue  # outside original polynomial's mathematical domain
                     ev = eval_single_phase(c, pl, st, G, settings)
                     if nu_exp > 0:
                         err = 100.0 * (ev.Nu - nu_exp) / nu_exp
@@ -495,6 +515,20 @@ def run_experimental_validation(
                 x = float(pt["x"])
                 h_exp = float(pt.get("h_exp", 0.0))
                 dp_exp = float(pt.get("dP_fric_kPa_exp", 0.0))
+                # All correlation outputs use solver developed-area convention.
+                # Convert verified projected-area measurements/flux together.
+                # Historical unlabeled data remain descriptive, never accuracy eligible.
+                basis = pt.get("area_basis", ds.get("area_basis", "unknown"))
+                if basis not in ("projected", "developed", "unknown"):
+                    raise ValueError(f"样本 {pt['id']} 的换热面积基准无效: {basis}")
+                if h_exp > 0:
+                    if basis == "projected":
+                        conversion = pl.A_proj_m2 / pl.A_plate_m2
+                        h_exp *= conversion
+                        q_W *= conversion
+                        geometry_note += "；投影面积 h、q 已转换至求解器面积"
+                    elif basis == "unknown":
+                        geometry_note += "；实验 h/q 面积基准未核验"
 
                 if regime == "evaporation" and h_exp > 0:
                     for c in evap_corrs:
@@ -520,6 +554,8 @@ def run_experimental_validation(
 
                 if dp_exp > 0:
                     for c_dp in tp_dp_corrs:
+                        if two_phase_dp_for_regime(c_dp, regime == 'evaporation') != c_dp:
+                            continue  # boiling-only model: do not pool condensation into MAPE
                         phi2, f_lo = eval_two_phase_dp_multiplier(c_dp, pl, sat, G, x, settings)
                         dp_lo_Pa = f_lo * (L_eff_m / max(De_m, 1e-6)) * (G * G) / (2.0 * max(sat.rho_l, 1.0))
                         dp_pred_kPa = (phi2 * dp_lo_Pa) / 1000.0
@@ -633,7 +669,7 @@ def project_reference_rows(project, result, *, lookup, engine=None):
             regime = "evaporation" if evap else "condensation"
             label = "蒸发" if evap else "冷凝"
             metrics.extend([(sv.evap_corr if evap else sv.cond_corr, regime, regime, label + "传热"),
-                            (sv.tp_dp_corr, "two_phase_dp", regime, label + "摩擦")])
+                            (two_phase_dp_for_regime(sv.tp_dp_corr, evap), "two_phase_dp", regime, label + "摩擦")])
         for corr, category, regime, label in metrics:
             pool = lookup(corr, category, engine=engine)
             points = [p for p in pool.point_results if p.regime == regime

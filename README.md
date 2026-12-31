@@ -24,10 +24,12 @@
 
 ## 采用的公开工程文献关联式
 
+原式复现与实验预测精度是不同层次；详见 [关联式核验与限制](docs/correlation-audit-zh.md)。旧工程中的关联式 ID 保持兼容，重新计算的结果可能变化。
+
 - **单相传热与压降**：Martin (1996) / VDI Heat Atlas N6、Dović, Palm & Švaić (2009)、Wanniarachchi et al. (1995)、Muley & Manglik (1999)、Kumar (1984)、Chisholm & Wanniarachchi (1992)、自定义幂律（可选壁面黏度修正）。
-- **蒸发沸腾**：Amalfi, Vakili-Farahani & Thome (2016)、Longo, Mancin & Righetti (2015)、Han, Lee & Kim (2003)。
-- **冷凝相变**：Longo, Righetti & Zilio (2015)、Shah (1979 / 2016)、Yan, Lio & Lin (1999)、Han, Lee & Kim (2003)。
-- **两相压降**：Friedel (1979)、Müller-Steinhagen & Heck (1986)、Amalfi et al. (2016)、Lockhart–Martinelli (Chisholm $C=8$)、均相模型。
+- **蒸发沸腾**：Amalfi, Vakili-Farahani & Thome (2016)、Longo, Mancin & Righetti (2015)、Han, Lee & Kim (2003)、Huang, Sheer & Bailey-McEwan (2012)。
+- **冷凝相变**：Longo, Righetti & Zilio (2015)、Shah (1979 圆管模型的板换适配，非2016原式)、Yan, Lio & Lin (1999)、Han, Lee & Kim (2003)。
+- **两相压降**：Friedel (1979)、Müller-Steinhagen & Heck (1986)、Amalfi et al. (2016，仅沸腾；冷凝回退 MSH 并提示)、Lockhart–Martinelli (Chisholm $C=8$)、均相模型。
 
 ## 快速开始
 
