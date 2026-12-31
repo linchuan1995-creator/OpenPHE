@@ -681,7 +681,7 @@ def create_app() -> FastAPI:
             ]
             rows = []
             for v_req, p, v_actual in prepared:
-                r = solve_project(p, eng, cancel_check=_cancelled)
+                r = solve_project(p, eng, cancel_check=_cancelled, verify_mesh=False)
                 dp_ok = bool(r.dp_limits_ok)
                 usable = bool(r.converged and r.design_limits_ok and r.property_domain_valid and dp_ok)
                 rows.append({

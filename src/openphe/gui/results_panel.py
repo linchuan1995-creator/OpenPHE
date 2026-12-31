@@ -163,6 +163,10 @@ class ResultsPanel(QWidget):
         else:
             self._subs["LMTD"].setText(f"能量误差 {res.energy_balance_err_pct:.3f}%")
 
+        mesh = res.mesh_verification
+        mesh_label = ("固定网格（未复核）" if mesh.status == "fixed" else
+                      "网格复核通过" if mesh.status == "stable" else "网格待复核")
+        self._subs["LMTD"].setText(self._subs["LMTD"].text() + f" | {mesh_label} N={len(res.segments)}")
         if res.is_two_phase_case:
             self._kpis["eff"].setText(f"{res.effectiveness*100:.1f}% (参考)")
             self._subs["eff"].setText(f"相变工况 NTU 不适用 | F={res.F_multipass:.3f}")

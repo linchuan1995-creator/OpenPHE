@@ -158,6 +158,13 @@ def export_result_excel(project: PHEProject, result: SimulationResult, filepath:
             f"N_req={sv.n_segments}, N_act={len(result.segments)}, {'已收敛' if result.converged else '未收敛'} [{result.solver_method}] ({result.iterations} iter)",
             f"物性域: {'正常' if result.property_domain_valid else '⚠超限/回退'} | 标定倍率 ht={sv.calib_ht_scale:.4f}, dp={sv.calib_dp_scale:.4f}",
         ),
+        ("网格加密复核", result.mesh_verification.status, "实际网格序列",
+         " → ".join(map(str, result.mesh_verification.grids)), result.mesh_verification.message),
+        *[("网格比较", f"{step.coarse_n}→{step.fine_n}",
+           f"ΔQ={step.q_change_pct:.3g}%, ΔP本体={step.hydraulic_dp_change_pct:.3g}%, ΔP净={step.net_dp_change_pct:.3g}%",
+           f"ΔTout={step.outlet_temperature_change_K:.3g} K, ΔTwall={step.min_wall_temperature_change_K:.3g} K",
+           f"Δ相区={step.zone_change_pp:.3g} pp, Δx={step.outlet_quality_change:.3g}; {'通过' if step.stable else '未通过'}")
+          for step in result.mesh_verification.steps],
         ("耦合验收", f"压力残差 {result.pressure_residual_kPa:.4g} kPa", "多流程网络", "通过" if result.multipass_converged else "未通过", "压力/温度/流程检查通过" if result.design_limits_ok else "压力/温度/流程检查未通过"),
         ("承压与设计限值", f"P_des={a.P_design_MPa:.2f} MPa, T_des={a.T_design_C:.1f}°C", "接管布置", f"{ps.nozzle_layout} 型 ({ps.label})", f"壁面黏度修正: {'启用' if sv.enable_wall_viscosity else '关闭'}"),
         ("工程适用边界说明", "本计算书基于公开文献通用关联式，用于热力/水力校核与方案初筛；正式报价建议结合实测板型标定，且不替代 ASME / GB 150 承压强度机械设计。", "", "", ""),
@@ -282,6 +289,12 @@ def export_result_summary_csv(project: PHEProject, result: SimulationResult, fil
         ("meta", "n_total", str(project.assembly.n_total), "plates"),
         ("meta", "n_segments_req", str(project.solver.n_segments), "segments"),
         ("meta", "n_segments_act", str(len(result.segments)), "segments"),
+        ("mesh", "status", result.mesh_verification.status, ""),
+        ("mesh", "grids", " -> ".join(map(str, result.mesh_verification.grids)), "segments"),
+        ("mesh", "message", result.mesh_verification.message, ""),
+        *[("mesh", f"{step.coarse_n}_{step.fine_n}_{key}", str(value), "")
+          for step in result.mesh_verification.steps
+          for key, value in vars(step).items() if key not in ("coarse_n", "fine_n")],
         ("status", "converged", str(result.converged), ""),
         ("status", "pressure_converged", str(result.pressure_converged), ""),
         ("status", "multipass_converged", str(result.multipass_converged), ""),

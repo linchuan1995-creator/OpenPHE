@@ -88,6 +88,8 @@ class CorrelationPanel(QWidget):
         self.sp_nseg = QSpinBox()
         self.sp_nseg.setRange(10, 120)
         self.sp_nseg.setValue(40)
+        self.chk_auto_mesh = QCheckBox("单工况自动加密复核（最多 120 段，计算较慢）")
+        self.chk_auto_mesh.toggled.connect(lambda: (not self._loading) and self.settingsChanged.emit())
         self.sp_max_iter = QSpinBox()
         self.sp_max_iter.setRange(10, 500)
         self.sp_max_iter.setValue(80)
@@ -109,6 +111,7 @@ class CorrelationPanel(QWidget):
         rp_row.addWidget(btn_rp)
 
         nf.addRow("轴向分段数 N:", self.sp_nseg)
+        nf.addRow("", self.chk_auto_mesh)
         nf.addRow("最大迭代步数 max_iter:", self.sp_max_iter)
         nf.addRow("相对收敛容差 tolerance:", self.sp_tol)
         nf.addRow("传热标定修正倍率:", self.sp_ht_scale)
@@ -179,6 +182,7 @@ class CorrelationPanel(QWidget):
             property_backend=backend_mode,
             refprop_path=self.ed_refprop_path.text().strip(),
             n_segments=self.sp_nseg.value(),
+            auto_mesh_refine=self.chk_auto_mesh.isChecked(),
             max_iter=self.sp_max_iter.value(),
             tolerance=self.sp_tol.value(),
             sp_corr_hot=str(self.cmb_sp_hot.currentData() or "Martin1996"),
@@ -339,6 +343,7 @@ class CorrelationPanel(QWidget):
                 if idx >= 0:
                     cmb.setCurrentIndex(idx)
             self.sp_nseg.setValue(s.n_segments)
+            self.chk_auto_mesh.setChecked(s.auto_mesh_refine)
             self.sp_max_iter.setValue(s.max_iter)
             self.sp_tol.setValue(s.tolerance)
             self.ed_refprop_path.setText(s.refprop_path)

@@ -11,6 +11,7 @@ Supports all operating regimes cleanly:
 
 from __future__ import annotations
 
+import copy
 import math
 from pathlib import Path
 from dataclasses import dataclass, field
@@ -41,6 +42,7 @@ from .diagnostics import (
     compute_mechanical_hydraulics,
     compute_resistance_breakdown,
 )
+from .mesh import MeshVerification, compare_grids, next_grid
 from .multipass import (
     analyze_bassiouny_martin_maldistribution,
     build_multipass_topology,
@@ -250,6 +252,7 @@ class SimulationResult:
     x_cold_channel_out: float = -1.0
     phase_hot_channel_out: str = ""
     phase_cold_channel_out: str = ""
+    mesh_verification: MeshVerification = field(default_factory=MeshVerification)
 
     @property
     def Q_total_kW(self) -> float:
@@ -476,8 +479,67 @@ def solve_project(
     project: PHEProject,
     engine: Optional[PropertyEngine] = None,
     cancel_check: Optional[Callable[[], bool]] = None,
+    *, verify_mesh: bool | None = None,
 ) -> SimulationResult:
-    """Solve the complete 1D segmented thermal-hydraulic problem for ``project``."""
+    """Solve a fixed mesh or opt into bounded grid sensitivity verification.
+
+    Batch/sizing/calibration callers may explicitly request a fixed mesh. Each
+    refinement uses identical inputs and the same property engine; the caller's
+    project and iterative convergence/engineering validity flags are preserved.
+    """
+    enabled = project.solver.auto_mesh_refine if verify_mesh is None else verify_mesh
+    eng = engine or PropertyEngine(mode=project.solver.property_backend,
+                                   refprop_path=project.solver.refprop_path)
+    result = _solve_project_fixed(project, eng, cancel_check)
+    requested = int(project.solver.n_segments)
+    n = len(result.segments)
+    diagnostic = MeshVerification(requested_n=requested, actual_n=n, grids=[n])
+    result.mesh_verification = diagnostic
+    if not enabled:
+        return result
+    stable_count = 0
+    while 10 <= n < 120:
+        if cancel_check is not None and cancel_check():
+            raise InterruptedError("计算已取消")
+        finer = copy.deepcopy(project)
+        finer.solver.n_segments = next_grid(n)
+        finer.solver.auto_mesh_refine = False
+        ref = _solve_project_fixed(finer, eng, cancel_check)
+        step = compare_grids(result, ref)
+        diagnostic.steps.append(step)
+        diagnostic.grids.append(len(ref.segments))
+        stable_count = stable_count + 1 if step.stable else 0
+        result = ref
+        if len(ref.segments) <= n:
+            break
+        n = len(ref.segments)
+        if stable_count >= 2:
+            break
+    diagnostic.actual_n = len(result.segments)
+    if len(result.segments) < 10 or not (result.converged and result.property_domain_valid and result.pressure_converged and result.multipass_converged):
+        diagnostic.status = "invalid"
+        diagnostic.message = "网格复核未通过：最终网格求解或物性域无效，不能据此判断网格稳定性。"
+    elif stable_count >= 2:
+        diagnostic.status = "stable"
+        diagnostic.message = "网格加密复核：连续两次加密满足敏感性阈值（不代表实验精度）。"
+    elif len(diagnostic.steps) < 2:
+        diagnostic.status = "insufficient"
+        diagnostic.message = "网格复核不足：分段上限内无法完成两次加密比较；请用较低起始 N 复核。"
+    else:
+        diagnostic.status = "limit"
+        diagnostic.message = "网格敏感告警：达到分段上限，未获得连续两次满足阈值的比较；结果需人工复核。"
+    if diagnostic.status != "stable":
+        result.warnings.append(diagnostic.message)
+    result.mesh_verification = diagnostic
+    return result
+
+
+def _solve_project_fixed(
+    project: PHEProject,
+    engine: Optional[PropertyEngine] = None,
+    cancel_check: Optional[Callable[[], bool]] = None,
+) -> SimulationResult:
+    """Solve the complete 1D segmented thermal-hydraulic problem at one fixed grid."""
     settings = project.solver
     eng = engine or PropertyEngine(mode=settings.property_backend, refprop_path=settings.refprop_path)
     plate = project.plate

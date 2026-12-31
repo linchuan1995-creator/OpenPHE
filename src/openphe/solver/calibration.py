@@ -644,7 +644,7 @@ def run_calibration(
             proj.solver.custom_K1 = K1
             proj.solver.custom_n1 = n1
             proj.solver.n_segments = min(20, max(14, proj.solver.n_segments))
-            return solve_project(proj, eng, cancel_check=cancel_check)
+            return solve_project(proj, eng, cancel_check=cancel_check, verify_mesh=False)
 
         # Build parameter vector containing ONLY parameters constrained by actual measurements (P1-7)
         x0: list[float] = []
@@ -745,7 +745,7 @@ def run_calibration(
         proj.solver.calib_ht_scale = ht_s
         proj.solver.calib_dp_scale = dp_s
         proj.solver.n_segments = min(22, max(16, proj.solver.n_segments))
-        return solve_project(proj, eng, cancel_check=cancel_check)
+        return solve_project(proj, eng, cancel_check=cancel_check, verify_mesh=False)
 
     x0_s: list[float] = []
     lb_s: list[float] = []

@@ -197,6 +197,7 @@ function projectToForm(proj) {
     $('s-cond').value = sv.cond_corr || 'LongoCond2015';
     $('s-tpdp').value = sv.tp_dp_corr || 'MSH1986';
     $('s-nseg').value = sv.n_segments || 40;
+    $('s-auto-mesh').checked = sv.auto_mesh_refine === true;
     $('s-tol').value = sv.tolerance || 1e-4;
     $('s-htscale').value = sv.calib_ht_scale ?? 1.0;
     $('s-dpscale').value = sv.calib_dp_scale ?? 1.0;
@@ -363,6 +364,7 @@ function formToProject() {
   sv.cond_corr = $('s-cond').value;
   sv.tp_dp_corr = $('s-tpdp').value;
   sv.n_segments = Math.max(10, Math.min(120, parseInt($('s-nseg').value, 10) || 40));
+  sv.auto_mesh_refine = $('s-auto-mesh').checked === true;
   sv.tolerance = numOr($('s-tol').value, 1e-4);
   sv.calib_ht_scale = nextCalib.calib_ht_scale;
   sv.calib_dp_scale = nextCalib.calib_dp_scale;
@@ -499,6 +501,11 @@ function renderResults(res) {
   const wb = $('warnings-banner');
   $('kpi-LMTD-sub').textContent += ' · ΔP残差 ' + res.pressure_residual_kPa.toFixed(3) + ' kPa · ' +
     (res.property_domain_valid ? '物性域正常' : '物性域无效');
+  const mesh = res.mesh_verification;
+  if (mesh) {
+    const meshLabel = mesh.status === 'fixed' ? '固定网格（未复核）' : mesh.status === 'stable' ? '网格复核通过' : '网格待复核';
+    $('kpi-LMTD-sub').textContent += ' · ' + meshLabel + ' N=' + ((res.segments || []).length || mesh.actual_n);
+  }
   if (!res.converged) {
     wb.className = 'banner banner-err';
     wb.innerHTML = `<strong>⚠ 求解未完全收敛 (${res.solver_method})</strong>` + (res.warnings || []).map((w) => `<div>• ${escapeHtml(w)}</div>`).join('');

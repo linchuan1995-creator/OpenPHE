@@ -301,7 +301,7 @@ def size_single_plate(
             p = copy.deepcopy(proj)
             p.assembly.n_total = n_val
             p.solver.n_segments = nseg_eff
-            cache_by_nseg[key] = solve_project(p, eng, cancel_check=cancel_check)
+            cache_by_nseg[key] = solve_project(p, eng, cancel_check=cancel_check, verify_mesh=False)
         return cache_by_nseg[key]
 
     def _dp_passes_final(res: SimulationResult) -> bool:
@@ -481,13 +481,14 @@ def size_single_plate(
                     mesh_warn = f"{tag}已自动加密复核 ({orig_nseg}→{cur_nseg} 段，末步 ΔQ={dq_rel*100:.2f}%)"
                 break
             if cur_nseg >= 120:
-                if ever_flipped or dq_rel > q_slack_rel or ddp_rel > dp_slack_rel:
-                    mesh_warn = (
-                        f"临界网格敏感告警：{tag}加密至 {cur_nseg} 段后，"
-                        f"末步变化 ΔQ={dq_rel*100:.2f}%/Δ(ΔP)={ddp_rel*100:.2f}% 仍接近余量，建议人工复核"
-                    )
-                else:
-                    mesh_warn = f"{tag}已自动加密复核 ({orig_nseg}→{cur_nseg} 段)"
+                # The same acceptance threshold must apply at the upper bound.
+                # Reaching it is not evidence of a stable grid, even with a large
+                # thermal margin. Preserve the computed feasibility but flag it.
+                mesh_warn = (
+                    f"临界网格敏感告警：{tag}加密至 {cur_nseg} 段后，"
+                    f"末步变化 ΔQ={dq_rel*100:.2f}%/Δ(ΔP)={ddp_rel*100:.2f}% "
+                    "仍未满足网格或余量阈值，建议人工复核"
+                )
                 break
         if mesh_warn and mesh_warn not in cur_res.warnings:
             cur_res.warnings.append(mesh_warn)

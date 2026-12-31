@@ -39,6 +39,7 @@ class SolverSettings:
     # Provenance tracking for library-plate calibration isolation (#04)
     calib_source_plate: str = ""
     calib_base_snapshot: dict[str, Any] = field(default_factory=dict)
+    auto_mesh_refine: bool = False     # Opt-in bounded single-point grid sensitivity check
 
     def restore_global_calibration(self) -> None:
         """Restore user's pre-library global calibration/correlation settings if current settings came from a library plate."""
@@ -64,6 +65,8 @@ class SolverSettings:
     def from_dict(cls, data: dict[str, Any]) -> "SolverSettings":
         valid = {f.name for f in cls.__dataclass_fields__.values()}
         cleaned = {k: v for k, v in data.items() if k in valid}
+        if "auto_mesh_refine" in cleaned and type(cleaned["auto_mesh_refine"]) is not bool:
+            raise ValueError("auto_mesh_refine 必须为布尔值")
         if "calib_base_snapshot" in cleaned and not isinstance(cleaned["calib_base_snapshot"], dict):
             cleaned["calib_base_snapshot"] = {}
         return cls(**cleaned)
