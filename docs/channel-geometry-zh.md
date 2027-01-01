@@ -23,7 +23,7 @@
 
 流道截面积为 b W_eff，Dh = 2b/Φ。Φ 用 H 和 λ 按 Martin 三点式计算。直接指定间隙并给定单片面积时，若 A_plate_override / A_proj 在 [1.02, 1.55] 内，使用该比值，否则仍用三点式。单片目录面积覆盖独立生效。非对称板片无目录面积时沿用两侧 Φ 的算术平均计算公共传热面积。用容积反算 b 不能独立确定 Φ。
 
-求解响应 reference_rows[].geometry_basis 与摘要 CSV 分列记录计算直径、计算面积、原文直径、原文面积、说明。所有可选模型逐项登记在 src/openphe/correlations/validation.py 的 _ORIGINAL_BASES。摩擦项没有换热面积基准。径向尺度指求解器传给模型的板侧基准，Dović 另有内部单元流道换算。后续查证原文时须分别核对传热与摩擦、蒸发与冷凝，不应仅凭同姓作者替换模型。
+求解响应 reference_rows[].geometry_basis 与摘要 CSV 分列记录计算直径、计算面积、原文直径、原文面积、说明。其中 Huang2012 核沸腾项使用气泡脱离直径 d_b，流道水力直径仍用于水力计算。所有可选模型逐项登记在 src/openphe/correlations/validation.py 的 _ORIGINAL_BASES。摩擦项没有换热面积基准。径向尺度指求解器传给模型的板侧基准，Dović 另有内部单元流道换算。后续查证原文时须分别核对传热与摩擦、蒸发与冷凝，不应仅凭同姓作者替换模型。
 
 - [VDI N6 复算记录](VDI-review-zh.md) 对应理想间隙 b = 2â、Dh = 4â/Φ。
 - [Han 等冷凝论文](https://www.readkong.com/page/the-characteristics-of-condensation-in-brazed-plate-heat-8832624) 式 1–3 给出 Dh = 2b/Φ、b = p − t。此处仅核实几何定义。

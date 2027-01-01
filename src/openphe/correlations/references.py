@@ -49,7 +49,7 @@ LITERATURE_CATALOG: tuple[dict[str, str], ...] = (
         "category": "两相蒸发沸腾",
         "name": "Han, Lee & Kim (2003)",
         "citation": "Han, D. H., Lee, K. J., & Kim, Y. H. (2003). Experiments on the characteristics of evaporation of R410A in brazed plate heat exchangers. Appl. Therm. Eng., 23, 1209-1225.",
-        "scope": "经典 R410A/R22 钎焊板换蒸发关联式（原实验范围 β=45°~70°，软板 <45° 采用平滑物理外推），显式包含 pitch/Dh 与 Bo。",
+        "scope": "R410A/R22，原实验角 20°、35°、45°。程序按水平轴解释，软板衰减为工程假设。参见 DOI 10.1016/S1359-4311(03)00061-9。",
         "status": "已内置 (HanLeeKim2003)",
     },
     {
@@ -70,7 +70,7 @@ LITERATURE_CATALOG: tuple[dict[str, str], ...] = (
         "category": "两相蒸发沸腾",
         "name": "Huang, Sheer & Bailey-McEwan (2012)",
         "citation": "Huang, J., Sheer, T. J., & Bailey-McEwan, M. (2012). Int. J. Refrigeration 35, 325-335. DOI: 10.1016/j.ijrefrig.2011.11.002.",
-        "scope": "针对 R134a / R507A 等制冷剂钎焊板换蒸发器的核态沸腾主导关联式。",
+        "scope": "工业板换过量供液蒸发，核沸腾项按气泡脱离直径计算。干式蒸发和干涸需另行验证。",
         "status": "已内置 (Huang2012)",
     },
     {

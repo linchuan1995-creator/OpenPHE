@@ -81,6 +81,8 @@ $env:OPENPHE_DISABLE_REFPROP="1"; $env:QT_QPA_PLATFORM="offscreen"
 
 ### 板片几何与 Longo2015 参考值
 
+- [Han、Huang、Yan 两相换热系数对照](docs/film-comparison-zh.md) 将相同两相段上的公式复算和工程修正分列，附整机复算命令。
+
 - [R1234ze(E) 蒸发敏感性与整机复算](docs/longo-ze-zh.md) 对比核沸腾参考值、面积基准与高干度过渡。
 - [Longo 冷凝流型对照、过热入口与蒸发参数敏感性](docs/longo-profile-zh.md) 记录整体判据和局部正算的差异。
 

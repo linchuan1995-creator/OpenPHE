@@ -20,6 +20,7 @@ from typing import Callable, Optional
 import numpy as np
 from scipy.optimize import brentq
 
+from ..correlations.film_comparison import BOILING, CONDENSING, FilmComparison, compare_films
 from ..correlations.amalfi import extrapolation_notes
 from ..correlations.longo import LongoComparison, compare_condensation
 from ..correlations.single_phase import eval_single_phase
@@ -217,6 +218,7 @@ class SimulationResult:
     multipass_inversion_ok: bool = True
     multipass_note: str = ""
     correlation_domain_note: str = ""
+    film_comparison: dict[str, FilmComparison] = field(default_factory=dict)
     longo_boiling: dict[str, BoilingComparison] = field(default_factory=dict)
     longo_comparison: dict[str, LongoComparison] = field(default_factory=dict)
     design_limits_ok: bool = False
@@ -1958,6 +1960,7 @@ def _solve_project_fixed(
             cold_tp_samples.append((s.x_cold, s.q_flux_kW_m2 * 1000.0, s.Re_cold, sat_s))
 
     # Check only final two-phase cells, not discarded BVP trials.
+    film_comparison = {}
     longo_boiling = {}
     domain_notes = []
     for side, label, spec, samples in (
@@ -1970,14 +1973,42 @@ def _solve_project_fixed(
         htc = (settings.evap_corr or "Amalfi2016").strip() if evap else (settings.cond_corr or "").strip()
         check_boiling = (htc == "Longo2015" and spec.fluid_id.strip().lower() in ("r1234zee", "r1234ze(e)"))
         check_amalfi = htc == "Amalfi2016" or dp_corr == "Amalfi2016DP"
-        if evap and (check_amalfi or check_boiling):
+        compare = htc in (BOILING if evap else CONDENSING)
+        if compare or (evap and (check_amalfi or check_boiling)):
             cg = plate.side_geometry(side)
             beta = plate.effective_mixed_beta if plate.thermal_mixing else cg.beta
             fluxes = G_h_seg if side == "hot" else G_c_seg
-            local_fluxes = (g for g, seg in zip(fluxes, segs)
-                            if getattr(seg, "phase_" + side) == "two_phase")
-            cells = [(g, x, q, sat) for g, (x, q, _, sat) in zip(local_fluxes, samples, strict=True)]
-            if check_amalfi:
+            local = [(g, seg) for g, seg in zip(fluxes, segs, strict=True)
+                     if getattr(seg, "phase_" + side) == "two_phase"]
+            cells = [(g, x, q, sat) for (g, _), (x, q, _, sat) in zip(local, samples, strict=True)]
+            if compare:
+                replay = ((g, x, abs(q), sat,
+                           abs(getattr(seg, f"T_{side}_C") - getattr(seg, f"T_wall_{side}_C")))
+                          for (g, x, q, sat), (_, seg) in zip(cells, local, strict=True))
+                try:
+                    film_comparison[side] = compare_films(htc, plate, settings, side, replay)
+                except (ValueError, ArithmeticError) as exc:
+                    film_comparison[side] = FilmComparison(htc, f"公式对照不可用（{exc}）")
+                if htc.startswith("HanLeeKim") and not 45 <= beta <= 70:
+                    mode = "蒸发" if evap else "冷凝"
+                    warnings.append(f"{label}{mode} Han-Lee-Kim 主流轴角 {beta:.1f}° 超出程序对照范围 "
+                                    "45°~70°，工程版使用角度限幅或软板外推")
+                if htc == "HanLeeKim2003":
+                    notes = ["Han 蒸发对照采用二次文献转录，角度基准待原文核实"]
+                    if spec.fluid_id.upper() not in ("R410A", "R22"):
+                        notes.append(f"{spec.fluid_id} 超出 R410A/R22 实验工质")
+                    for key, values, lo, hi in (
+                        ("G [kg/(m²·s)]", (g for g, *_ in cells), 13, 34),
+                        ("x", (x for _, x, _, _ in cells), .15, .9),
+                        ("q [kW/m²]", (abs(q)/1000 for _, _, q, _ in cells), 2.5, 8.5),
+                    ):
+                        count = sum(not lo <= v <= hi for v in values)
+                        if count:
+                            notes.append(f"{key} 有 {count} 段超出 {lo}~{hi}")
+                    warnings.append(label + " " + "；".join(notes))
+                elif htc == "YanLioLin1999" and (spec.fluid_id.upper() != "R134A" or abs(beta - 60) > 1e-6):
+                    warnings.append(f"{label} Yan 冷凝参考板型为 R134a、60°，当前为 {spec.fluid_id}、{beta:g}°")
+            if evap and check_amalfi:
                 notes = extrapolation_notes(cells, cg.De_mm * 1e-3, beta,
                                             heat=htc == "Amalfi2016", friction=dp_corr == "Amalfi2016DP")
                 warnings.extend(label + " " + note for note in notes)
@@ -2136,20 +2167,6 @@ def _solve_project_fixed(
         warnings.append("当前工况类型为「蒸发器」，但冷侧未进入两相沸腾区，请核对冷侧工质、蒸发压力或进口状态")
     if op.duty_mode == "condenser" and zh_sum.two_phase_area_pct <= 0.0:
         warnings.append("当前工况类型为「冷凝器」，但热侧未进入两相冷凝区，请核对热侧工质、冷凝压力或进口温度")
-    # Warn when Han-Lee-Kim (2003) two-phase correlation is extrapolated below its experimental beta range [45°, 70°]
-    beta_h_eff = plate.effective_mixed_beta if plate.thermal_mixing else plate.hot_channel.beta
-    beta_c_eff = plate.effective_mixed_beta if plate.thermal_mixing else plate.cold_channel.beta
-    if settings.evap_corr == "HanLeeKim2003" and zc_sum.two_phase_area_pct > 0.0 and beta_c_eff < 45.0:
-        warnings.append(
-            f"提示：冷侧蒸发 Han-Lee-Kim (2003) 原实验波纹角范围为 β=45°~70°（主流轴基准），当前冷侧 β={beta_c_eff:.1f}° 处于软板外推区间，"
-            f"建议改用 Amalfi2016 或结合实测标定"
-        )
-    if settings.cond_corr == "HanLeeKimCond2003" and zh_sum.two_phase_area_pct > 0.0 and beta_h_eff < 45.0:
-        warnings.append(
-            f"提示：热侧冷凝 Han-Lee-Kim (2003) 原实验波纹角范围为 β=45°~70°（主流轴基准），当前热侧 β={beta_h_eff:.1f}° 处于软板外推区间，"
-            f"建议改用 LongoCond2015 或结合实测标定"
-        )
-
     # Final property-domain & achievable outlet pressure audit + true nozzle-outlet HP flash (P1-3)
     bad_cells = [i + 1 for i, cell in enumerate(segs) if not cell.valid_domain]
     prop_domain_ok = not bad_cells and profile_valid
@@ -2324,6 +2341,7 @@ def _solve_project_fixed(
         multipass_inversion_ok=mp_inversion_ok,
         multipass_note=mp_failure_reason,
         correlation_domain_note="；".join(domain_notes),
+        film_comparison=film_comparison,
         longo_boiling=longo_boiling,
         longo_comparison=longo_comparison,
         design_limits_ok=(

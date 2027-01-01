@@ -152,7 +152,7 @@ def export_result_excel(project: PHEProject, result: SimulationResult, filepath:
         ("单相关联式 (热/冷)", f"{sv.sp_corr_hot} / {sv.sp_corr_cold}", "蒸发 / 冷凝关联式", f"{sv.evap_corr} / {sv.cond_corr}", f"两相压降: {sv.tp_dp_corr}"),
         ("同工质参考（待核实）", "按相态及指标分组", "未匹配工况", "全库统计见表三", "不可作为精度承诺"),
         *[("热侧" if r["side"] == "hot" else "冷侧", r["fluid"], r["label"], r["corr"], r["summary"]) for r in refs],
-        ("模型基准", "Dh=2b/Φ", "换热面积", "A_plate", "仅说明计算口径"),
+        ("流道基准", "Dh=2b/Φ", "换热面积", "A_plate", "Huang 核沸腾用气泡直径 d_b"),
         *[("原文几何", r["corr"], r["geometry_basis"]["original_diameter"],
            r["geometry_basis"]["original_area"], r["geometry_basis"]["note"]) for r in refs],
         *[("参考几何待核实", note, "", "", "") for note in sorted({n for r in refs for n in r["geometry_notes"]})],
@@ -178,6 +178,9 @@ def export_result_excel(project: PHEProject, result: SimulationResult, filepath:
         ("承压与设计限值", f"P_des={a.P_design_MPa:.2f} MPa, T_des={a.T_design_C:.1f}°C", "接管布置", f"{ps.nozzle_layout} 型 ({ps.label})", f"壁面黏度修正: {'启用' if sv.enable_wall_viscosity else '关闭'}"),
         ("工程适用边界说明", "本计算书基于公开文献通用关联式，用于热力/水力校核与方案初筛；正式报价建议结合实测板型标定，且不替代 ASME / GB 150 承压强度机械设计。", "", "", ""),
     ]
+    for side, check in result.film_comparison.items():
+        rows.append(("两相换热系数对照", check.summary, "热侧" if side == "hot" else "冷侧",
+                     "相同两相段，未加油修正与标定", "差值不代表实测误差，不参与选型"))
     for side, check in result.longo_boiling.items():
         rows.append(("Longo 蒸发敏感性", check.summary, "热侧" if side == "hot" else "冷侧",
                      "固定两相段，油修正前", "单项变化，不参与选型"))
@@ -201,7 +204,7 @@ def export_result_excel(project: PHEProject, result: SimulationResult, filepath:
             for c_idx, val in enumerate(row, start=1):
                 cell = ws.cell(row=r_idx, column=c_idx, value=val)
                 cell.font = hdr_font if row[0] == "参数项目" else body_font
-        if row[0] == "Longo 蒸发敏感性":
+        if row[0] in ("Longo 蒸发敏感性", "两相换热系数对照"):
             ws.row_dimensions[r_idx].height = 190
             for cell in ws[r_idx]:
                 cell.alignment = Alignment(wrap_text=True, vertical="center")
@@ -424,6 +427,12 @@ def export_result_summary_csv(project: PHEProject, result: SimulationResult, fil
         ("cold_hydraulics", "local_losses_kPa", dp_loc_cold_json, "json"),
     ]
 
+    for side, check in result.film_comparison.items():
+        section = "film_comparison_" + side
+        summary_rows.append((section, "basis", "相同两相段，未加油修正与标定，差值不代表实测误差", ""))
+        for key, val in vars(check).items():
+            unit = "W/(m²·K)" if key.startswith("h_") else "%" if key == "delta_pct" else ""
+            summary_rows.append((section, key, "" if val is None else str(val), unit))
     for side, check in result.longo_boiling.items():
         section = "longo_boiling_" + side
         summary_rows.append((section, "basis", "固定两相段，油修正前，单项变化，不参与选型", ""))

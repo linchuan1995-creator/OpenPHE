@@ -245,7 +245,7 @@ class ResultsPanel(QWidget):
         rows = [
             ("介质", friendly_fluid_label(op.hot.fluid_id), friendly_fluid_label(op.cold.fluid_id), "-"),
             ("物性来源引擎", res.backend_hot, res.backend_cold, "NIST REFPROP / CoolProp"),
-            ("原文几何口径", side_basis("hot"), side_basis("cold"), "本程序 Dh=2b/Φ，换热用 A_plate"),
+            ("原文几何口径", side_basis("hot"), side_basis("cold"), "流道 Dh=2b/Φ，Huang 核沸腾用 d_b，换热用 A_plate"),
             ("关联式参考数据对照 (MAPE/Bias)", side_notes("hot"), side_notes("cold"), val_note_txt),
             ("压缩机润滑 / 油膜", oil_h, oil_c, "无油系统=0%无油衰减"),
             ("质量流量", f"{res.m_dot_hot_kgs:.4f} kg/s ({res.m_dot_hot_kgs*3600:.1f} kg/h)", f"{res.m_dot_cold_kgs:.4f} kg/s ({res.m_dot_cold_kgs*3600:.1f} kg/h)", "进口换算"),
@@ -278,6 +278,10 @@ class ResultsPanel(QWidget):
             ("内部容积 / 充注量", f"{res.vol_internal_hot_L:.2f} L / {res.charge_hot_kg:.3f} kg", f"{res.vol_internal_cold_L:.2f} L / {res.charge_cold_kg:.3f} kg", f"干重 {res.weight_dry_kg:.1f} / 湿重 {res.weight_wet_kg:.1f} kg"),
             ("进出口绝压", f"{res.P_hot_in_kPa:.1f} → {res.P_hot_out_kPa:.1f}", f"{res.P_cold_in_kPa:.1f} → {res.P_cold_out_kPa:.1f}", f"独立焓差平衡误差 {res.energy_balance_err_pct:.4f}%"),
         ]
+        if res.film_comparison:
+            rows.append(("两相换热系数对照",
+                         *(res.film_comparison[k].summary if k in res.film_comparison else "—"
+                           for k in ("hot", "cold")), "同一两相段，未加油修正与标定，差值不代表实测误差"))
         if res.longo_boiling:
             rows.append(("Longo 蒸发敏感性",
                          *(res.longo_boiling[k].summary if k in res.longo_boiling else "—"

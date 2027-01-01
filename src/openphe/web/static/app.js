@@ -550,6 +550,10 @@ function renderResults(res) {
   const geoNotes = [...new Set(refs.flatMap(r => r.geometry_notes || []))];
 
   const rows = [
+    ...(Object.keys(res.film_comparison || {}).length ? [[
+      '两相换热系数对照', res.film_comparison.hot?.summary || '—',
+      res.film_comparison.cold?.summary || '—', '同一两相段，未加油修正与标定，差值不代表实测误差'
+    ]] : []),
     ...(Object.keys(res.longo_boiling || {}).length ? [[
       'Longo 蒸发敏感性', res.longo_boiling.hot?.summary || '—',
       res.longo_boiling.cold?.summary || '—', '固定两相段，油修正前，单项变化，不参与选型'
@@ -579,7 +583,7 @@ function renderResults(res) {
     ),
     ['壁面剪切 / 偏流 m²', `${(mh.wall_shear_hot_Pa ?? 0).toFixed(1)} Pa · m²=${res.maldist_m2_hot.toFixed(3)}`, `${(mh.wall_shear_cold_Pa ?? 0).toFixed(1)} Pa · m²=${res.maldist_m2_cold.toFixed(3)}`, `多流程 F_mp=${res.F_multipass.toFixed(3)} · 端板=${res.end_plate_factor.toFixed(3)}`],
     ['内部容积 / 充注量', `${res.vol_internal_hot_L.toFixed(2)} L / ${res.charge_hot_kg.toFixed(3)} kg`, `${res.vol_internal_cold_L.toFixed(2)} L / ${res.charge_cold_kg.toFixed(3)} kg`, `干重 ${res.weight_dry_kg.toFixed(1)} kg / 湿重 ${res.weight_wet_kg.toFixed(1)} kg`],
-    ['原文几何口径', basisSide('hot'), basisSide('cold'), '本程序 Dh=2b/Φ，换热用 A_plate'],
+    ['原文几何口径', basisSide('hot'), basisSide('cold'), '流道 Dh=2b/Φ，Huang 核沸腾用 d_b，换热用 A_plate'],
     ['同工质参考（待核实）', auditSide('hot'), auditSide('cold'),
       ['按相态及指标分组，未匹配工况', ...geoNotes].join(' / ')],
   ];

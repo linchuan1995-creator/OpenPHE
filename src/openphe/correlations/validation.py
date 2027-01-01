@@ -144,8 +144,8 @@ CORRELATION_METADATA: dict[str, dict[str, str]] = {
     },
     "HanLeeKim2003": {
         "name": "Han, Lee & Kim (2003) 蒸发",
-        "range": "β=45°~70° (主流轴), G=13~34, x=0.15~0.9",
-        "published": "R410A/R22 实验范围；软板外推属程序适配",
+        "range": "R410A/R22，G=13~34，x=0.15~0.9，q=2.5~8.5 kW/m²，蒸发温度 5~15°C",
+        "published": "原实验角 20°、35°、45°。程序按水平轴解释，二次文献转录待核，软板外推属程序适配",
     },
     "Huang2012": {
         "name": "Huang, Sheer & Bailey-McEwan (2012)",
@@ -226,7 +226,7 @@ _ORIGINAL_BASES = {
     "Amalfi2016": ("2b/Φ", _PENDING, "Part 2 式 15 后，流动截面 bW"),
     "Longo2015": (_PENDING, _PENDING, "蒸发，不能沿用冷凝依据"),
     "HanLeeKim2003": (_PENDING, _PENDING, "蒸发"),
-    "Huang2012": (_PENDING, _PENDING, ""),
+    "Huang2012": ("气泡脱离直径 d_b", _PENDING, "仅核沸腾项采用 d_b，流道压降仍用 Dh"),
     "LongoCond2015": (_PENDING, "投影面积", "冷凝式 5–9，按 hA 守恒转换"),
     "HanLeeKimCond2003": _HAN,
     "HanLeeKimCond2003Core": _HAN,
@@ -246,13 +246,14 @@ def geometry_basis(corr: str, category: str) -> dict[str, str]:
     friction = category in ("single_phase_dp", "two_phase_dp")
     if friction:
         area = _NA
-    return dict(solver_diameter="2b/Φ", solver_area=_NA if friction else "A_plate",
+    length = "气泡脱离直径 d_b" if corr == "Huang2012" and not friction else "2b/Φ"
+    return dict(solver_diameter=length, solver_area=_NA if friction else "A_plate",
                 original_diameter=diameter, original_area=area, note=note)
 
 
 def basis_label(corr: str, category: str) -> str:
     basis = geometry_basis(corr, category)
-    text = f"{corr} 原文 Dh={basis['original_diameter']}"
+    text = f"{corr} 原文特征长度={basis['original_diameter']}"
     if basis["solver_area"] != _NA:
         text += f"，面积={basis['original_area']}"
     return text
