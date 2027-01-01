@@ -104,6 +104,11 @@ CORRELATION_METADATA: dict[str, dict[str, str]] = {
         "range": "β=15°~78°, Re=10~10⁴, Pr=0.7~500",
         "published": "VDI N6 示例已独立复算；非工程精度保证",
     },
+    "Martin1996Smooth": {
+        "name": "Martin 连续过渡（工程修正）",
+        "range": "沿用 Martin 几何，局部 Re 1800–2200 平滑",
+        "published": "OpenPHE 数值处理，区间未经实验标定",
+    },
     "Dovic2009": {
         "name": "Dović, Palm & Švaić (2009)",
         "range": "原文对照 β=15°~67°, Re=2~10⁴, b/λ=0.26~0.40",
@@ -441,6 +446,7 @@ def run_experimental_validation(
 
     sp_corrs = (
         "Martin1996",
+        "Martin1996Smooth",
         "Dovic2009",
         "Wanniarachchi1995",
         "MuleyManglik1999",

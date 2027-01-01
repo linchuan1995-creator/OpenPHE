@@ -30,7 +30,7 @@ from ..models.project import SolverSettings
 from ..properties.backend import FluidState, SaturationState
 from .geometry import area_ratio, diameter_mm, flow_angle, formula_angle, projected_to_plate
 from .longo import local_re_eq, nucleate_term
-from .single_phase import eval_single_phase
+from .single_phase import MARTIN_SMOOTH, eval_single_phase
 
 EVAPORATION_CORRELATIONS: tuple[tuple[str, str], ...] = (
     ("Amalfi2016", "Amalfi, Vakili-Farahani & Thome (2016)（沸腾，按 Bd 分支）"),
@@ -367,9 +367,13 @@ def eval_condensation(
     De_m = dh_mm * 1e-3
     xc = max(0.01, min(0.99, float(x)))
     p_r = max(0.01, min(0.92, sat.P_kPa / max(sat.P_crit_kPa, 100.0)))
-    st_l = _liquid_only_state(sat)
     # Unscaled all-liquid h_lo so calib_ht_scale is applied EXACTLY ONCE at the end!
-    h_lo = eval_single_phase("Martin1996", plate, st_l, G_kg_m2s, settings, side=side, apply_calib=False).h
+    # Longo uses no all-liquid floor. Avoid an unrelated mixed-channel solve.
+    if name in ("HanLeeKimCond2003", "YanLioLin1999", "Shah2016", "Shah1979"):
+        sp = settings.sp_corr_hot if side == "hot" else settings.sp_corr_cold
+        st_l = _liquid_only_state(sat)
+        base = MARTIN_SMOOTH if (sp or "").strip() == MARTIN_SMOOTH else "Martin1996"
+        h_lo = eval_single_phase(base, plate, st_l, G_kg_m2s, settings, side=side, apply_calib=False).h
 
     g = 9.81
     L_m = max(plate.L_eff_mm * 1e-3, 0.1)

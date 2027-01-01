@@ -7,8 +7,8 @@ LITERATURE_CATALOG: tuple[dict[str, str], ...] = (
         "category": "单相传热与压降",
         "name": "Martin (1996) / VDI Heat Atlas Section N6",
         "citation": "Martin, H. (1996). A theoretical approach to predict the performance of chevron-type plate heat exchangers. Chem. Eng. Process., 35(4), 301-310.",
-        "scope": "广义 Lévêque 理论关联式；覆盖 β=15°~78°、层流-湍流全区，工业界最权威通用基准。",
-        "status": "已内置 (Martin1996)",
+        "scope": "广义 Lévêque 理论关联式；覆盖 β=15°~78°、层流-湍流全区，连续版在 Re 1800–2200 加入 OpenPHE 平滑处理。",
+        "status": "已内置 (Martin1996)，工程版 Martin1996Smooth 未独立标定",
     },
     {
         "category": "单相传热与压降",

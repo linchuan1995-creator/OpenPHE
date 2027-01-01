@@ -10,6 +10,7 @@ _NA = "不适用"
 _HAN = ("2b/Φ", _PENDING, "Han 冷凝式 1–3，b=p−δ")
 _ORIGINAL_BASES = {
     "Martin1996": ("2b/Φ", _PENDING, "VDI N6 式 4–6，理想 b=2â"),
+    "Martin1996Smooth": ("2b/Φ", _PENDING, "Martin 基式，Re 1800–2200 为 OpenPHE 工程过渡"),
     "Dovic2009": (_PENDING, _PENDING, "另有单元流道尺度换算"),
     "Wanniarachchi1995": (_PENDING, _PENDING, ""),
     "MuleyManglik1999": (_PENDING, _PENDING, ""),

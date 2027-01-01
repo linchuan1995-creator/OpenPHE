@@ -1,7 +1,8 @@
 """Single-phase chevron plate heat transfer and Darcy friction correlations.
 
-All correlations implemented purely from open engineering literature:
+Literature correlations and OpenPHE engineering options:
 - Martin (1996) / VDI Heat Atlas Section N6 (Chem. Eng. Process. 35, 301-310)
+- Martin1996Smooth (optional numerical blend, not the published switch)
 - Muley & Manglik (1999) (ASME J. Heat Transfer 121, 110-117)
 - Chisholm & Wanniarachchi (1992) (Compact Heat Exchangers)
 - Kumar (1984) (Inst. Chem. Eng. Symp. Ser. 86, 1275-1288)
@@ -21,8 +22,12 @@ from ..models.plate import PlateGeometry
 from ..models.project import SolverSettings
 from ..properties.backend import FluidState
 
+MARTIN_SMOOTH = "Martin1996Smooth"
+MARTIN_BAND = (1800., 2200.)  # Numerical regularization, not a published transition range.
+
 SINGLE_PHASE_CORRELATIONS: tuple[tuple[str, str], ...] = (
     ("Martin1996", "Martin (1996) / VDI Heat Atlas N6（推荐通用）"),
+    (MARTIN_SMOOTH, "Martin 连续过渡（Re 1800–2200，工程修正）"),
     ("Dovic2009", "Dović, Palm & Švaić (2009)（单元流道几何广义模型）"),
     ("Wanniarachchi1995", "Wanniarachchi (1995)（宽Re层流-湍流渐近混合）"),
     ("MuleyManglik1999", "Muley & Manglik (1999)（对照角度 30°~60°）"),
@@ -40,15 +45,8 @@ class SinglePhaseEval:
     Re: float
 
 
-def _martin_1996(Re: float, Pr: float, beta_deg: float, visc_ratio: float) -> tuple[float, float]:
-    """Martin (1996) generalized Lévêque & friction correlation (Darcy ξ)."""
-    re = max(Re, 1.0)
-    phi = math.radians(max(15.0, min(78.0, beta_deg)))
-    c_phi = math.cos(phi)
-    s_phi = math.sin(phi)
-    t_phi = math.tan(phi)
-
-    if re < 2000.0:
+def _martin_branch(re: float, c_phi: float, s_phi: float, t_phi: float, laminar: bool) -> float:
+    if laminar:
         xi0 = 64.0 / re
         xi1 = 597.0 / re + 3.85
     else:
@@ -59,7 +57,26 @@ def _martin_1996(Re: float, Pr: float, beta_deg: float, visc_ratio: float) -> tu
     term1 = c_phi / math.sqrt(max(0.18 * t_phi + 0.36 * s_phi + xi0 / max(c_phi, 1e-4), 1e-9))
     term2 = (1.0 - c_phi) / math.sqrt(max(3.8 * xi1, 1e-9))
     inv_sqrt_xi = term1 + term2
-    f_darcy = 1.0 / max(inv_sqrt_xi * inv_sqrt_xi, 1e-9)
+    return 1.0 / max(inv_sqrt_xi * inv_sqrt_xi, 1e-9)
+
+
+def _martin_1996(Re: float, Pr: float, beta_deg: float, visc_ratio: float,
+                 *, smooth: bool = False) -> tuple[float, float]:
+    """Original Martin switch by default. Optional C1 blend of Darcy factors."""
+    re = max(Re, 1.0)
+    phi = math.radians(max(15.0, min(78.0, beta_deg)))
+    c_phi, s_phi, t_phi = math.cos(phi), math.sin(phi), math.tan(phi)
+    lo, hi = MARTIN_BAND
+    if smooth and lo < re < hi:
+        # Both branches at the SAME local Re. Recompute Nu from the blended
+        # friction law to keep heat transfer and hydraulic resistance coupled.
+        t = (re - lo) / (hi - lo)
+        weight = t*t*(3.0 - 2.0*t)
+        low = _martin_branch(re, c_phi, s_phi, t_phi, True)
+        high = _martin_branch(re, c_phi, s_phi, t_phi, False)
+        f_darcy = low + weight*(high - low)
+    else:
+        f_darcy = _martin_branch(re, c_phi, s_phi, t_phi, re < 2000.0)
 
     sin_2phi = max(math.sin(2.0 * phi), 0.15)
     Nu = 0.122 * (Pr ** (1.0 / 3.0)) * (visc_ratio ** (1.0 / 6.0)) * ((f_darcy * re * re * sin_2phi) ** 0.374)
@@ -263,8 +280,8 @@ def _eval_sp_single_angle(
         Nu = max(3.66, settings.custom_C * (Re ** settings.custom_m) * (Pr ** settings.custom_n) * (visc_ratio ** 0.14))
         f_d = max(0.01, settings.custom_K1 * (Re ** settings.custom_n1))
         return Nu, f_d
-    if name == "Martin1996":
-        return _martin_1996(Re, Pr, beta_deg, visc_ratio)
+    if name in ("Martin1996", MARTIN_SMOOTH):
+        return _martin_1996(Re, Pr, beta_deg, visc_ratio, smooth=name == MARTIN_SMOOTH)
     raise ValueError(f"未知单相关联式: {name}")
 
 

@@ -48,7 +48,7 @@ class Integrity(unittest.TestCase):
                                HEADER.upper(), enc)
                 self.assertEqual(ds[0]["points"][0]["id"], "样本")
                 out = v.run_experimental_validation(self.engine, ds)
-                self.assertEqual(sum(s.n_points for s in out), 12 if observation=="50,0.5" else 6)
+                self.assertEqual(sum(s.n_points for s in out), 14 if observation=="50,0.5" else 7)
 
     def test_unit_and_metric_mismatch(self):
         row = "evaporation,R134a,65,2,8,278,10,22,10,0.4,3000,1.55"
@@ -75,7 +75,8 @@ class Integrity(unittest.TestCase):
         path = v.export_validation_report_csv(out, self.file.with_suffix(".out"))
         with path.open(encoding="utf-8-sig") as f:
             rows = list(csv.reader(f))[1:]
-        self.assertEqual(len(rows), 27)  # 25 previous rows + two independent HTC comparisons
+        self.assertEqual(len(rows), 29)  # Includes the optional Martin HTC and friction rows
+        self.assertEqual(sum(row[1] == "Martin1996Smooth" for row in rows), 2)
         self.assertCountEqual([row[1] for row in rows], [s.corr_id for s in out])
         for core in ("HanLeeKimCond2003Core", "YanLioLin1999Core"):
             matches = [row for row in rows if row[1] == core]

@@ -24,7 +24,7 @@ from ..correlations.film_comparison import BOILING, CONDENSING, FilmComparison, 
 from ..correlations.geometry import area_ratio, diameter_mm, flow_angle
 from ..correlations.amalfi import extrapolation_notes
 from ..correlations.longo import LongoComparison, compare_condensation
-from ..correlations.single_phase import eval_single_phase
+from ..correlations.single_phase import MARTIN_SMOOTH, eval_single_phase
 from ..correlations.two_phase import (
     CONDENSATION_CORES,
     BoilingComparison,
@@ -579,6 +579,8 @@ def _solve_project_fixed(
             raise InterruptedError("计算已取消")
 
     warnings: list[str] = list(plate.validate())
+    if MARTIN_SMOOTH in (settings.sp_corr_hot, settings.sp_corr_cold):
+        warnings.append("已选 Martin1996Smooth：局部 Re 1800–2200 平滑过渡为工程修正，未经独立实验标定")
     if eng.refprop_error and settings.property_backend != "coolprop":
         warnings.append(f"REFPROP 加载回退 CoolProp: {eng.refprop_error}")
 
