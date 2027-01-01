@@ -167,6 +167,8 @@ def export_result_excel(project: PHEProject, result: SimulationResult, filepath:
            f"ΔTout={step.outlet_temperature_change_K:.3g} K, ΔTwall={step.min_wall_temperature_change_K:.3g} K",
            f"Δ相区={step.zone_change_pp:.3g} pp, Δx={step.outlet_quality_change:.3g}; {'通过' if step.stable else '未通过'}")
           for step in result.mesh_verification.steps],
+        *[("相区分辨率", f"{step.coarse_n}→{step.fine_n}", step.phase_note, "", "")
+          for step in result.mesh_verification.steps if step.phase_note],
         ("耦合验收", f"压力残差 {result.pressure_residual_kPa:.4g} kPa", "多流程网络", "通过" if result.multipass_converged else "未通过", "综合设计检查通过" if result.design_limits_ok else "综合设计检查未通过"),
         ("承压与设计限值", f"P_des={a.P_design_MPa:.2f} MPa, T_des={a.T_design_C:.1f}°C", "接管布置", f"{ps.nozzle_layout} 型 ({ps.label})", f"壁面黏度修正: {'启用' if sv.enable_wall_viscosity else '关闭'}"),
         ("工程适用边界说明", "本计算书基于公开文献通用关联式，用于热力/水力校核与方案初筛；正式报价建议结合实测板型标定，且不替代 ASME / GB 150 承压强度机械设计。", "", "", ""),

@@ -537,6 +537,8 @@ def solve_project(
     else:
         diagnostic.status = "limit"
         diagnostic.message = "网格敏感告警：达到分段上限，未获得连续两次满足阈值的比较；结果需人工复核。"
+    if diagnostic.steps and diagnostic.steps[-1].phase_note:
+        diagnostic.message += " " + diagnostic.steps[-1].phase_note
     if diagnostic.status != "stable":
         result.warnings.append(diagnostic.message)
     result.mesh_verification = diagnostic
@@ -705,6 +707,13 @@ def _solve_project_fixed(
             Gh_i = G_h_seg[i]
             Gc_i = G_c_seg[i]
 
+            # A cell uses one midpoint pressure. Carry enthalpy across the
+            # pressure step, not the previous cell’s saturation temperature.
+            if not force_zero_flux:
+                if st_h_cur.phase == "two_phase" and st_h_cur.P_kPa != Ph_i:
+                    st_h_cur = eng.state_HP(op.hot.fluid_id, H_h, Ph_i, st_h_cur.T_C)
+                if st_c_cur.phase == "two_phase" and st_c_cur.P_kPa != Pc_i:
+                    st_c_cur = eng.state_HP(op.cold.fluid_id, H_c, Pc_i, st_c_cur.T_C)
             dT_start = st_h_cur.T_C - st_c_cur.T_C
             if force_zero_flux or dT_start <= 1e-6:
                 q_seg = 0.0

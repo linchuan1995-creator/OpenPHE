@@ -360,6 +360,7 @@ class MainWindow(QMainWindow):
         self.struct_panel.apply_library_entry(entry, n_total=cand.n_total_opt, from_library=from_library)
         if getattr(cand, "actual_n_segments", 0) > 0:
             self.corr_panel.sp_nseg.setValue(int(cand.actual_n_segments))
+            self.corr_panel.chk_auto_mesh.setChecked(False)
         self._solve_seq += 1
         seq = self._solve_seq
         proj = copy.deepcopy(self.collect_project())

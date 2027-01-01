@@ -30,6 +30,7 @@ class MeshStep:
     decision_unchanged: bool
     phases_unchanged: bool
     stable: bool
+    phase_note: str = ""
 
 
 @dataclass
@@ -50,6 +51,43 @@ def _rel_pct(a: float, b: float, floor: float) -> float:
 
 def _abs_delta(a: float, b: float) -> float:
     return abs(a - b) if math.isfinite(a) and math.isfinite(b) else math.inf
+
+
+def phase_resolution(result: SimulationResult) -> tuple[tuple, str]:
+    """Count distinct runs in axial order, including phases seen only at a face.
+
+    A one-cell zone has no interior pair. Two cells is a minimum diagnostic
+    guard, not a claim of spatial accuracy. Ignore supercritical transitions.
+    """
+    signatures, notes = [], []
+    for side, label in (("hot", "热侧"), ("cold", "冷侧")):
+        phases = [getattr(s, "phase_" + side, "") for s in result.segments]
+        if not phases or not all(phases):
+            continue
+        faces = (getattr(result, "phase_" + side + "_channel_in", ""),
+                 getattr(result, "phase_" + side + "_channel_out", ""))
+        observed = set(phases).union(faces) - {""}
+        if "two_phase" not in observed and not {"liquid", "vapor"} <= observed:
+            continue
+        runs = []
+        for phase in phases:
+            if not runs or runs[-1][0] != phase:
+                runs.append([phase, 0])
+            runs[-1][1] += 1
+        signatures.append((side, faces, tuple(k for k, _ in runs)))
+        for phase, name in (("liquid", "液相"), ("two_phase", "两相"), ("vapor", "汽相")):
+            if phase not in observed and not (phase == "two_phase" and {"liquid", "vapor"} <= observed):
+                continue
+            count = min((n for k, n in runs if k == phase), default=0)
+            if count < 2:
+                notes.append(f"{label}{name}区仅 {count} 个连续单元")
+    return tuple(signatures), "；".join(notes)
+
+
+def phase_grid_note(coarse: SimulationResult, fine: SimulationResult) -> str:
+    a, _ = phase_resolution(coarse)
+    b, note = phase_resolution(fine)
+    return note or ("流道相区序列发生变化" if a != b else "")
 
 
 def compare_grids(coarse: SimulationResult, fine: SimulationResult) -> MeshStep:
@@ -81,11 +119,12 @@ def compare_grids(coarse: SimulationResult, fine: SimulationResult) -> MeshStep:
                                                     fine.regime_hot.dryout_risk, fine.regime_cold.dryout_risk)
     phases = (coarse.phase_hot_out, coarse.phase_cold_out) == (fine.phase_hot_out, fine.phase_cold_out)
     metrics = (q, hyd, net, tout, wall, zone, quality)
-    stable = (valid and decisions and phases and all(math.isfinite(v) for v in metrics)
+    phase_note = phase_grid_note(coarse, fine)
+    stable = (valid and decisions and phases and not phase_note and all(math.isfinite(v) for v in metrics)
               and len(fine.segments) > len(coarse.segments)
               and q <= 0.5 and hyd <= 1.0 and net <= 1.0 and tout <= 0.10
               and wall <= 0.20 and zone <= 2.0 and quality <= 0.01)
-    return MeshStep(len(coarse.segments), len(fine.segments), *metrics, valid, decisions, phases, stable)
+    return MeshStep(len(coarse.segments), len(fine.segments), *metrics, valid, decisions, phases, stable, phase_note)
 
 
 def next_grid(n: int) -> int:

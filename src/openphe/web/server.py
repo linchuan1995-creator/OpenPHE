@@ -599,6 +599,8 @@ def create_app() -> FastAPI:
                     adopted_proj.solver = prepare_library_screening_solver(proj.solver, c.source_entry)
                     if c.actual_n_segments > 0:
                         adopted_proj.solver.n_segments = c.actual_n_segments
+                if c.actual_n_segments > 0:
+                    adopted_proj.solver.auto_mesh_refine = False
                 q_tgt_val = round(c.Q_target_kW, 2) if (c.target_valid and math.isfinite(c.Q_target_kW)) else None
                 margin_val = round(c.margin_pct, 2) if (c.target_valid and math.isfinite(c.margin_pct)) else None
                 out.append({
