@@ -139,6 +139,8 @@ function projectToForm(proj) {
     $('p-delta').value = p.delta;
     $('p-Dport').value = p.D_port;
     $('p-comp').value = p.comp_pitch_mm || '';
+    $('p-vol').value = p.channel_volume_ml || '';
+    $('p-vol-c').value = p.channel_volume_cold_ml || '';
     $('p-kb').value = p.kb;
     $('p-wedge').value = p.w_edge;
     $('p-material').value = p.material;
@@ -146,8 +148,8 @@ function projectToForm(proj) {
     $('p-asym').checked = !!p.asymmetric;
     $('asym-box').style.display = p.asymmetric ? '' : 'none';
     $('p-h-c').value = p.b_press_cold || '';
-    $('p-pitch-c').value = p.pitch_cold || p.pitch;
-    $('p-beta-c').value = p.beta_cold || p.beta;
+    $('p-pitch-c').value = p.pitch_cold || '';
+    $('p-beta-c').value = p.beta_cold || '';
     $('p-kb-c').value = p.kb_cold || '';
 
     $('p-tmix').checked = !!p.thermal_mixing;
@@ -279,9 +281,18 @@ function formToProject() {
   p.material = $('p-material').value;
 
   p.asymmetric = $('p-asym').checked;
+  function volume(id) {
+    const el = $(id);
+    const v = Number(el.value);
+    if (el.validity?.badInput || !Number.isFinite(v) || v < 0 || v > 1e6) throw new Error('单流道净容积应为 0 至 1000000 mL');
+    return v;
+  }
+  p.channel_volume_ml = volume('p-vol');
+  p.channel_volume_cold_ml = p.asymmetric ? volume('p-vol-c') : 0;
+  if (p.channel_volume_ml && p.comp_pitch_mm) throw new Error('同侧压紧板节距与单流道净容积不能同时指定');
   p.b_press_cold = numOr($('p-h-c').value, 0);
-  p.pitch_cold = parseFloat($('p-pitch-c').value) || p.pitch;
-  p.beta_cold = parseFloat($('p-beta-c').value) || p.beta;
+  p.pitch_cold = numOr($('p-pitch-c').value, 0);
+  p.beta_cold = numOr($('p-beta-c').value, 0);
   p.kb_cold = numOr($('p-kb-c').value, 0);
 
   p.thermal_mixing = $('p-tmix').checked;
@@ -308,11 +319,11 @@ function formToProject() {
   if (a.library_source_plate && prevPlate) {
     const geomKeys = [
       'name', 'L_p', 'W_p', 'L_eff_override', 'W_eff_override', 'b_press', 'pitch', 'beta',
-      'delta', 'D_port', 'kb', 'comp_pitch_mm', 'w_edge', 'material', 'asymmetric', 'b_press_cold', 'pitch_cold',
+      'delta', 'D_port', 'kb', 'comp_pitch_mm', 'channel_volume_ml', 'channel_volume_cold_ml', 'w_edge', 'material', 'asymmetric', 'b_press_cold', 'pitch_cold',
       'beta_cold', 'kb_cold', 'thermal_mixing', 'beta_H', 'beta_L', 'frac_H', 'frac_M', 'frac_L',
     ];
     const plateChanged = a.exchanger_type !== prevType || geomKeys.some((k) => {
-      const nv = p[k], ov = prevPlate[k];
+      const nv = p[k], ov = prevPlate[k] ?? (k.startsWith('channel_volume_') ? 0 : undefined);
       return (typeof nv === 'number' && typeof ov === 'number')
         ? Math.abs(nv - ov) > 1e-12
         : String(nv ?? '') !== String(ov ?? '');
@@ -455,6 +466,8 @@ function renderDerivedGeometry(d) {
   $('derived-geo-box').innerHTML = `
     <div>净间隙 b: ${d.b_hot_mm}${d.b_cold_mm !== d.b_hot_mm ? '/' + d.b_cold_mm : ''} mm</div>
     <div>净间隙来源 (热/冷): ${escapeHtml(d.b_hot_source)} / ${escapeHtml(d.b_cold_source)}</div>
+    <div>单流道有效区 (热/冷): ${d.active_volume_hot_ml} / ${d.active_volume_cold_ml} mL</div>
+    <div>Φ 来源 (热/冷): ${escapeHtml(d.phi_hot_source)} / ${escapeHtml(d.phi_cold_source)}</div>
     <div>有效流道: ${d.L_eff_mm}×${d.W_eff_mm} mm</div>
     <div>当量直径 De (热/冷): ${d.De_hot_mm} / ${d.De_cold_mm} mm</div>
     <div>扩展系数 Φ (热/冷): ${d.Phi_hot} / ${d.Phi_cold}</div>
@@ -532,6 +545,8 @@ function renderResults(res) {
   const mh = res.mech_hydraulics || {};
   const auditSide = side => refs.filter(r => r.side === side)
     .map(r => `${r.label} ${r.corr} · ${r.summary}`).join(' / ') || '—';
+  const basisSide = side => refs.filter(r => r.side === side && r.basis_label)
+    .map(r => r.basis_label).join(' / ') || '—';
   const geoNotes = [...new Set(refs.flatMap(r => r.geometry_notes || []))];
 
   const rows = [
@@ -560,6 +575,7 @@ function renderResults(res) {
     ),
     ['壁面剪切 / 偏流 m²', `${(mh.wall_shear_hot_Pa ?? 0).toFixed(1)} Pa · m²=${res.maldist_m2_hot.toFixed(3)}`, `${(mh.wall_shear_cold_Pa ?? 0).toFixed(1)} Pa · m²=${res.maldist_m2_cold.toFixed(3)}`, `多流程 F_mp=${res.F_multipass.toFixed(3)} · 端板=${res.end_plate_factor.toFixed(3)}`],
     ['内部容积 / 充注量', `${res.vol_internal_hot_L.toFixed(2)} L / ${res.charge_hot_kg.toFixed(3)} kg`, `${res.vol_internal_cold_L.toFixed(2)} L / ${res.charge_cold_kg.toFixed(3)} kg`, `干重 ${res.weight_dry_kg.toFixed(1)} kg / 湿重 ${res.weight_wet_kg.toFixed(1)} kg`],
+    ['原文几何口径', basisSide('hot'), basisSide('cold'), '本程序 Dh=2b/Φ，换热用 A_plate'],
     ['同工质参考（待核实）', auditSide('hot'), auditSide('cold'),
       ['按相态及指标分组，未匹配工况', ...geoNotes].join(' / ')],
   ];

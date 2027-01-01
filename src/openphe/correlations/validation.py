@@ -210,6 +210,54 @@ CORRELATION_METADATA: dict[str, dict[str, str]] = {
 }
 
 
+# Original-source conventions are independent of OpenPHE's computational basis.
+# Never infer an original diameter from an implementation or a different paper.
+_PENDING = "待核"
+_NA = "不适用"
+_HAN = ("2b/Φ", _PENDING, "Han 冷凝式 1–3，b=p−δ")
+_ORIGINAL_BASES = {
+    "Martin1996": ("2b/Φ", _PENDING, "VDI N6 式 4–6，理想 b=2â"),
+    "Dovic2009": (_PENDING, _PENDING, "另有单元流道尺度换算"),
+    "Wanniarachchi1995": (_PENDING, _PENDING, ""),
+    "MuleyManglik1999": (_PENDING, _PENDING, ""),
+    "Kumar1984": (_PENDING, _PENDING, ""),
+    "ChisholmWanniarachchi1992": (_PENDING, _PENDING, ""),
+    "CustomPowerLaw": (_NA, _NA, "用户标定依赖当前几何"),
+    "Amalfi2016": (_PENDING, _PENDING, "沸腾"),
+    "Longo2015": (_PENDING, _PENDING, "蒸发，不能沿用冷凝依据"),
+    "HanLeeKim2003": (_PENDING, _PENDING, "蒸发"),
+    "Huang2012": (_PENDING, _PENDING, ""),
+    "LongoCond2015": (_PENDING, "投影面积", "冷凝式 5–9，按 hA 守恒转换"),
+    "HanLeeKimCond2003": _HAN,
+    "HanLeeKimCond2003Core": _HAN,
+    "YanLioLin1999": (_PENDING, _PENDING, ""),
+    "YanLioLin1999Core": (_PENDING, _PENDING, ""),
+    "Shah2016": ("圆管内径", _NA, "使用 1979 圆管式的板换适配"),
+    "Amalfi2016DP": (_PENDING, _NA, "沸腾摩擦"),
+    "Friedel1979": ("圆管内径", _NA, "板换适配"),
+    "MSH1986": ("圆管内径", _NA, "板换适配"),
+    "LockhartMartinelli": (_PENDING, _NA, "板换适配"),
+    "Homogeneous": (_NA, _NA, "均相混合物"),
+}
+
+
+def geometry_basis(corr: str, category: str) -> dict[str, str]:
+    diameter, area, note = _ORIGINAL_BASES.get(corr, (_PENDING, _PENDING, ""))
+    friction = category in ("single_phase_dp", "two_phase_dp")
+    if friction:
+        area = _NA
+    return dict(solver_diameter="2b/Φ", solver_area=_NA if friction else "A_plate",
+                original_diameter=diameter, original_area=area, note=note)
+
+
+def basis_label(corr: str, category: str) -> str:
+    basis = geometry_basis(corr, category)
+    text = f"{corr} 原文 Dh={basis['original_diameter']}"
+    if basis["solver_area"] != _NA:
+        text += f"，面积={basis['original_area']}"
+    return text
+
+
 def default_benchmark_json_path() -> Path:
     """Locate bundled ``data/experimental_benchmarks.json`` across dev & PyInstaller builds."""
     candidates: list[Path] = [Path(__file__).resolve().parents[1] / "data" / "experimental_benchmarks.json"]
@@ -700,6 +748,7 @@ def project_reference_rows(project, result, *, lookup, engine=None):
             if bounds:
                 summary += f"，样本 x={bounds[0]:g}–{bounds[1]:g}"
             rows.append(dict(quality_range=bounds, side=side, fluid=stream.fluid_id, category=category, regime=regime,
+                             geometry_basis=geometry_basis(corr, category), basis_label=basis_label(corr, category),
                              label=label, corr=corr, n=len(points), mape=mape, bias=bias,
                              status_badge=stat.status_badge, summary=summary,
                              geometry_notes=sorted({p.geometry_note for p in points if p.geometry_note}),

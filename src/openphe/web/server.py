@@ -84,6 +84,10 @@ def _derived_geometry(proj: PHEProject) -> dict[str, Any]:
     ch_h = p.hot_channel
     ch_c = p.cold_channel
     return {
+        "active_volume_hot_ml": round(ch_h.active_volume_ml, 6),
+        "active_volume_cold_ml": round(ch_c.active_volume_ml, 6),
+        "phi_hot_source": ch_h.phi_source,
+        "phi_cold_source": ch_c.phi_source,
         "b_hot_source": ch_h.b_source,
         "b_cold_source": ch_c.b_source,
         "b_hot_mm": round(ch_h.b_mm, 3),
@@ -302,6 +306,8 @@ def create_app() -> FastAPI:
     def _validate_project_budget(proj: PHEProject) -> None:
         """Enforce safe server-side bounds on plate count, passes, segments, and refprop_path."""
         proj.solver.refprop_path = ""
+        if errors := proj.plate.volume_errors():
+            raise ValueError(errors[0])
         if not 1 <= proj.solver.max_iter <= 2000:
             raise ValueError("迭代上限超出范围")
         n_tot = int(proj.assembly.n_total)

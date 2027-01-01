@@ -496,6 +496,8 @@ def solve_project(
     refinement uses identical inputs and the same property engine; the caller's
     project and iterative convergence/engineering validity flags are preserved.
     """
+    if errors := project.plate.volume_errors():
+        raise ValueError(errors[0])
     enabled = project.solver.auto_mesh_refine if verify_mesh is None else verify_mesh
     eng = engine or PropertyEngine(mode=project.solver.property_backend,
                                    refprop_path=project.solver.refprop_path)

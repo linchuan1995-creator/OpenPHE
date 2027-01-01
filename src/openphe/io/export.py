@@ -87,7 +87,9 @@ def export_result_excel(project: PHEProject, result: SimulationResult, filepath:
         ("波纹全深 b_press (mm)", f"热 {ch_h.b_press:.2f} / 冷 {ch_c.b_press:.2f}" if p.asymmetric else f"{ch_h.b_press:.2f}", "波纹节距 pitch (mm)", f"热 {ch_h.pitch:.2f} / 冷 {ch_c.pitch:.2f}" if p.asymmetric else f"{ch_h.pitch:.2f}", ""),
         ("波纹角 β (°)", f"热 {ch_h.beta:.1f} / 冷 {ch_c.beta:.1f}" if p.asymmetric else f"{ch_h.beta:.1f}", "板厚 δ (mm)", f"{p.delta:.2f}", ""),
         ("角孔直径 D_port (mm)", f"热 {ch_h.D_port:.1f} / 冷 {ch_c.D_port:.1f}" if p.asymmetric else f"{ch_h.D_port:.1f}", "间隙系数 kb", f"热 {ch_h.kb:.3f} / 冷 {ch_c.kb:.3f}" if p.asymmetric else f"{ch_h.kb:.3f}", ""),
-        ("平均流道间隙 b (mm)", f"热 {ch_h.b_mm:.2f} / 冷 {ch_c.b_mm:.2f}" if p.asymmetric else f"{ch_h.b_mm:.2f}", "波纹展开系数 Φ", f"{p.Phi:.4f}", ""),
+        ("平均流道间隙 b (mm)", f"热 {ch_h.b_mm:.2f} / 冷 {ch_c.b_mm:.2f}" if p.asymmetric else f"{ch_h.b_mm:.2f}", "波纹展开系数 Φ", f"热 {ch_h.Phi:.4f} / 冷 {ch_c.Phi:.4f}", ""),
+        ("净间隙来源 (热/冷)", f"{ch_h.b_source} / {ch_c.b_source}", "Φ 来源 (热/冷)", f"{ch_h.phi_source} / {ch_c.phi_source}", "Dh = 2b/Φ"),
+        ("单流道有效区 (热/冷 mL)", f"{ch_h.active_volume_ml:.6f} / {ch_c.active_volume_ml:.6f}", "有效长×宽 (mm)", f"{p.L_eff_mm:g} × {p.W_eff_mm:g}", "不含角孔和分配区"),
         ("当量直径 De (mm)", f"热 {ch_h.De_mm:.2f} / 冷 {ch_c.De_mm:.2f}" if p.asymmetric else f"{ch_h.De_mm:.2f}", "单片有效面积 A_plate (m²)", f"{p.A_plate_m2:.4f}", ""),
         ("总板片数 N_total", f"{a.n_total}", "有效传热板数 N_e", f"{a.n_thermal_plates}", f"总面积 {result.A_total_m2:.3f} m²"),
         ("流道配置 / 安装姿态", f"{ps.label} ({orient_str})", "流型 / 流向", f"{'逆流' if ps.arrangement != 'parallel' else '并流'} ({flow_dir_str})", f"整机厚度 {a.bundle_length_mm(ch_h.b_mm, p.delta, ch_c.b_mm if p.asymmetric else None):.1f} mm"),
@@ -150,6 +152,9 @@ def export_result_excel(project: PHEProject, result: SimulationResult, filepath:
         ("单相关联式 (热/冷)", f"{sv.sp_corr_hot} / {sv.sp_corr_cold}", "蒸发 / 冷凝关联式", f"{sv.evap_corr} / {sv.cond_corr}", f"两相压降: {sv.tp_dp_corr}"),
         ("同工质参考（待核实）", "按相态及指标分组", "未匹配工况", "全库统计见表三", "不可作为精度承诺"),
         *[("热侧" if r["side"] == "hot" else "冷侧", r["fluid"], r["label"], r["corr"], r["summary"]) for r in refs],
+        ("模型基准", "Dh=2b/Φ", "换热面积", "A_plate", "仅说明计算口径"),
+        *[("原文几何", r["corr"], r["geometry_basis"]["original_diameter"],
+           r["geometry_basis"]["original_area"], r["geometry_basis"]["note"]) for r in refs],
         *[("参考几何待核实", note, "", "", "") for note in sorted({n for r in refs for n in r["geometry_notes"]})],
         (
             "物性模式 / 实际后端",
@@ -193,7 +198,7 @@ def export_result_excel(project: PHEProject, result: SimulationResult, filepath:
             for c_idx, val in enumerate(row, start=1):
                 cell = ws.cell(row=r_idx, column=c_idx, value=val)
                 cell.font = hdr_font if row[0] == "参数项目" else body_font
-        if len(row) == 5 and row[0] in ("热侧", "冷侧", "参考几何待核实", "关联式适用性", "Longo 整体判据对照"):
+        if len(row) == 5 and row[0] in ("热侧", "冷侧", "净间隙来源 (热/冷)", "单流道有效区 (热/冷 mL)", "原文几何", "平均流道间隙 b (mm)", "参考几何待核实", "关联式适用性", "Longo 整体判据对照"):
             ws.row_dimensions[r_idx].height = 58
             for cell in ws[r_idx]:
                 cell.alignment = Alignment(wrap_text=True, vertical="center")
@@ -322,8 +327,14 @@ def export_result_summary_csv(project: PHEProject, result: SimulationResult, fil
         ("thermal", "LMTD_K", f"{result.LMTD_K:.4f}", "K"),
         ("thermal", "energy_balance_err_pct", f"{result.energy_balance_err_pct:.6f}", "%"),
         # Per-side channel geometry & derivation path (R7 geometry audit)
+        ("geometry", "L_eff_mm", str(project.plate.L_eff_mm), "mm"),
+        ("geometry", "W_eff_mm", str(project.plate.W_eff_mm), "mm"),
+        ("geometry", "comp_pitch_mm", str(project.plate.comp_pitch_mm), "mm"),
+        ("geometry", "delta_mm", str(project.plate.delta), "mm"),
         ("geometry", "b_hot_mm", f"{project.plate.hot_channel.b_mm:.4f}", "mm"),
         ("geometry", "Phi_hot", f"{project.plate.hot_channel.Phi:.5f}", "-"),
+        ("geometry", "active_volume_hot_ml", f"{project.plate.hot_channel.active_volume_ml:.6f}", "mL"),
+        ("geometry", "active_volume_cold_ml", f"{project.plate.cold_channel.active_volume_ml:.6f}", "mL"),
         ("geometry", "De_hot_mm", f"{project.plate.hot_channel.De_mm:.4f}", "mm"),
         ("geometry", "b_source_hot", project.plate.hot_channel.b_source, ""),
         ("geometry", "phi_source_hot", project.plate.hot_channel.phi_source, ""),
@@ -412,6 +423,8 @@ def export_result_summary_csv(project: PHEProject, result: SimulationResult, fil
                                  "W/(m²·K)" if key.startswith("h_") else ""))
     for ref in project_reference_rows(project, result, lookup=get_correlation_stats):
         section = f"reference_{ref['side']}_{ref['category']}"
+        for key, value in ref["geometry_basis"].items():
+            summary_rows.append((section, key, value, ""))
         for key in ("fluid", "regime", "corr", "status_badge", "n", "mape", "bias", "quality_range", "geometry_notes"):
             value = ref[key]
             if key == "quality_range" and value is not None:

@@ -236,12 +236,16 @@ class ResultsPanel(QWidget):
         def side_notes(side):
             return " / ".join(f"{r['label']} {r['corr']} {r['summary']}" for r in refs if r["side"] == side) or "—"
 
+        def side_basis(side):
+            return " / ".join(r["basis_label"] for r in refs if r["side"] == side)
+
         geo_notes = sorted({note for r in refs for note in r["geometry_notes"]})
         val_note_txt = " | ".join(["同工质及相态，未匹配工况，数据待核实", *geo_notes])
 
         rows = [
             ("介质", friendly_fluid_label(op.hot.fluid_id), friendly_fluid_label(op.cold.fluid_id), "-"),
             ("物性来源引擎", res.backend_hot, res.backend_cold, "NIST REFPROP / CoolProp"),
+            ("原文几何口径", side_basis("hot"), side_basis("cold"), "本程序 Dh=2b/Φ，换热用 A_plate"),
             ("关联式参考数据对照 (MAPE/Bias)", side_notes("hot"), side_notes("cold"), val_note_txt),
             ("压缩机润滑 / 油膜", oil_h, oil_c, "无油系统=0%无油衰减"),
             ("质量流量", f"{res.m_dot_hot_kgs:.4f} kg/s ({res.m_dot_hot_kgs*3600:.1f} kg/h)", f"{res.m_dot_cold_kgs:.4f} kg/s ({res.m_dot_cold_kgs*3600:.1f} kg/h)", "进口换算"),

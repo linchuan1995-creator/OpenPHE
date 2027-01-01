@@ -2,6 +2,8 @@
 
 **OpenPHE** 是一款完全净室独立开发的开源桌面级板式换热器（BPHE 钎焊式 / GPHE 垫片式）热力-水力设计与校核软件，基于 **PySide6** 构建，原生整合 **NIST REFPROP 10** 与 **CoolProp** 双物性引擎。
 
+[板片图纸输入与关联式几何基准](docs/channel-geometry-zh.md)
+
 ## 核心特性
 
 1. **双物性引擎协同（NIST REFPROP 10 + CoolProp 8.1）**

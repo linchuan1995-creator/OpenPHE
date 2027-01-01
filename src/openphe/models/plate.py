@@ -1,13 +1,14 @@
 """Corrugated plate geometry model supporting both symmetric and asymmetric channels.
 
 Conventions (consistent with Holger Martin 1996 / VDI Heat Atlas / Shah & Sekulić):
-- ``b_press``: Full corrugation pressing depth (peak-to-valley) in mm.
+- ``b_press``: Full mid-surface corrugation height H (peak-to-valley, excluding metal) in mm.
   The sinusoidal half-amplitude is ``a = b_press / 2``.
 - ``pitch``: Corrugation wavelength (Lambda) perpendicular to ridges in mm.
 - ``beta``: Chevron angle measured from the main flow direction in degrees
   (30 deg = low-theta / soft plate; 60 deg = high-theta / hard plate).
 - ``kb``: Channel spacing factor (compression / brazing nesting factor).
-  Mean channel gap ``b = b_press * kb``.
+  Fallback mean gap ``b = b_press * kb``. Direct alternatives are compressed
+  pitch minus metal thickness, or single active channel volume / projected area.
 - Dimensionless corrugation parameter: ``X = 2 * pi * a / pitch = pi * b_press / pitch``.
 - Surface enlargement factor (Martin 1996 3-point Simpson):
   ``Phi = (1 + sqrt(1 + X^2) + 4 * sqrt(1 + X^2 / 2)) / 6``.
@@ -54,12 +55,20 @@ class ChannelGeometry:
     delta_mm: float = 0.45
     phi_override: float = 0.0   # Optional surface enlargement factor inferred from catalog A_plate
 
+    channel_volume_ml: float = 0.0  # active fluid only, excluding ports/headers
+
+    @property
+    def active_volume_ml(self) -> float:
+        return self.b_mm * self.W_eff_mm * self.L_eff_mm / 1000.0
+
     @property
     def amplitude_mm(self) -> float:
         return 0.5 * self.b_press
 
     @property
     def b_mm(self) -> float:
+        if self.channel_volume_ml > 0:
+            return 1000.0 * self.channel_volume_ml / (self.W_eff_mm * self.L_eff_mm)
         if self.comp_pitch_mm > self.delta_mm + 0.1:
             return max(0.2, self.comp_pitch_mm - self.delta_mm)
         return max(0.2, self.b_press * self.kb)
@@ -68,7 +77,7 @@ class ChannelGeometry:
     def X(self) -> float:
         if self.pitch <= 0:
             return 0.0
-        if self.comp_pitch_mm > self.delta_mm + 0.1:
+        if self.channel_volume_ml > 0 or self.comp_pitch_mm > self.delta_mm + 0.1:
             # Compressed pitch p explicitly fixes net gap b = p - delta; use measured corrugation
             # full height b_press (or b_mm fallback) without dividing by kb so kb cannot distort Phi/De.
             b_eff = self.b_press if self.b_press > 0.0 else self.b_mm
@@ -78,6 +87,8 @@ class ChannelGeometry:
 
     @property
     def b_source(self) -> str:
+        if self.channel_volume_ml > 0:
+            return "channel_volume_ml / A_proj"
         if self.comp_pitch_mm > self.delta_mm + 0.1:
             return "comp_pitch (p - delta)"
         return "b_press * kb"
@@ -152,6 +163,28 @@ class PlateGeometry:
     frac_M: float = 0.00        # Fraction of M-channels (0..1)
     frac_L: float = 0.50        # Fraction of L-channels (0..1)
 
+    channel_volume_ml: float = 0.0
+    channel_volume_cold_ml: float = 0.0
+
+    def volume_errors(self) -> list[str]:
+        volumes = (self.channel_volume_ml, self.channel_volume_cold_ml)
+        if any(type(v) not in (float, int) or not 0 <= v <= 1e6 for v in volumes):
+            return ["单流道净容积应为 0 至 1000000 mL，0 表示未指定"]
+        if not any(volumes):
+            return []
+        if self.channel_volume_cold_ml and not self.asymmetric:
+            return ["冷侧独立净容积仅适用于非对称板片"]
+        if self.channel_volume_ml and self.comp_pitch_mm:
+            return ["同侧压紧板节距与单流道净容积不能同时指定"]
+        area = self.L_eff_mm * self.W_eff_mm
+        if not math.isfinite(area) or area <= 0:
+            return ["容积反算需要正的有效投影面积"]
+        for v in volumes:
+            gap = 1000.0 * v / area
+            if v and (not math.isfinite(gap) or gap < 0.2 - 1e-9):
+                return ["单流道净容积反算间隙应有限且至少为 0.2 mm"]
+        return []
+
     def _normalize_beta_flow(self, raw_beta: float) -> float:
         """Convert stored angle to main-flow-axis convention (30=soft, 60=hard)."""
         if (self.angle_convention or "flow_axis").strip().lower() == "horizontal":
@@ -160,6 +193,7 @@ class PlateGeometry:
 
     def side_geometry(self, side: str = "hot") -> ChannelGeometry:
         """Return resolved ChannelGeometry for 'hot' or 'cold' side."""
+        volume = self.channel_volume_ml
         s = (side or "hot").lower()
         if s == "cold" and self.asymmetric:
             bp = float(self.b_press_cold) if self.b_press_cold > 0 else float(self.b_press)
@@ -167,8 +201,10 @@ class PlateGeometry:
             bt = self._normalize_beta_flow(self.beta_cold if self.beta_cold > 0 else self.beta)
             kb = float(self.kb_cold) if self.kb_cold > 0 else float(self.kb)
             dp = float(self.D_port_cold) if self.D_port_cold > 0 else float(self.D_port)
-            # Inherit Catalog Direct Mode compressed pitch when cold channel gap is not explicitly overridden
-            cp_mm = 0.0 if (self.b_press_cold > 0 or self.kb_cold > 0) else float(self.comp_pitch_mm)
+            own_gap = self.b_press_cold > 0 or self.kb_cold > 0 or self.channel_volume_cold_ml > 0
+            cp_mm = 0.0 if own_gap else float(self.comp_pitch_mm)
+            if own_gap:
+                volume = self.channel_volume_cold_ml
         else:
             bp = float(self.b_press)
             pt = float(self.pitch)
@@ -177,9 +213,9 @@ class PlateGeometry:
             dp = float(self.D_port)
             cp_mm = float(self.comp_pitch_mm)
 
-        # In Catalog Direct Mode (comp_pitch_mm > 0 and A_plate_override > 0), infer exact Phi = A_plate / A_proj
+        # With a directly specified gap and catalog area, infer exact Phi = A_plate / A_proj
         phi_ovr = 0.0
-        if cp_mm > self.delta + 0.1 and self.A_plate_override > 0.0 and self.A_proj_m2 > 1e-6:
+        if (volume > 0 or cp_mm > self.delta + 0.1) and self.A_plate_override > 0.0 and self.A_proj_m2 > 1e-6:
             ratio = self.A_plate_override / self.A_proj_m2
             if 1.02 <= ratio <= 1.55:
                 phi_ovr = ratio
@@ -188,7 +224,7 @@ class PlateGeometry:
             side="cold" if s == "cold" else "hot",
             b_press=bp, pitch=pt, beta=bt, kb=kb, D_port=dp,
             W_eff_mm=self.W_eff_mm, L_eff_mm=self.L_eff_mm,
-            comp_pitch_mm=cp_mm, delta_mm=float(self.delta), phi_override=phi_ovr,
+            channel_volume_ml=volume, comp_pitch_mm=cp_mm, delta_mm=float(self.delta), phi_override=phi_ovr,
         )
 
     @property
@@ -313,7 +349,9 @@ class PlateGeometry:
 
     def hard_errors(self) -> list[str]:
         """Return blocking geometric/manufacturing interference errors (must fail sizing feasibility)."""
-        errs: list[str] = []
+        errs = self.volume_errors()
+        if errs:
+            return errs
         if self.L_p <= 0.0 or self.W_p <= 0.0 or self.delta <= 0.0:
             errs.append(f"严重几何错误：板长/板宽/板厚必须为正 (L_p={self.L_p}, W_p={self.W_p}, δ={self.delta})")
         if self._invalid_compressed_pitch():
@@ -337,7 +375,13 @@ class PlateGeometry:
         return not math.isfinite(p) or (p != 0 and p < self.delta + 0.2 - 1e-9)
 
     def validate(self) -> list[str]:
-        warns: list[str] = []
+        warns = self.volume_errors()
+        if warns:
+            return warns
+        if (self.channel_volume_ml or self.channel_volume_cold_ml) and not (
+            self.L_eff_override > 0 and self.W_eff_override > 0
+        ):
+            warns.append("容积反算使用了估算有效尺寸，请核对净容积与投影面积是否对应同一区域")
         if self._invalid_compressed_pitch():
             warns.append("压紧板节距应为 0 或至少比板厚大 0.2 mm，当前净间隙可能已回退或限幅")
         sides = [("热侧", self.hot_channel), ("冷侧", self.cold_channel)] if self.asymmetric else [("", self.hot_channel)]

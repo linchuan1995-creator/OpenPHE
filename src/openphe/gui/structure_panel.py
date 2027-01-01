@@ -84,7 +84,7 @@ class StructurePanel(QWidget):
         self.chk_asym.setStyleSheet("color: #0f766e; font-weight: bold;")
         self.lbl_bpress = QLabel("中面峰谷高 b_press (mm):")
         self.sp_bpress = _dspin(0.6, 10.0, 2, 0.1, 2.0)
-        self.sp_bpress.setToolTip("板片中面峰谷高 = 2 × 半振幅，不含板厚。无压紧节距时净间隙 b = b_press × kb。")
+        self.sp_bpress.setToolTip("板片中面峰谷高 = 2 × 半振幅，不含板厚。无压紧节距和净容积时净间隙 b = b_press × kb。")
         self.lbl_pitch = QLabel("波纹节距 pitch (mm):")
         self.sp_pitch = _dspin(2.5, 40.0, 2, 0.5, 7.0)
         self.lbl_beta = QLabel("波纹角 β (°):")
@@ -94,7 +94,12 @@ class StructurePanel(QWidget):
         self.cmb_angle_conv.addItem("水平轴 (UniSim: 30°硬, 自动 90°−β)", "horizontal")
         self.cmb_angle_conv.setToolTip("相对主流轴：60°=硬板, 30°=软板 (VDI/Martin)；相对水平轴：30°=硬板, 60°=软板，求解时自动换算为 90°−β")
         self.sp_comp_pitch = _dspin(0.0, 20.0, 2, 0.1, 0.0)
-        self.sp_comp_pitch.setSpecialValueText("自动 (b_press × kb)")
+        self.sp_comp_pitch.setSpecialValueText("未指定")
+        self.sp_vol = _dspin(0, 1e6, 6, 1, 0)
+        self.sp_vol_c = _dspin(0, 1e6, 6, 1, 0)
+        for box in (self.sp_vol, self.sp_vol_c):
+            box.setSpecialValueText("未指定")
+            box.setToolTip("每条流道有效区净容积，排除角孔、集管与分配区。b = V / 投影面积，同侧与压紧节距互斥。")
         self.sp_comp_pitch.setToolTip("厂商样本压紧板间距 p = b + δ（>0 时直接取 b = p − δ，配合单片面积自动反推 Φ，无需猜节距与 kb）")
         self.sp_delta = _dspin(0.20, 2.00, 2, 0.05, 0.45)
         self.lbl_Dport = QLabel("角孔直径 D_port (mm):")
@@ -133,6 +138,7 @@ class StructurePanel(QWidget):
         pf.addRow(self.lbl_pitch, self.sp_pitch)
         pf.addRow(self.lbl_beta, self.sp_beta)
         pf.addRow("波纹角基准轴:", self.cmb_angle_conv)
+        pf.addRow("单流道有效区净容积 (mL):", self.sp_vol)
         pf.addRow("压紧板间距 p_comp (mm):", self.sp_comp_pitch)
         pf.addRow("板片厚度 δ (mm):", self.sp_delta)
         pf.addRow(self.lbl_Dport, self.sp_Dport)
@@ -168,7 +174,7 @@ class StructurePanel(QWidget):
         self.grp_asym = QGroupBox("冷侧独立通道几何（非对称模式）")
         af_c = QFormLayout(self.grp_asym)
         self.sp_bpress_c = _dspin(0.6, 10.0, 2, 0.1, 1.50)
-        self.sp_bpress_c.setToolTip(self.sp_bpress.toolTip() + " 冷侧单设全深或 kb 时不继承压紧节距。")
+        self.sp_bpress_c.setToolTip(self.sp_bpress.toolTip() + " 冷侧单设全深或 kb 时不继承热侧节距或净容积。")
         self.sp_bpress_c.setMinimum(0.0)
         self.sp_bpress_c.setSpecialValueText("继承")
         self.sp_bpress_c.setValue(0.0)
@@ -179,6 +185,11 @@ class StructurePanel(QWidget):
         self.sp_kb_c.setSpecialValueText("继承")
         self.sp_kb_c.setValue(0.0)
         self.sp_Dport_c = _dspin(10.0, 500.0, 1, 2.0, 36.0)
+        for box in (self.sp_pitch_c, self.sp_beta_c, self.sp_Dport_c):
+            box.setMinimum(0.0)
+            box.setSpecialValueText("继承")
+            box.setValue(0.0)
+        af_c.addRow("冷侧单流道净容积 (mL):", self.sp_vol_c)
         af_c.addRow("冷侧峰谷高 b_press,c (mm):", self.sp_bpress_c)
         af_c.addRow("冷侧波纹节距 pitch_c (mm):", self.sp_pitch_c)
         af_c.addRow("冷侧波纹角 β_c (°):", self.sp_beta_c)
@@ -300,7 +311,7 @@ class StructurePanel(QWidget):
 
         # Connect signals
         for w in (
-            self.sp_Lp, self.sp_Wp, self.sp_bpress, self.sp_pitch, self.sp_beta, self.sp_comp_pitch,
+            self.sp_Lp, self.sp_Wp, self.sp_bpress, self.sp_pitch, self.sp_beta, self.sp_comp_pitch, self.sp_vol, self.sp_vol_c,
             self.sp_delta, self.sp_Dport, self.sp_wedge, self.sp_kb, self.sp_A_ovr, self.sp_L_ovr, self.sp_W_ovr,
             self.sp_Lv, self.sp_Lh, self.sp_betaH, self.sp_betaL, self.sp_fH, self.sp_fM, self.sp_fL,
             self.sp_bpress_c, self.sp_pitch_c, self.sp_beta_c, self.sp_kb_c, self.sp_Dport_c,
@@ -478,6 +489,8 @@ class StructurePanel(QWidget):
             idx_ac = self.cmb_angle_conv.findData(p.angle_convention)
             self.cmb_angle_conv.setCurrentIndex(max(0, idx_ac))
             self.sp_comp_pitch.setValue(p.comp_pitch_mm)
+            self.sp_vol.setValue(p.channel_volume_ml)
+            self.sp_vol_c.setValue(p.channel_volume_cold_ml)
             self.sp_delta.setValue(p.delta)
             self.sp_Dport.setValue(p.D_port)
             self.sp_wedge.setValue(p.w_edge)
@@ -493,10 +506,10 @@ class StructurePanel(QWidget):
 
             self.chk_asym.setChecked(p.asymmetric)
             self.sp_bpress_c.setValue(p.b_press_cold)
-            self.sp_pitch_c.setValue(p.pitch_cold if p.pitch_cold > 0 else p.pitch)
-            self.sp_beta_c.setValue(p.beta_cold if p.beta_cold > 0 else p.beta)
+            self.sp_pitch_c.setValue(p.pitch_cold)
+            self.sp_beta_c.setValue(p.beta_cold)
             self.sp_kb_c.setValue(p.kb_cold)
-            self.sp_Dport_c.setValue(p.D_port_cold if p.D_port_cold > 0 else p.D_port)
+            self.sp_Dport_c.setValue(p.D_port_cold)
             self._sync_asym_visibility()
 
             self.chk_mix.setChecked(p.thermal_mixing)
@@ -569,6 +582,8 @@ class StructurePanel(QWidget):
         txt += f"\n净间隙来源：{ch_h.b_source}"
         if p.asymmetric:
             txt += f"（热） / {ch_c.b_source}（冷）"
+        txt += f"\nΦ 来源 (热/冷)：{ch_h.phi_source} / {ch_c.phi_source}"
+        txt += f"\n单流道有效区 (热/冷)：{ch_h.active_volume_ml:.4f} / {ch_c.active_volume_ml:.4f} mL"
         warns = p.validate()
         if warns:
             txt += "\n⚠ " + "；".join(warns[:2])
@@ -600,6 +615,8 @@ class StructurePanel(QWidget):
             b_press=self.sp_bpress.value(),
             pitch=self.sp_pitch.value(),
             comp_pitch_mm=self.sp_comp_pitch.value(),
+            channel_volume_ml=self.sp_vol.value(),
+            channel_volume_cold_ml=self.sp_vol_c.value() if asym else 0.0,
             beta=self.sp_beta.value(),
             angle_convention=str(self.cmb_angle_conv.currentData() or "flow_axis"),
             delta=self.sp_delta.value(),
@@ -686,6 +703,8 @@ class StructurePanel(QWidget):
             idx_ac = self.cmb_angle_conv.findData(p.angle_convention)
             self.cmb_angle_conv.setCurrentIndex(max(0, idx_ac))
             self.sp_comp_pitch.setValue(p.comp_pitch_mm)
+            self.sp_vol.setValue(p.channel_volume_ml)
+            self.sp_vol_c.setValue(p.channel_volume_cold_ml)
             self.sp_delta.setValue(p.delta)
             self.sp_Dport.setValue(p.D_port)
             self.sp_wedge.setValue(p.w_edge)
@@ -701,10 +720,10 @@ class StructurePanel(QWidget):
 
             self.chk_asym.setChecked(p.asymmetric)
             self.sp_bpress_c.setValue(p.b_press_cold)
-            self.sp_pitch_c.setValue(p.pitch_cold if p.pitch_cold > 0 else p.pitch)
-            self.sp_beta_c.setValue(p.beta_cold if p.beta_cold > 0 else p.beta)
+            self.sp_pitch_c.setValue(p.pitch_cold)
+            self.sp_beta_c.setValue(p.beta_cold)
             self.sp_kb_c.setValue(p.kb_cold)
-            self.sp_Dport_c.setValue(p.D_port_cold if p.D_port_cold > 0 else p.D_port)
+            self.sp_Dport_c.setValue(p.D_port_cold)
             self._sync_asym_visibility()
 
             self.chk_mix.setChecked(p.thermal_mixing)
