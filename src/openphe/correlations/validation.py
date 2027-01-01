@@ -33,6 +33,7 @@ from ..properties.backend import PropertyEngine
 from .single_phase import eval_single_phase
 from .two_phase import (
     surface_tension_issue,
+    CONDENSATION_CORRELATIONS,
     eval_condensation,
     eval_evaporation,
     eval_two_phase_dp_multiplier,
@@ -156,10 +157,20 @@ CORRELATION_METADATA: dict[str, dict[str, str]] = {
         "range": "β=45°~70° BPHE, Re_eq=200~8000",
         "published": "原文献 BPHE 冷凝库 MAPE<16%",
     },
+    "HanLeeKimCond2003Core": {
+        "name": "Han 2003 冷凝式 20–22 对照",
+        "range": "主流轴 45°~70°，含范围外对照点，仅诊断",
+        "published": "不含工程下限，按主流轴角代入式中余角项",
+    },
+    "YanLioLin1999Core": {
+        "name": "Yan 1999 冷凝固定板型对照",
+        "range": "参考 R134a、60°，含范围外对照点，仅诊断",
+        "published": "按公开转录，未加入角度因子和工程下限",
+    },
     "HanLeeKimCond2003": {
         "name": "Han, Lee & Kim (2003) 冷凝",
         "range": "β=45°~70° (主流轴), G=14~34, x=0.2~0.85",
-        "published": "原式系数对照；额外下限及角度外推需复核",
+        "published": "兼容工程版，含旧角度处理与额外下限",
     },
     "Shah2016": {
         "name": "Shah (1979) 圆管模型·板换适配",
@@ -434,7 +445,7 @@ def run_experimental_validation(
         "ChisholmWanniarachchi1992",
     )
     evap_corrs = ("Amalfi2016", "Longo2015", "HanLeeKim2003", "Huang2012")
-    cond_corrs = ("LongoCond2015", "HanLeeKimCond2003", "Shah2016", "YanLioLin1999")
+    cond_corrs = tuple(code for code, _ in CONDENSATION_CORRELATIONS)
     tp_dp_corrs = ("Friedel1979", "MSH1986", "Amalfi2016DP", "LockhartMartinelli", "Homogeneous")
 
     buckets: dict[tuple[str, str], list[BenchmarkPointResult]] = {}

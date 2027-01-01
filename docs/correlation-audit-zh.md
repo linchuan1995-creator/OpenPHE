@@ -41,8 +41,8 @@ Dović 原文示例 β=65°、b/λ=.26、Dh=3.45 mm、Φ=1.19、Pr=4.3、黏度�
 | Amalfi2016 | Bd 两分支的核心公式通过复算；干涸与端点平滑不属于原式。DP 内置沸腾数据偏差很大（310.7%），仍需溯源及摩擦定义核验。 |
 | HanLeeKim2003 | 原蒸发文献、系数及范围待完整全文核验，已有软板外推警告。 |
 | Longo2015 | 核态项、对流项基本式与 [JSRAE 技术报告](https://www.jsrae.or.jp/jsrae/committee/jisedai_R/Final_Report-e.pdf#page=133) 一致；原文面积基准未完整确认、h₀ 逐工质来源待补齐，不在无证据条件下改数值。 |
-| HanLeeKimCond2003 | 原文核心式与系数一致；外推、单相下限属工程适配。 |
-| YanLioLin1999 | 原文特定板型；额外 β 修正和下限未独立实验确认。 |
+| HanLeeKimCond2003 | 工程版保留历史角度和下限。主流轴与水平轴的换算见 [Han 与 Yan 对照](condensation-comparison-zh.md)。 |
+| YanLioLin1999 | 固定板型公式对照另列，工程版的角度修正和换热下限仍待实验确认。 |
 | Friedel1979 / MSH1986 | 圆管关联式的板换单相摩擦基准适配；须按实际单相基准复核。 |
 | LockhartMartinelli | 按分相质量流速重算板片摩擦。固定 C=8 为工程假设。 |
 | Homogeneous | 按质量分数调和平均密度和黏度，再用所选板片摩擦式重算。 |

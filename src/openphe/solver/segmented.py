@@ -22,6 +22,7 @@ from scipy.optimize import brentq
 
 from ..correlations.single_phase import eval_single_phase
 from ..correlations.two_phase import (
+    CONDENSATION_CORES,
     eval_condensation,
     eval_evaporation,
     longo_reference_note,
@@ -404,7 +405,10 @@ def _local_htc_and_dp(
             phi_lo2, f_lo = eval_two_phase_dp_multiplier(two_phase_dp_for_regime(settings.tp_dp_corr, is_evap), plate, sat, G, state.quality, settings, side=side)
             # Apply compressor oil correction (exact 1.0, 1.0 for oil-free compressors!)
             oil_h, oil_dp = oil_correction_factors(spec.oil_free, spec.oil_conc_pct, is_evap=is_evap, x=state.quality)
-            h_val *= oil_h
+            # Diagnostic HTC is unscaled. The independent hydraulic model
+            # retains its own oil and pressure calibration settings.
+            if is_evap or (settings.cond_corr or "").strip() not in CONDENSATION_CORES:
+                h_val *= oil_h
             dP_fric = oil_dp * phi_lo2 * f_lo * (dz_m / max(De_m, 1e-5)) * (G * G) / (2.0 * max(sat.rho_l, 1.0))
             Re_eq = G * ((1.0 - state.quality) + state.quality * math.sqrt(sat.rho_l / max(sat.rho_g, 0.1))) * De_m / max(sat.mu_l, 1e-7)
             return h_val, dP_fric, Re_eq
@@ -1946,6 +1950,23 @@ def _solve_project_fixed(
         evap = spec.phase_mode == "evap" or (spec.phase_mode != "cond" and side == "cold")
         dp_corr = two_phase_dp_for_regime(settings.tp_dp_corr, evap)
         htc = (settings.evap_corr or "Amalfi2016").strip() if evap else (settings.cond_corr or "").strip()
+        if not evap and htc in CONDENSATION_CORES:
+            cg = plate.side_geometry(side)
+            beta = plate.effective_mixed_beta if plate.thermal_mixing else cg.beta
+            note = f"{label} {htc} 冷凝公式对照，仅供诊断，不用于选型。两相冷凝换热未施加标定、含油修正或端点平滑，压降独立计算"
+            if plate.thermal_mixing:
+                note += "。混装板采用等效角"
+            if htc == "HanLeeKimCond2003Core" and not 45 <= beta <= 70:
+                note += f"。主流轴角 {beta:g}° 超出 45°~70°"
+            if htc == "YanLioLin1999Core":
+                note += f"。参考板型为 R134a、60°，当前为 {spec.fluid_id}、{beta:g}°"
+            domain_notes.append(note)
+        elif not evap and htc in ("HanLeeKimCond2003", "YanLioLin1999"):
+            cg = plate.side_geometry(side)
+            beta = plate.effective_mixed_beta if plate.thermal_mixing else cg.beta
+            detail = (f"旧版幂律角为 {90 - max(45., min(70., beta)):g}°，式 21–22 对照角为 {beta:g}°"
+                      if htc == "HanLeeKimCond2003" else "含额外角度因子")
+            warnings.append(f"{label} {htc} 为工程版，{detail}，含单相和膜状冷凝下限，建议用公式对照复核")
         issues = {surface_tension_issue(sat, htc, dp_corr) if sat else "两相段饱和物性不可用"
                   for _, _, _, sat in samples}
         domain_notes.extend(label + " " + note for note in sorted(issues) if note)

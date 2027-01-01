@@ -159,7 +159,7 @@ class ResultsPanel(QWidget):
                 min_dt_v = min((s.T_hot_C - s.T_cold_C for s in res.segments), default=0.0)
                 self._subs["LMTD"].setText(f"⚠ 未收敛 | 夹点/第二定律 minΔT={min_dt_v:.3f}K")
         elif res.correlation_domain_note:
-            self._subs["LMTD"].setText("⚠ 关联式超限，仅供诊断")
+            self._subs["LMTD"].setText("⚠ 关联式限用，仅供诊断")
         elif res.solver_method == "bvp":
             self._subs["LMTD"].setText(f"BVP 单元残差 {res.cell_residual_pct:.3f}%")
         else:

@@ -37,9 +37,11 @@ EVAPORATION_CORRELATIONS: tuple[tuple[str, str], ...] = (
 
 CONDENSATION_CORRELATIONS: tuple[tuple[str, str], ...] = (
     ("LongoCond2015", "Longo, Righetti & Zilio (2015)（重力/剪切分区冷凝）"),
-    ("HanLeeKimCond2003", "Han, Lee & Kim (2003)（人字板换冷凝经典）"),
+    ("HanLeeKimCond2003", "Han, Lee & Kim (2003)（工程版，旧角度与换热下限）"),
     ("Shah2016", "Shah (1979 圆管模型·板换适配，非2016原式)"),
-    ("YanLioLin1999", "Yan, Lio & Lin (1999)（人字板换冷凝）"),
+    ("YanLioLin1999", "Yan, Lio & Lin (1999)（工程版，角度修正与换热下限）"),
+    ("HanLeeKimCond2003Core", "Han 2003 冷凝（式 20–22 对照，仅诊断）"),
+    ("YanLioLin1999Core", "Yan 1999 冷凝（固定板型公式对照，仅诊断）"),
 )
 
 TWO_PHASE_DP_CORRELATIONS: tuple[tuple[str, str], ...] = (
@@ -299,6 +301,40 @@ def eval_evaporation(
     return _endpoint_htc(max(300.0, min(65000.0, h_tp)), plate, sat, G_kg_m2s, settings, side, x)
 
 
+CONDENSATION_CORES = ("HanLeeKimCond2003Core", "YanLioLin1999Core")
+
+
+def condensation_core(name: str, plate: PlateGeometry, sat: SaturationState,
+                      G: float, x: float, side: str = "hot") -> float:
+    """Local HTC comparison only, without correlation floors, oil or calibration.
+
+    Use the OpenPHE side diameter for both comparisons. The endpoints give
+    algebraic values of the two-phase equations, not single-phase predictions.
+    """
+    if name not in CONDENSATION_CORES:
+        raise ValueError(f"未知冷凝对照式: {name}")
+    cg = plate.side_geometry(side)
+    diameter = cg.De_mm * 1e-3
+    if not 0 <= x <= 1 or not all(math.isfinite(v) and v > 0 for v in
+            (G, diameter, sat.rho_l, sat.rho_g, sat.mu_l, sat.Pr_l, sat.k_l)):
+        raise ValueError("冷凝对照要求干度在 [0,1]，质量流速、直径和物性有限且为正")
+    re_eq = G * (1 - x + x * math.sqrt(sat.rho_l / sat.rho_g)) * diameter / sat.mu_l
+    if name == "HanLeeKimCond2003Core":
+        # Han §II.1 measures beta from horizontal. Eqs.21–22 use pi/2-beta,
+        # already the flow-axis angle in ChannelGeometry. Keep legacy ID intact.
+        beta = plate.effective_mixed_beta if plate.thermal_mixing else cg.beta
+        if not 0 < beta < 90 or not math.isfinite(cg.pitch) or cg.pitch <= 0:
+            raise ValueError("Han 冷凝对照要求有效波纹角与正波距")
+        angle = math.radians(beta)
+        ratio = cg.pitch / cg.De_mm
+        coefficient = 11.22 * ratio**(-2.83) * angle**(-4.5)
+        exponent = .35 * ratio**.23 * angle**1.48
+    else:
+        # Yan et al. fixed geometry. No empirical correction for other angles.
+        coefficient, exponent = 4.118, .4
+    return coefficient * re_eq**exponent * sat.Pr_l**(1/3) * sat.k_l / diameter
+
+
 def eval_condensation(
     corr_name: str,
     plate: PlateGeometry,
@@ -310,6 +346,9 @@ def eval_condensation(
     dT_film_K: float = 5.0,
 ) -> float:
     """Evaluate local two-phase condensation heat transfer coefficient h_cond (W/(m²·K))."""
+    name = (corr_name or "LongoCond2015").strip()
+    if name in CONDENSATION_CORES:
+        return condensation_core(name, plate, sat, G_kg_m2s, x, side)
     cg = plate.side_geometry(side)
     beta_eff = plate.effective_mixed_beta if plate.thermal_mixing else cg.beta
     De_m = cg.De_mm * 1e-3
@@ -319,7 +358,6 @@ def eval_condensation(
     # Unscaled all-liquid h_lo so calib_ht_scale is applied EXACTLY ONCE at the end!
     h_lo = eval_single_phase("Martin1996", plate, st_l, G_kg_m2s, settings, side=side, apply_calib=False).h
 
-    name = (corr_name or "LongoCond2015").strip()
     g = 9.81
     L_m = max(plate.L_eff_mm * 1e-3, 0.1)
     dT_eff = max(0.5, min(40.0, abs(float(dT_film_K))))

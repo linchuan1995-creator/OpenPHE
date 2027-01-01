@@ -158,7 +158,7 @@ def export_result_excel(project: PHEProject, result: SimulationResult, filepath:
             f"N_req={sv.n_segments}, N_act={len(result.segments)}, {'已收敛' if result.converged else '未收敛'} [{result.solver_method}] ({result.iterations} iter)",
             f"物性域: {'正常' if result.property_domain_valid else '⚠超限/回退'} | 标定倍率 ht={sv.calib_ht_scale:.4f}, dp={sv.calib_dp_scale:.4f}",
         ),
-        ("关联式适用性", result.correlation_domain_note or "未触发表面张力保护", "设计限值",
+        ("关联式适用性", result.correlation_domain_note or "未触发关联式限用条件", "设计限值",
          "通过" if result.design_limits_ok else "未通过", "详见告警"),
         ("网格加密复核", result.mesh_verification.status, "实际网格序列",
          " → ".join(map(str, result.mesh_verification.grids)), result.mesh_verification.message),

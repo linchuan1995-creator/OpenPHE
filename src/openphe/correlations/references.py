@@ -85,14 +85,14 @@ LITERATURE_CATALOG: tuple[dict[str, str], ...] = (
         "name": "Han, Lee & Kim (2003) — 冷凝",
         "citation": "Han, D. H., Lee, K. J., & Kim, Y. H. (2003). The characteristics of condensation in brazed plate heat exchangers with different chevron angles. J. Korean Phys. Soc., 43(1), 66-73.",
         "scope": "显式耦合 pitch/Dh 与波纹角的人字板换冷凝关联式，与 Han-Lee-Kim 蒸发配套。",
-        "status": "已内置 (HanLeeKimCond2003)",
+        "status": "工程版 HanLeeKimCond2003，公式对照 HanLeeKimCond2003Core",
     },
     {
         "category": "两相冷凝",
         "name": "Shah (1979 板换适配) & Yan, Lio & Lin (1999)",
         "citation": "Shah, M. M. (1979) Int. J. Heat Mass Transfer 22, 547-556; Yan, Y. Y., Lio, H. C., & Lin, T. F. (1999) Int. J. Heat Mass Transfer 42, 993-1006.",
         "scope": "Shah 1979 圆管倍增法（基于板换液相 h_lo 的工程适配，非2016原式）与 Yan-Lio-Lin 板换冷凝对比模型。",
-        "status": "已内置 (Shah2016 / YanLioLin1999)",
+        "status": "Shah2016 / YanLioLin1999，公式对照 YanLioLin1999Core",
     },
     {
         "category": "两相压降",

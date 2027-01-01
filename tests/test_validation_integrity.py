@@ -75,7 +75,12 @@ class Integrity(unittest.TestCase):
         path = v.export_validation_report_csv(out, self.file.with_suffix(".out"))
         with path.open(encoding="utf-8-sig") as f:
             rows = list(csv.reader(f))[1:]
-        self.assertEqual(len(rows), 25)
+        self.assertEqual(len(rows), 27)  # 25 previous rows + two independent HTC comparisons
+        self.assertCountEqual([row[1] for row in rows], [s.corr_id for s in out])
+        for core in ("HanLeeKimCond2003Core", "YanLioLin1999Core"):
+            matches = [row for row in rows if row[1] == core]
+            self.assertEqual(len(matches), 1)
+            self.assertEqual(matches[0][15], "False")
         for row in rows:
             if row[4] == '0':
                 self.assertEqual(row[5:9], [""]*4)
