@@ -178,6 +178,9 @@ def export_result_excel(project: PHEProject, result: SimulationResult, filepath:
         ("承压与设计限值", f"P_des={a.P_design_MPa:.2f} MPa, T_des={a.T_design_C:.1f}°C", "接管布置", f"{ps.nozzle_layout} 型 ({ps.label})", f"壁面黏度修正: {'启用' if sv.enable_wall_viscosity else '关闭'}"),
         ("工程适用边界说明", "本计算书基于公开文献通用关联式，用于热力/水力校核与方案初筛；正式报价建议结合实测板型标定，且不替代 ASME / GB 150 承压强度机械设计。", "", "", ""),
     ]
+    for side, check in result.longo_boiling.items():
+        rows.append(("Longo 蒸发敏感性", check.summary, "热侧" if side == "hot" else "冷侧",
+                     "固定两相段，油修正前", "单项变化，不参与选型"))
     for side, check in result.longo_comparison.items():
         rows.append(("Longo 整体判据对照", check.summary, "热侧" if side == "hot" else "冷侧",
                      "固定温压曲线", "不参与选型"))
@@ -198,6 +201,10 @@ def export_result_excel(project: PHEProject, result: SimulationResult, filepath:
             for c_idx, val in enumerate(row, start=1):
                 cell = ws.cell(row=r_idx, column=c_idx, value=val)
                 cell.font = hdr_font if row[0] == "参数项目" else body_font
+        if row[0] == "Longo 蒸发敏感性":
+            ws.row_dimensions[r_idx].height = 190
+            for cell in ws[r_idx]:
+                cell.alignment = Alignment(wrap_text=True, vertical="center")
         if len(row) == 5 and row[0] in ("热侧", "冷侧", "净间隙来源 (热/冷)", "单流道有效区 (热/冷 mL)", "原文几何", "平均流道间隙 b (mm)", "参考几何待核实", "关联式适用性", "Longo 整体判据对照"):
             ws.row_dimensions[r_idx].height = 58
             for cell in ws[r_idx]:
@@ -417,6 +424,12 @@ def export_result_summary_csv(project: PHEProject, result: SimulationResult, fil
         ("cold_hydraulics", "local_losses_kPa", dp_loc_cold_json, "json"),
     ]
 
+    for side, check in result.longo_boiling.items():
+        section = "longo_boiling_" + side
+        summary_rows.append((section, "basis", "固定两相段，油修正前，单项变化，不参与选型", ""))
+        for key, val in vars(check).items():
+            summary_rows.append((section, key, "" if val is None else str(val),
+                                 "W/(m²·K)" if key.startswith(("h_", "h0_")) else ""))
     for side, check in result.longo_comparison.items():
         for key, val in vars(check).items():
             summary_rows.append(("longo_comparison_" + side, key, "" if val is None else str(val),

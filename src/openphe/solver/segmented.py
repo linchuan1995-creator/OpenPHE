@@ -25,6 +25,8 @@ from ..correlations.longo import LongoComparison, compare_condensation
 from ..correlations.single_phase import eval_single_phase
 from ..correlations.two_phase import (
     CONDENSATION_CORES,
+    BoilingComparison,
+    compare_r1234ze_boiling,
     eval_condensation,
     eval_evaporation,
     longo_reference_note,
@@ -215,6 +217,7 @@ class SimulationResult:
     multipass_inversion_ok: bool = True
     multipass_note: str = ""
     correlation_domain_note: str = ""
+    longo_boiling: dict[str, BoilingComparison] = field(default_factory=dict)
     longo_comparison: dict[str, LongoComparison] = field(default_factory=dict)
     design_limits_ok: bool = False
     dp_limits_ok: bool = True
@@ -1955,6 +1958,7 @@ def _solve_project_fixed(
             cold_tp_samples.append((s.x_cold, s.q_flux_kW_m2 * 1000.0, s.Re_cold, sat_s))
 
     # Check only final two-phase cells, not discarded BVP trials.
+    longo_boiling = {}
     domain_notes = []
     for side, label, spec, samples in (
         ("hot", "热侧", op.hot, hot_tp_samples), ("cold", "冷侧", op.cold, cold_tp_samples)
@@ -1964,16 +1968,24 @@ def _solve_project_fixed(
         evap = spec.phase_mode == "evap" or (spec.phase_mode != "cond" and side == "cold")
         dp_corr = two_phase_dp_for_regime(settings.tp_dp_corr, evap)
         htc = (settings.evap_corr or "Amalfi2016").strip() if evap else (settings.cond_corr or "").strip()
-        if evap and (htc == "Amalfi2016" or dp_corr == "Amalfi2016DP"):
+        check_boiling = (htc == "Longo2015" and spec.fluid_id.strip().lower() in ("r1234zee", "r1234ze(e)"))
+        check_amalfi = htc == "Amalfi2016" or dp_corr == "Amalfi2016DP"
+        if evap and (check_amalfi or check_boiling):
             cg = plate.side_geometry(side)
             beta = plate.effective_mixed_beta if plate.thermal_mixing else cg.beta
             fluxes = G_h_seg if side == "hot" else G_c_seg
             local_fluxes = (g for g, seg in zip(fluxes, segs)
                             if getattr(seg, "phase_" + side) == "two_phase")
-            cells = ((g, x, q, sat) for g, (x, q, _, sat) in zip(local_fluxes, samples, strict=True))
-            notes = extrapolation_notes(cells, cg.De_mm * 1e-3, beta,
-                                        heat=htc == "Amalfi2016", friction=dp_corr == "Amalfi2016DP")
-            warnings.extend(label + " " + note for note in notes)
+            cells = [(g, x, q, sat) for g, (x, q, _, sat) in zip(local_fluxes, samples, strict=True)]
+            if check_amalfi:
+                notes = extrapolation_notes(cells, cg.De_mm * 1e-3, beta,
+                                            heat=htc == "Amalfi2016", friction=dp_corr == "Amalfi2016DP")
+                warnings.extend(label + " " + note for note in notes)
+            if check_boiling:
+                try:
+                    longo_boiling[side] = compare_r1234ze_boiling(plate, settings, side, cells)
+                except (ImportError, RuntimeError, ValueError, ArithmeticError) as exc:
+                    longo_boiling[side] = BoilingComparison(f"蒸发敏感性对照不可用（{exc}）")
         if not evap and htc in CONDENSATION_CORES:
             cg = plate.side_geometry(side)
             beta = plate.effective_mixed_beta if plate.thermal_mixing else cg.beta
@@ -2312,6 +2324,7 @@ def _solve_project_fixed(
         multipass_inversion_ok=mp_inversion_ok,
         multipass_note=mp_failure_reason,
         correlation_domain_note="；".join(domain_notes),
+        longo_boiling=longo_boiling,
         longo_comparison=longo_comparison,
         design_limits_ok=(
             not domain_notes and passes.n_pass_hot == n_pass_h_eff and passes.n_pass_cold == n_pass_c_eff

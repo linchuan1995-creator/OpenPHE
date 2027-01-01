@@ -550,6 +550,10 @@ function renderResults(res) {
   const geoNotes = [...new Set(refs.flatMap(r => r.geometry_notes || []))];
 
   const rows = [
+    ...(Object.keys(res.longo_boiling || {}).length ? [[
+      'Longo 蒸发敏感性', res.longo_boiling.hot?.summary || '—',
+      res.longo_boiling.cold?.summary || '—', '固定两相段，油修正前，单项变化，不参与选型'
+    ]] : []),
     ...(Object.keys(res.longo_comparison || {}).length ? [[
       'Longo 整体判据对照', res.longo_comparison.hot?.summary || '—',
       res.longo_comparison.cold?.summary || '—', '固定温压曲线，不参与选型'

@@ -21,7 +21,9 @@ Implemented purely from open heat-transfer literature:
 from __future__ import annotations
 
 import math
-from dataclasses import replace
+from dataclasses import dataclass, replace
+from functools import lru_cache
+from statistics import fmean
 
 from ..models.plate import PlateGeometry
 from ..models.project import SolverSettings
@@ -198,6 +200,22 @@ def surface_tension_issue(sat: SaturationState, htc: str, dp: str) -> str:
     return ""
 
 
+def _longo_terms(phi, De_m, sat, Re_eq, q_eff, h0):
+    h_cb = 0.122 * phi * (sat.k_l / De_m) * (Re_eq ** 0.8) * (sat.Pr_l ** (1.0 / 3.0))
+    p_r = max(0.01, min(0.92, sat.P_kPa / max(sat.P_crit_kPa, 100.0)))
+    if h0 is not None:
+        # Gorenflo-type nucleate term used by this implementation:
+        # h_nb = 0.58 * Phi * h_0 * (Ra/Ra_0)^(2/15) * F(p*) * (q/q_0)^0.467
+        # Assumed Ra = reference roughness (0.4 µm), not a measured plate finish.
+        h_nb = nucleate_term(phi=phi, h0=h0, p_reduced=p_r, q_W_m2=q_eff)
+    else:
+        # Fallback to Cooper (1984) pool boiling scaled by surface enlargement Phi
+        log_pr = max(-math.log10(p_r), 0.05)
+        molar_m = max(2.0, float(sat.molar_mass_g_mol))
+        h_nb = phi * 55.0 * (p_r ** 0.12) * (log_pr ** (-0.55)) * (molar_m ** (-0.5)) * (q_eff ** 0.67)
+    return h_cb, h_nb
+
+
 def eval_evaporation(
     corr_name: str,
     plate: PlateGeometry,
@@ -247,20 +265,7 @@ def eval_evaporation(
         h_tp = Nu * sat.k_l / max(De_m, 1e-5)
     elif name == "Longo2015":
         # Longo, Mancin, Righetti & Zilio (2015), Int. J. Heat Mass Transfer 91, 144-149
-        h_cb = 0.122 * cg.Phi * (sat.k_l / De_m) * (Re_eq ** 0.8) * (sat.Pr_l ** (1.0 / 3.0))
-        p_r = max(0.01, min(0.92, sat.P_kPa / max(sat.P_crit_kPa, 100.0)))
-        fid_key = _fluid_key(fluid_id)
-        h0 = _GORENFLO_H0_W_M2K.get(fid_key)
-        if h0 is not None:
-            # Gorenflo-type nucleate term used by this implementation:
-            # h_nb = 0.58 * Phi * h_0 * (Ra/Ra_0)^(2/15) * F(p*) * (q/q_0)^0.467
-            # Stainless-steel BPHE typical arithmetic roughness Ra = 0.4 µm -> C_Ra = 1.0
-            h_nb = nucleate_term(phi=cg.Phi, h0=h0, p_reduced=p_r, q_W_m2=q_eff)
-        else:
-            # Fallback to Cooper (1984) pool boiling scaled by surface enlargement Phi
-            log_pr = max(-math.log10(p_r), 0.05)
-            molar_m = max(2.0, float(sat.molar_mass_g_mol))
-            h_nb = cg.Phi * 55.0 * (p_r ** 0.12) * (log_pr ** (-0.55)) * (molar_m ** (-0.5)) * (q_eff ** 0.67)
+        h_cb, h_nb = _longo_terms(cg.Phi, De_m, sat, Re_eq, q_eff, _GORENFLO_H0_W_M2K.get(_fluid_key(fluid_id)))
         h_tp = max(h_cb, h_nb)
     elif name == "Huang2012":
         # Huang, Sheer & Bailey-McEwan (2012), DOI 10.1016/j.ijrefrig.2011.11.002.
@@ -290,8 +295,12 @@ def eval_evaporation(
     else:
         raise ValueError(f"未知蒸发关联式: {name}")
 
+    return _finish_evaporation(h_tp, plate, sat, G_kg_m2s, settings, side, x)
+
+
+def _finish_evaporation(h_tp, plate, sat, G_kg_m2s, settings, side, x, *, dryout=True):
     # Smooth dryout attenuation near x -> 1 toward unscaled pure vapor convection (avoids double calib scaling!)
-    if x > 0.88:
+    if dryout and x > 0.88:
         st_g = _vapor_only_state(sat)
         h_g = eval_single_phase(settings.sp_corr_hot if side == "hot" else settings.sp_corr_cold, plate, st_g, G_kg_m2s, settings, side=side, apply_calib=False).h
         w = min(1.0, max(0.0, (x - 0.88) / 0.12))
@@ -519,3 +528,78 @@ def eval_two_phase_dp_multiplier(
         phi_lo2 = E + (3.24 * F * H) / max((Fr_h ** 0.045) * (We_l ** 0.035), 1e-4)
 
     return phi_lo2, f_lo
+
+
+@lru_cache(maxsize=1)
+def r1234ze_reference() -> float:
+    """Gorenflo fluid-parameter estimate in W/(m² K), not a measured BPHE value."""
+    import CoolProp.CoolProp as cp
+
+    # Separate HEOS state: never change the project's REFPROP fluid or warning log.
+    state = cp.AbstractState("HEOS", "R1234ze(E)")
+    state.update(cp.PQ_INPUTS, .1 * state.p_critical(), 0.)
+    slope = state.first_saturation_deriv(cp.iP, cp.iT)  # Pa/K
+    sigma = state.surface_tension()  # N/m
+    if not (math.isfinite(slope) and slope > 0 and math.isfinite(sigma) and sigma > 0):
+        raise ValueError("参考态物性无效")
+    return 3580 * (slope / sigma * 1e-6)**.6
+
+
+@dataclass(frozen=True)
+class BoilingComparison:
+    summary: str
+    cells: int = 0
+    nucleate_cells: int = 0
+    high_quality_cells: int = 0
+    h0_used: float | None = None
+    h0_heos_estimate: float | None = None
+    h_baseline: float | None = None
+    h_reference: float | None = None
+    h_projected_case: float | None = None
+    h_no_dryout_blend: float | None = None
+
+
+def _r1234ze_cases(plate, settings, side, flux, x, q, sat, h0, estimate):
+    """Longo baseline, alternative h0, projected area, and no dryout blend."""
+    cg = plate.side_geometry(side)
+    dh = cg.De_mm * 1e-3
+    area_ratio = plate.A_plate_m2 / plate.A_proj_m2
+    re = max(_equiv_mass_flux(flux, max(.01, min(.98, x)), sat) * dh / max(sat.mu_l, 1e-7), 50.)
+    cb, base = _longo_terms(cg.Phi, dh, sat, re, max(abs(q), 500.), h0)
+    _, alt = _longo_terms(cg.Phi, dh, sat, re, max(abs(q), 500.), estimate)
+    # If both q and h were projected, hold Q and hA fixed in conversion.
+    _, proj = _longo_terms(cg.Phi, dh, sat, re, max(abs(q)*area_ratio, 500.), h0)
+    args = (plate, sat, flux, settings, side, x)
+    return base >= cb, (
+        _finish_evaporation(max(cb, base), *args),
+        _finish_evaporation(max(cb, alt), *args),
+        _finish_evaporation(max(cb, proj) / area_ratio, *args),
+        _finish_evaporation(max(cb, base), *args, dryout=False),
+    )
+
+
+def compare_r1234ze_boiling(plate, settings, side, cells) -> BoilingComparison:
+    """Replay final equal-area (G,x,q,sat) cells before oil correction.
+
+    Change one assumption at a time. Keep the x→1 endpoint interpolation in
+    every case, including the one without the x>0.88 engineering blend.
+    """
+    h0 = _GORENFLO_H0_W_M2K["r1234zee"]
+    estimate = r1234ze_reference()
+    rows = []
+    nb = high = 0
+    for flux, x, q, sat in cells:
+        if sat is None or not (0 <= x <= 1 and math.isfinite(q) and flux > 0):
+            raise ValueError("两相段数据不完整")
+        dominant, values = _r1234ze_cases(plate, settings, side, flux, x, q, sat, h0, estimate)
+        nb += dominant
+        high += x > .88
+        rows.append(values)
+    if not rows:
+        raise ValueError("无两相段")
+    baseline, ref, projected, unblended = map(fmean, zip(*rows))
+    summary = (f"R1234ze(E) 核沸腾主导 {nb}/{len(rows)} 段，x>0.88 共 {high} 段。"
+               f"平均 h={baseline:.1f} W/(m²·K)，h₀ {h0:g}→HEOS 估值 {estimate:.1f} 时"
+               f" {100*(ref/baseline-1):+.2f}%，假设投影基准 {100*(projected/baseline-1):+.2f}%，"
+               f"取消干涸过渡 {100*(unblended/baseline-1):+.2f}%")
+    return BoilingComparison(summary, len(rows), nb, high, h0, estimate, baseline, ref, projected, unblended)
