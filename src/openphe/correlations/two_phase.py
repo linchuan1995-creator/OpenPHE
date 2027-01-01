@@ -448,6 +448,33 @@ def eval_two_phase_dp_multiplier(
     side: str = "hot",
 ) -> tuple[float, float]:
     """Return ``(phi_lo2, f_lo_darcy)`` so ``dP_fric_tp = phi_lo2 * f_lo * (dz/De) * G^2/(2*rho_l)``."""
+    f_lo = _phase_friction(plate, _liquid_only_state(sat), G_kg_m2s, settings, side)
+    effective = _effective_darcy(corr_name, plate, sat, G_kg_m2s, x, settings, side, f_lo)
+    return effective / f_lo, f_lo
+
+
+def _phase_friction(plate, state, G, settings, side):
+    corr = settings.sp_corr_hot if side == "hot" else settings.sp_corr_cold
+    return eval_single_phase(corr, plate, state, G, settings, side=side).f_darcy
+
+
+def eval_two_phase_dp_gradient(
+    corr_name: str,
+    plate: PlateGeometry,
+    sat: SaturationState,
+    G_kg_m2s: float,
+    x: float,
+    settings: SolverSettings,
+    side: str = "hot",
+) -> float:
+    """Local friction in Pa/m including calibration, before oil and local losses."""
+    dh = diameter_mm(corr_name, plate.side_geometry(side)) * .001
+    f = _effective_darcy(corr_name, plate, sat, G_kg_m2s, x, settings, side)
+    return f * G_kg_m2s**2 / (2 * sat.rho_l * dh)
+
+
+def _effective_darcy(corr_name, plate, sat, G_kg_m2s, x, settings, side, f_lo=None):
+    """Liquid-density basis. Evaluate only physically required phase flows."""
     cg = plate.side_geometry(side)
     beta_eff = flow_angle(plate, cg)
     dh_mm = diameter_mm(corr_name, cg)
@@ -455,27 +482,25 @@ def eval_two_phase_dp_multiplier(
     x_raw = float(x)
     if not math.isfinite(x_raw) or not math.isfinite(G_kg_m2s) or G_kg_m2s <= 0:
         raise ValueError("两相摩擦计算要求有限干度及正质量流速")
-    st_l = _liquid_only_state(sat)
-    st_g = _vapor_only_state(sat)
-    corr_sp = settings.sp_corr_hot if side == "hot" else settings.sp_corr_cold
-    f_lo = eval_single_phase(corr_sp, plate, st_l, G_kg_m2s, settings, side=side, apply_calib=True).f_darcy
-    f_go = eval_single_phase(corr_sp, plate, st_g, G_kg_m2s, settings, side=side, apply_calib=True).f_darcy
-
-    rho_ratio = sat.rho_l / max(sat.rho_g, 1e-4)
-    mu_ratio = sat.mu_g / sat.mu_l
-    r_ba = (f_go / f_lo) * rho_ratio
-
     name = (corr_name or "Amalfi2016DP").strip()
     if name not in ("Amalfi2016DP", "MSH1986", "Homogeneous", "LockhartMartinelli", "Friedel1979", "Friedel"):
         raise ValueError(f"未知两相压降关联式: {name}")
 
-    # Only Amalfi needs the explicit engineering blend below. Other models
-    # have their own limits, with potentially steep slopes near x=1.
-    if x_raw <= 0:
-        return 1.0, f_lo
-    if x_raw >= 1:
-        return r_ba, f_lo
     xc = x_raw
+    rho_ratio = sat.rho_l / max(sat.rho_g, 1e-4)
+
+    def liquid():
+        if f_lo is not None:
+            return f_lo
+        return _phase_friction(plate, _liquid_only_state(sat), G_kg_m2s, settings, side)
+
+    def vapor():
+        return _phase_friction(plate, _vapor_only_state(sat), G_kg_m2s, settings, side)
+
+    if xc <= 0:
+        return liquid()
+    if xc >= 1:
+        return vapor() * rho_ratio
     rho_h = 1.0 / (xc / max(sat.rho_g, 1e-4) + (1.0 - xc) / max(sat.rho_l, 1e-4))
 
     if name == "Amalfi2016DP":
@@ -491,52 +516,53 @@ def eval_two_phase_dp_multiplier(
         C_tp = 2.125 * (beta_star ** 9.993) + 0.955
         f_tp = 15.698 * C_tp * (We_m ** (-0.475)) * (Bd ** 0.255) * (rho_ratio ** (-0.571))
         f_tp_darcy = 4.0 * f_tp * max(0.2, min(5.0, float(settings.calib_dp_scale)))
-        # Convert f_tp_darcy * G^2/(2*rho_h) into equivalent phi_lo2 * f_lo * G^2/(2*rho_l)
-        phi_core = (f_tp_darcy / f_lo) * (sat.rho_l / rho_h)
-        # Narrow smooth blend into single-phase limits outside Amalfi correlation's interior domain
-        if xc < 0.02:
-            w = xc / 0.02
-            phi_lo2 = (1.0 - w) * 1.0 + w * phi_core
-        elif xc > 0.98:
-            w = (1.0 - xc) / 0.02
-            phi_lo2 = (1.0 - w) * r_ba + w * phi_core
-        else:
-            phi_lo2 = phi_core
-        return phi_lo2, f_lo
+        core = f_tp_darcy * (sat.rho_l / rho_h)
+        # Engineering blends only need the adjacent phase.
+        if xc < .02:
+            w = xc / .02
+            return (1 - w) * liquid() + w * core
+        if xc > .98:
+            w = (1 - xc) / .02
+            return (1 - w) * vapor() * rho_ratio + w * core
+        return core
+
+    if name == "Homogeneous":
+        # Inverse-viscosity mixing with the same plate friction law and side.
+        mu_h = 1.0 / (xc / sat.mu_g + (1.0 - xc) / sat.mu_l)
+        mix = replace(_liquid_only_state(sat), rho=rho_h, mu=mu_h)
+        f_h = _phase_friction(plate, mix, G_kg_m2s, settings, side)
+        return f_h * (sat.rho_l / rho_h)
+    elif name == "LockhartMartinelli":
+        # Phase contributions on a common liquid-density basis.
+        # C=8 remains an engineering assumption. Avoid singular X at the edges.
+        fl = _phase_friction(plate, _liquid_only_state(sat), G_kg_m2s*(1-xc), settings, side)
+        fg = _phase_friction(plate, _vapor_only_state(sat), G_kg_m2s*xc, settings, side)
+        a = fl * (1-xc)**2
+        b = fg * rho_ratio * xc**2
+        return a + 8.0 * math.sqrt(a*b) + b
+
+    # Only Friedel and MSH need both reference flows at total mass flux.
+    f_lo = liquid()
+    r_ba = vapor() * rho_ratio / f_lo
     if name == "MSH1986":
         # Müller-Steinhagen & Heck (1986), Chem. Eng. Process. 20, 297-308
         # Smooth interpolation between all-liquid (A) and all-vapor (B) frictional gradients:
         # (dP/dz)_tp / A = [1 + 2 * (B/A - 1) * x] * (1 - x)^(1/3) + (B/A) * x^3
         phi_lo2 = (1.0 + 2.0 * (r_ba - 1.0) * xc) * ((1.0 - xc) ** (1.0 / 3.0)) + r_ba * (xc ** 3)
-        return phi_lo2, f_lo
-    if name == "Homogeneous":
-        # Inverse-viscosity mixing with the same plate friction law and side.
-        mu_h = 1.0 / (xc / sat.mu_g + (1.0 - xc) / sat.mu_l)
-        mix = replace(st_l, rho=rho_h, mu=mu_h)
-        f_h = eval_single_phase(corr_sp, plate, mix, G_kg_m2s, settings, side=side).f_darcy
-        phi_lo2 = (f_h / f_lo) * (sat.rho_l / rho_h)
-    elif name == "LockhartMartinelli":
-        # Actual phase gradients divided by the all-liquid gradient.
-        # C=8 remains an engineering assumption. Avoid singular X at the edges.
-        fl = eval_single_phase(corr_sp, plate, st_l, G_kg_m2s*(1-xc), settings, side=side).f_darcy
-        fg = eval_single_phase(corr_sp, plate, st_g, G_kg_m2s*xc, settings, side=side).f_darcy
-        a = fl / f_lo * (1-xc)**2
-        b = fg / f_lo * rho_ratio * xc**2
-        phi_lo2 = a + 8.0 * math.sqrt(a*b) + b
-    else:
-        if not (math.isfinite(sat.sigma) and sat.sigma > 0):
-            raise ValueError("Friedel1979 要求正表面张力")
-        if mu_ratio > 1.0:
-            raise ValueError("Friedel1979 要求气相黏度不高于液相黏度")
-        # Friedel (1979)
-        E = ((1.0 - xc) ** 2) + (xc * xc) * r_ba
-        F = (xc ** 0.78) * ((1.0 - xc) ** 0.224)
-        H = (rho_ratio ** 0.91) * (mu_ratio ** 0.19) * ((1.0 - mu_ratio) ** 0.7)
-        Fr_h = (G_kg_m2s * G_kg_m2s) / max(9.81 * De_m * rho_h * rho_h, 1e-6)
-        We_l = (G_kg_m2s * G_kg_m2s * De_m) / (sat.sigma * rho_h)
-        phi_lo2 = E + (3.24 * F * H) / max((Fr_h ** 0.045) * (We_l ** 0.035), 1e-4)
-
-    return phi_lo2, f_lo
+        return phi_lo2 * f_lo
+    mu_ratio = sat.mu_g / sat.mu_l
+    if not (math.isfinite(sat.sigma) and sat.sigma > 0):
+        raise ValueError("Friedel1979 要求正表面张力")
+    if mu_ratio > 1.0:
+        raise ValueError("Friedel1979 要求气相黏度不高于液相黏度")
+    # Friedel (1979)
+    E = ((1.0 - xc) ** 2) + (xc * xc) * r_ba
+    F = (xc ** 0.78) * ((1.0 - xc) ** 0.224)
+    H = (rho_ratio ** 0.91) * (mu_ratio ** 0.19) * ((1.0 - mu_ratio) ** 0.7)
+    Fr_h = (G_kg_m2s * G_kg_m2s) / max(9.81 * De_m * rho_h * rho_h, 1e-6)
+    We_l = (G_kg_m2s * G_kg_m2s * De_m) / (sat.sigma * rho_h)
+    phi_lo2 = E + (3.24 * F * H) / max((Fr_h ** 0.045) * (We_l ** 0.035), 1e-4)
+    return phi_lo2 * f_lo
 
 
 @lru_cache(maxsize=1)

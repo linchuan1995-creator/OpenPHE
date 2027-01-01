@@ -32,7 +32,7 @@ from ..correlations.two_phase import (
     eval_condensation,
     eval_evaporation,
     longo_reference_note,
-    eval_two_phase_dp_multiplier,
+    eval_two_phase_dp_gradient,
     surface_tension_issue,
     two_phase_dp_for_regime,
     oil_correction_factors,
@@ -412,14 +412,14 @@ def _local_htc_and_dp(
                 h_val = eval_condensation(settings.cond_corr, plate, sat, G, state.quality, settings, side=side, dT_film_K=dT_film)
             dp_corr = two_phase_dp_for_regime(settings.tp_dp_corr, is_evap)
             De_m = diameter_mm(dp_corr, cg) * .001
-            phi_lo2, f_lo = eval_two_phase_dp_multiplier(dp_corr, plate, sat, G, state.quality, settings, side=side)
+            gradient = eval_two_phase_dp_gradient(dp_corr, plate, sat, G, state.quality, settings, side=side)
             # Apply compressor oil correction (exact 1.0, 1.0 for oil-free compressors!)
             oil_h, oil_dp = oil_correction_factors(spec.oil_free, spec.oil_conc_pct, is_evap=is_evap, x=state.quality)
             # Diagnostic HTC is unscaled. The independent hydraulic model
             # retains its own oil and pressure calibration settings.
             if is_evap or (settings.cond_corr or "").strip() not in CONDENSATION_CORES:
                 h_val *= oil_h
-            dP_fric = oil_dp * phi_lo2 * f_lo * (dz_m / max(De_m, 1e-5)) * (G * G) / (2.0 * max(sat.rho_l, 1.0))
+            dP_fric = oil_dp * gradient * dz_m
             Re_eq = G * ((1.0 - state.quality) + state.quality * math.sqrt(sat.rho_l / max(sat.rho_g, 0.1))) * De_m / max(sat.mu_l, 1e-7)
             return h_val, dP_fric, Re_eq
 

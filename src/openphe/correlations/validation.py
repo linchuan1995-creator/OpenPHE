@@ -38,7 +38,7 @@ from .two_phase import (
     CONDENSATION_CORRELATIONS,
     eval_condensation,
     eval_evaporation,
-    eval_two_phase_dp_multiplier,
+    eval_two_phase_dp_gradient,
     two_phase_dp_for_regime,
 )
 
@@ -584,10 +584,8 @@ def run_experimental_validation(
                             continue  # boiling-only model: do not pool condensation into MAPE
                         if surface_tension_issue(sat, "", c_dp):
                             continue
-                        phi2, f_lo = eval_two_phase_dp_multiplier(c_dp, pl, sat, G, x, settings)
-                        De_m = diameter_mm(c_dp, channel) * .001
-                        dp_lo_Pa = f_lo * (L_eff_m / max(De_m, 1e-6)) * (G * G) / (2.0 * max(sat.rho_l, 1.0))
-                        dp_pred_kPa = (phi2 * dp_lo_Pa) / 1000.0
+                        gradient = eval_two_phase_dp_gradient(c_dp, pl, sat, G, x, settings)
+                        dp_pred_kPa = gradient * L_eff_m / 1000.0
                         err_dp = 100.0 * (dp_pred_kPa - dp_exp) / dp_exp
                         _add(c_dp, "two_phase_dp", BenchmarkPointResult(
                             str(pt["id"]), ds_id, regime, fluid, c_dp, "dP_fric_kPa", dp_exp, dp_pred_kPa, err_dp,

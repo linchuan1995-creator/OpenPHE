@@ -7,6 +7,7 @@ from .two_phase import (
     TWO_PHASE_DP_CORRELATIONS,
     eval_condensation,
     eval_evaporation,
+    eval_two_phase_dp_gradient,
     eval_two_phase_dp_multiplier,
     oil_correction_factors,
 )
@@ -19,6 +20,7 @@ __all__ = [
     "eval_single_phase",
     "eval_evaporation",
     "eval_condensation",
+    "eval_two_phase_dp_gradient",
     "eval_two_phase_dp_multiplier",
     "oil_correction_factors",
 ]
