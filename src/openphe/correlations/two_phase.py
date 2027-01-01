@@ -30,7 +30,7 @@ from .longo import local_re_eq, nucleate_term
 from .single_phase import eval_single_phase
 
 EVAPORATION_CORRELATIONS: tuple[tuple[str, str], ...] = (
-    ("Amalfi2016", "Amalfi, Vakili-Farahani & Thome (2016)（1903组数据通用推荐）"),
+    ("Amalfi2016", "Amalfi, Vakili-Farahani & Thome (2016)（沸腾，按 Bd 分支）"),
     ("HanLeeKim2003", "Han, Lee & Kim (2003)（钎焊板换蒸发经典）"),
     ("Longo2015", "Longo et al. (2015)（核态+对流复合沸腾）"),
     ("Huang2012", "Huang, Sheer & Bailey-McEwan (2012)（R134a/R507A 核态沸腾）"),
@@ -221,7 +221,7 @@ def eval_evaporation(
 
     name = (corr_name or "Amalfi2016").strip()
     if name == "Amalfi2016":
-        # Amalfi, Vakili-Farahani & Thome (2016), Int. J. Refrigeration 61, 166-203
+        # Amalfi, Vakili-Farahani & Thome (2016), Part 2, Eqs. (14)-(15), Dh=2b/Phi, axial flow area=bW
         if not (math.isfinite(sat.sigma) and sat.sigma > 0 and sat.rho_l > sat.rho_g > 0 and beta_eff > 0):
             raise ValueError("Amalfi 要求正表面张力、液相密度高于气相及正波纹角")
         beta_star = beta_eff / 70.0

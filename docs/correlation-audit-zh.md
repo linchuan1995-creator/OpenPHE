@@ -10,7 +10,7 @@
 | LongoCond2015 | 原文基于投影面积，转换为求解器实际展开/目录面积；恢复重力使用 ρ_l² 的 Eq.6 与剪切 Eq.8 分支，取消额外重力下限 | [Longo et al. 2015](https://doi.org/10.1016/j.ijheatmasstransfer.2014.11.032), Eqs. 5–9；原重力式是平均膜系数，按局部膜温差应用属于一维工程适配；未实现原文 Webb 过热冷凝修正，不应宣称完整程序等价。 |
 | Huang2012 | 去掉没有原式依据的波纹角修正，修正文献作者与期刊 | [Huang, Sheer & Bailey-McEwan 2012](https://doi.org/10.1016/j.ijrefrig.2011.11.002), [作者学位论文](https://wiredspace.wits.ac.za/items/69edda8d-125c-4d1a-841d-d8aa32fcdfa4/full) Eq.7.2、Appendix G。过量供液原实验不自动覆盖干式蒸发或干涸。 |
 | Shah2016 | 保留历史 ID（Shah1979 别名）；显示 Shah 1979 圆管倍增法的板换适配，不声称复现 2016 论文 | [Shah 1979](https://doi.org/10.1016/0017-9310(79)90058-9)。 |
-| Amalfi2016DP | 沸腾核心公式不变；当实际侧为冷凝时采用 MSH1986，明确告警且结果验证行指向实际关联式；Amalfi 统计排除冷凝 | [Amalfi 2016 Part 2](https://doi.org/10.1016/j.ijrefrig.2015.07.009)，Eqs.14–15；Fanning→Darcy 系数4。MSH 是工程对照而非已证实准确的替代。 |
+| Amalfi2016DP | 沸腾核心公式不变；当实际侧为冷凝时采用 MSH1986，明确告警且结果验证行指向实际关联式；Amalfi 统计排除冷凝 | [Amalfi 2016 Part 2](https://doi.org/10.1016/j.ijrefrig.2015.07.009)，Eqs.7–8（14–15 为换热）；Fanning→Darcy 系数4。MSH 是工程对照而非已证实准确的替代。 |
 | MuleyManglik1999 | 文献注释更正为 Eq.18，保留原始 −10.51 系数；独立 Eq.16 验证 | [Muley & Manglik 1999](https://doi.org/10.1115/1.2825923)。Eq.19 原文清晰图尚需核对，不凭 OCR 冲突改摩擦指数。 |
 
 页面、桌面与 Web 的关联式标签使用统一来源；验证记录增加面积基准明确标记和蒸发/冷凝压降子集描述。对于来源提供 `area_basis=projected` 的数据集或点，同时将 h 与 q 乘 A_proj/A_plate（可提供 W_eff_mm、A_plate_m2、comp_pitch_mm、delta_mm）；未知面积基准不臆测转换，保留“未核实参考”。CSV/历史数据未注明面积基准时同样只作未核实参考。

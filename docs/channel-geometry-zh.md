@@ -28,7 +28,7 @@
 - [VDI N6 复算记录](VDI-review-zh.md) 对应理想间隙 b = 2â、Dh = 4â/Φ。
 - [Han 等冷凝论文](https://www.readkong.com/page/the-characteristics-of-condensation-in-brazed-plate-heat-8832624) 式 1–3 给出 Dh = 2b/Φ、b = p − t。此处仅核实几何定义。
 - [Longo 等冷凝论文](https://doi.org/10.1016/j.ijheatmasstransfer.2014.11.032) 式 5–9 以投影面积为基准，程序按 hA 守恒转到计算面积。蒸发项单独待核。
-- Amalfi 的直径定义继续标为待核。未因推测改为 2b。几何一致性测试不证明实验精度。
+- [Amalfi 2016](amalfi-zh.md) 的沸腾换热与摩擦压降均使用 Dh = 2b/Φ，流动截面为 bW。换热面积基准仍待核。
 
 复现：安装项目依赖后在仓库根目录运行
 ```sh

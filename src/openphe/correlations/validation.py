@@ -134,7 +134,7 @@ CORRELATION_METADATA: dict[str, dict[str, str]] = {
     },
     "Amalfi2016": {
         "name": "Amalfi, Vakili-Farahani & Thome (2016)",
-        "range": "β=20°~70°, Bd<4/≥4, G=5~200 kg/(m²s)",
+        "range": "表 4 宏观 Bd 4.33~78.9，表 5 微观 Bd 1.89~3.76，分式切换 Bd=4。合并数据库 G=5.5~610 kg/(m²·s)，不代表各分支均覆盖",
         "published": "全球 1,903 点实验库原文献 MAE=22.1%",
     },
     "Longo2015": {
@@ -194,7 +194,7 @@ CORRELATION_METADATA: dict[str, dict[str, str]] = {
     },
     "Amalfi2016DP": {
         "name": "Amalfi et al. (2016) 板换两相压降（待验证）",
-        "range": "β=20°~70° PHE 两相沸腾（已按原文 Fanning→Darcy f_D=4f_F 换算；在开放基准库存在显著偏差，工程选型请以 Friedel1979/MSH1986 复核）",
+        "range": "表 3 沸腾摩擦 Bd 2.40~49.1，β*=0.429~0.929（已按原文 Fanning→Darcy f_D=4f_F 换算；在开放基准库存在显著偏差，工程选型请以 Friedel1979/MSH1986 复核）",
         "published": "原文献 MAE=21.5%（当前开放基准库尚待复核，仅作对照参考）",
     },
     "LockhartMartinelli": {
@@ -223,7 +223,7 @@ _ORIGINAL_BASES = {
     "Kumar1984": (_PENDING, _PENDING, ""),
     "ChisholmWanniarachchi1992": (_PENDING, _PENDING, ""),
     "CustomPowerLaw": (_NA, _NA, "用户标定依赖当前几何"),
-    "Amalfi2016": (_PENDING, _PENDING, "沸腾"),
+    "Amalfi2016": ("2b/Φ", _PENDING, "Part 2 式 15 后，流动截面 bW"),
     "Longo2015": (_PENDING, _PENDING, "蒸发，不能沿用冷凝依据"),
     "HanLeeKim2003": (_PENDING, _PENDING, "蒸发"),
     "Huang2012": (_PENDING, _PENDING, ""),
@@ -233,7 +233,7 @@ _ORIGINAL_BASES = {
     "YanLioLin1999": (_PENDING, _PENDING, ""),
     "YanLioLin1999Core": (_PENDING, _PENDING, ""),
     "Shah2016": ("圆管内径", _NA, "使用 1979 圆管式的板换适配"),
-    "Amalfi2016DP": (_PENDING, _NA, "沸腾摩擦"),
+    "Amalfi2016DP": ("2b/Φ", _NA, "Part 1 式 18，Part 2 式 7–8，Fanning ×4"),
     "Friedel1979": ("圆管内径", _NA, "板换适配"),
     "MSH1986": ("圆管内径", _NA, "板换适配"),
     "LockhartMartinelli": (_PENDING, _NA, "板换适配"),

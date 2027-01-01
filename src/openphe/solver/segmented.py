@@ -20,6 +20,7 @@ from typing import Callable, Optional
 import numpy as np
 from scipy.optimize import brentq
 
+from ..correlations.amalfi import extrapolation_notes
 from ..correlations.longo import LongoComparison, compare_condensation
 from ..correlations.single_phase import eval_single_phase
 from ..correlations.two_phase import (
@@ -1963,6 +1964,16 @@ def _solve_project_fixed(
         evap = spec.phase_mode == "evap" or (spec.phase_mode != "cond" and side == "cold")
         dp_corr = two_phase_dp_for_regime(settings.tp_dp_corr, evap)
         htc = (settings.evap_corr or "Amalfi2016").strip() if evap else (settings.cond_corr or "").strip()
+        if evap and (htc == "Amalfi2016" or dp_corr == "Amalfi2016DP"):
+            cg = plate.side_geometry(side)
+            beta = plate.effective_mixed_beta if plate.thermal_mixing else cg.beta
+            fluxes = G_h_seg if side == "hot" else G_c_seg
+            local_fluxes = (g for g, seg in zip(fluxes, segs)
+                            if getattr(seg, "phase_" + side) == "two_phase")
+            cells = ((g, x, q, sat) for g, (x, q, _, sat) in zip(local_fluxes, samples, strict=True))
+            notes = extrapolation_notes(cells, cg.De_mm * 1e-3, beta,
+                                        heat=htc == "Amalfi2016", friction=dp_corr == "Amalfi2016DP")
+            warnings.extend(label + " " + note for note in notes)
         if not evap and htc in CONDENSATION_CORES:
             cg = plate.side_geometry(side)
             beta = plate.effective_mixed_beta if plate.thermal_mixing else cg.beta
