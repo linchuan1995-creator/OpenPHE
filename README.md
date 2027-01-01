@@ -75,6 +75,8 @@ $env:OPENPHE_DISABLE_REFPROP="1"; $env:QT_QPA_PLATFORM="offscreen"
 
 ### 板片几何与 Longo2015 参考值
 
+- [Longo 冷凝流型对照、过热入口与蒸发参数敏感性](docs/longo-profile-zh.md) 记录整体判据和局部正算的差异。
+
 - `b_press` 为板片中面峰谷高，不含板厚，半振幅为其一半。图纸若标外包高度，请先核对测量基准。波纹节距 `pitch` 沿板面测量，压紧板节距 `comp_pitch_mm` 沿叠片方向测量。
 - 压紧板节距为零时，净间隙按峰谷高乘 kb 估算。输入有效压紧节距时，净间隙取节距减板厚，不再乘 kb。冷侧另设峰谷高或 kb 时，该侧采用乘积法。Web 表单和工程选型要求非零节距至少比板厚大 0.2 mm，以免低于模型可表示的间隙下限。
 - Longo2015 沸腾分项保留已有数值。使用旧版参考值、来源待核验的输入或 Cooper 回退时，检查结果告警和计算书。详见 [VDI 算例与来源核对](docs/VDI-review-zh.md)。

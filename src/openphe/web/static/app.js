@@ -535,6 +535,10 @@ function renderResults(res) {
   const geoNotes = [...new Set(refs.flatMap(r => r.geometry_notes || []))];
 
   const rows = [
+    ...(Object.keys(res.longo_comparison || {}).length ? [[
+      'Longo 整体判据对照', res.longo_comparison.hot?.summary || '—',
+      res.longo_comparison.cold?.summary || '—', '固定温压曲线，不参与选型'
+    ]] : []),
     ['介质与物性后端', `${res.hot_fluid_label} [${res.backend_hot}]`, `${res.cold_fluid_label} [${res.backend_cold}]`, 'NIST REFPROP / CoolProp'],
     ['质量 / 体积流量', `${res.m_dot_hot_kgs.toFixed(4)} kg/s (${res.vol_hot_m3h.toFixed(2)} m³/h)`, `${res.m_dot_cold_kgs.toFixed(4)} kg/s (${res.vol_cold_m3h.toFixed(2)} m³/h)`, '进口密度换算'],
     ['进出口温度', `${res.T_hot_in_C.toFixed(2)} → ${res.T_hot_out_C.toFixed(2)} °C`, `${res.T_cold_in_C.toFixed(2)} → ${res.T_cold_out_C.toFixed(2)} °C`, `最小夹点 ΔT = ${minPinch.toFixed(2)} K`],

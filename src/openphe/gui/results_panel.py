@@ -274,10 +274,15 @@ class ResultsPanel(QWidget):
             ("内部容积 / 充注量", f"{res.vol_internal_hot_L:.2f} L / {res.charge_hot_kg:.3f} kg", f"{res.vol_internal_cold_L:.2f} L / {res.charge_cold_kg:.3f} kg", f"干重 {res.weight_dry_kg:.1f} / 湿重 {res.weight_wet_kg:.1f} kg"),
             ("进出口绝压", f"{res.P_hot_in_kPa:.1f} → {res.P_hot_out_kPa:.1f}", f"{res.P_cold_in_kPa:.1f} → {res.P_cold_out_kPa:.1f}", f"独立焓差平衡误差 {res.energy_balance_err_pct:.4f}%"),
         ]
+        if res.longo_comparison:
+            rows.append(("Longo 整体判据对照",
+                         *(res.longo_comparison[k].summary if k in res.longo_comparison else "—"
+                           for k in ("hot", "cold")), "固定温压曲线，不参与选型"))
         self.tbl_summary.setRowCount(len(rows))
         for r, row in enumerate(rows):
             for c, txt in enumerate(row):
                 it = QTableWidgetItem(txt)
+                it.setToolTip(txt)
                 it.setFlags(it.flags() & ~Qt.ItemFlag.ItemIsEditable)
                 self.tbl_summary.setItem(r, c, it)
 

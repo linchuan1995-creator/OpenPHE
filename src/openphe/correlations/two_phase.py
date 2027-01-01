@@ -26,6 +26,7 @@ from dataclasses import replace
 from ..models.plate import PlateGeometry
 from ..models.project import SolverSettings
 from ..properties.backend import FluidState, SaturationState
+from .longo import local_re_eq, nucleate_term
 from .single_phase import eval_single_phase
 
 EVAPORATION_CORRELATIONS: tuple[tuple[str, str], ...] = (
@@ -36,7 +37,7 @@ EVAPORATION_CORRELATIONS: tuple[tuple[str, str], ...] = (
 )
 
 CONDENSATION_CORRELATIONS: tuple[tuple[str, str], ...] = (
-    ("LongoCond2015", "Longo, Righetti & Zilio (2015)（重力/剪切分区冷凝）"),
+    ("LongoCond2015", "Longo, Righetti & Zilio (2015)（局部判据，附整体流型对照）"),
     ("HanLeeKimCond2003", "Han, Lee & Kim (2003)（工程版，旧角度与换热下限）"),
     ("Shah2016", "Shah (1979 圆管模型·板换适配，非2016原式)"),
     ("YanLioLin1999", "Yan, Lio & Lin (1999)（工程版，角度修正与换热下限）"),
@@ -254,8 +255,7 @@ def eval_evaporation(
             # Gorenflo-type nucleate term used by this implementation:
             # h_nb = 0.58 * Phi * h_0 * (Ra/Ra_0)^(2/15) * F(p*) * (q/q_0)^0.467
             # Stainless-steel BPHE typical arithmetic roughness Ra = 0.4 µm -> C_Ra = 1.0
-            f_pr = 1.2 * (p_r ** 0.27) + (2.5 + 1.0 / max(1.0 - p_r, 0.05)) * p_r
-            h_nb = 0.58 * cg.Phi * h0 * f_pr * ((q_eff / 20000.0) ** 0.467)
+            h_nb = nucleate_term(phi=cg.Phi, h0=h0, p_reduced=p_r, q_W_m2=q_eff)
         else:
             # Fallback to Cooper (1984) pool boiling scaled by surface enlargement Phi
             log_pr = max(-math.log10(p_r), 0.05)
@@ -368,8 +368,7 @@ def eval_condensation(
 
     if name == "LongoCond2015":
         # Longo, Righetti & Zilio (2015), Int. J. Heat Mass Transfer 82, 530-536
-        G_eq = _equiv_mass_flux(G_kg_m2s, xc, sat)
-        Re_eq = max(G_eq * De_m / max(sat.mu_l, 1e-7), 20.0)
+        Re_eq = local_re_eq(G_kg_m2s, xc, sat, De_m)
         # Original Eqs. 6–8 use PROJECTED area coefficients. The segmented
         # solver uses A_plate_m2 (developed or catalog area) for both films.
         # Preserve h*A even with a catalog area override/asymmetric geometry.

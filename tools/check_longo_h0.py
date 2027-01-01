@@ -8,6 +8,7 @@ from unittest.mock import patch
 import CoolProp
 import CoolProp.CoolProp as cp
 
+from openphe.correlations.longo import nucleate_term
 from openphe.correlations.two_phase import _GORENFLO_H0_W_M2K, eval_evaporation
 from openphe.models.project import make_template_project
 from openphe.properties.backend import PropertyEngine
@@ -43,6 +44,12 @@ def main():
     print("Synthetic sensitivity only. No experiment. P_in_kPa =", cold.P_in_kPa)
     values = (_GORENFLO_H0_W_M2K["r1234zee"], estimate("R1234ze(E)"))
     sat = engine.saturation_P("R1234zeE", 233.0)
+    print("Ra_um,h0_W_m2K,nucleate_only_W_m2K (q=20000 W/m2, 233 kPa)")
+    for ra in (.1, .2, .4, .8, 1.6):
+        for h0 in values:
+            nb = nucleate_term(phi=p.plate.cold_channel.Phi, h0=h0,
+                               p_reduced=sat.P_kPa/sat.P_crit_kPa, q_W_m2=20000, ra_um=ra)
+            print(f"{ra},{h0:.2f},{nb:.3f}")
     print("G_kg_m2s,h0_W_m2K,local_h_W_m2K (x=0.2, q=20000 W/m2, 233 kPa)")
     for flux in (10, 50):
         for h0 in values:

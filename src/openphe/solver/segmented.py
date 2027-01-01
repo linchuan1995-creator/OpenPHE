@@ -20,6 +20,7 @@ from typing import Callable, Optional
 import numpy as np
 from scipy.optimize import brentq
 
+from ..correlations.longo import LongoComparison, compare_condensation
 from ..correlations.single_phase import eval_single_phase
 from ..correlations.two_phase import (
     CONDENSATION_CORES,
@@ -213,6 +214,7 @@ class SimulationResult:
     multipass_inversion_ok: bool = True
     multipass_note: str = ""
     correlation_domain_note: str = ""
+    longo_comparison: dict[str, LongoComparison] = field(default_factory=dict)
     design_limits_ok: bool = False
     dp_limits_ok: bool = True
     property_domain_valid: bool = True  # False if final states used extrapolated/out-of-domain properties or invalid pressure
@@ -2152,6 +2154,29 @@ def _solve_project_fixed(
         except Exception:
             pass
 
+    # One-way diagnostic on the final profile. No trial states or nozzle qualities.
+    longo_comparison = {}
+    if (settings.cond_corr or "LongoCond2015").strip() == "LongoCond2015" and op.duty_mode != "liquid_liquid":
+        for side, spec, inlet, outlet, signs, fluxes, tp in (
+            ("hot", op.hot, st_h_in, st_h_ch_out, hot_pass_signs, G_h_seg, hot_tp_samples),
+            ("cold", op.cold, st_c_in, st_c_ch_out, cold_pass_signs, G_c_seg, cold_tp_samples),
+        ):
+            cond = spec.phase_mode == "cond" or (side == "hot" and spec.phase_mode not in ("evap", "single_phase"))
+            if not cond or not tp:
+                continue
+            if len(signs) != 1 or asm.orientation != "vertical" or signs[0] >= 0:
+                longo_comparison[side] = LongoComparison("整体判据对照仅支持冷凝侧立式单程向下流")
+                continue
+            cells = [cell for cell in segs if getattr(cell, "phase_" + side) == "two_phase"]
+            samples = [(sat, x, getattr(cell, "T_" + side + "_C") - getattr(cell, "T_wall_" + side + "_C"),
+                        getattr(cell, "h_" + side)) for cell, (x, _, _, sat) in zip(cells, tp)]
+            try:
+                longo_comparison[side] = compare_condensation(
+                    inlet=inlet, outlet=outlet, G=fluxes[0], dh_m=plate.side_geometry(side).De_mm*.001,
+                    length_m=L_eff_m, area_ratio=plate.A_plate_m2/plate.A_proj_m2, samples=samples)
+            except (ValueError, ArithmeticError) as exc:
+                longo_comparison[side] = LongoComparison(f"整体判据对照不可用（{exc}）")
+
     st_h_out_term = st_h_ch_out
     st_c_out_term = st_c_ch_out
     if raw_p_h_out >= 10.0 and math.isfinite(st_h_out.h):
@@ -2265,6 +2290,7 @@ def _solve_project_fixed(
         multipass_inversion_ok=mp_inversion_ok,
         multipass_note=mp_failure_reason,
         correlation_domain_note="；".join(domain_notes),
+        longo_comparison=longo_comparison,
         design_limits_ok=(
             not domain_notes and passes.n_pass_hot == n_pass_h_eff and passes.n_pass_cold == n_pass_c_eff
             and max(p_max_MPa, max(P_h_prof + P_c_prof) / 1000) <= asm.P_design_MPa
