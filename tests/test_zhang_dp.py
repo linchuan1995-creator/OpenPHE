@@ -4,6 +4,7 @@ import tempfile
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from tools import check_zhang_dp as dp
@@ -15,6 +16,23 @@ class CondensationGradient(unittest.TestCase):
         self.assertAlmostEqual(dp.integrate(lambda x: x*x, 128), 1/3 - 1/(12*128**2), places=14)
         with self.assertRaises(ValueError):
             dp.integrate(lambda x: x, 0)
+
+    def test_evaporation_extrapolations(self):
+        sat = SimpleNamespace(P_kPa=500., P_crit_kPa=2000., rho_l=900.,
+                              rho_g=100., mu_l=.0001)
+        # G=50, Dh=3 mm: Re_lo=1500. Density ratio 9 => Re_eq=3000 at x=.5.
+        r = dp.evaporation_proxies(sat, 50, .003, .002)
+        def scale(x):
+            return 2*50**2*(1+8*x)/(900*.003*1000)
+        self.assertAlmostEqual(r["HL03_ZhangDh"], scale(.5)*23820/3000**1.12)
+        self.assertAlmostEqual(r["HL03_gapDh"]/r["HL03_ZhangDh"], (.003/.004)**2.12)
+        for name, x, re in (("mean", .5, 3000), ("exit0", 0, 1500), ("mirror1", 1, 4500)):
+            self.assertAlmostEqual(r["Khan12_"+name], scale(x)*212*.25**.53/re**.51)
+        self.assertTrue(r["HL03_G_only"])
+        self.assertFalse(r["Khan12_G_only"])
+        sat.P_kPa = sat.P_crit_kPa
+        with self.assertRaises(ValueError):
+            dp.evaporation_proxies(sat, 50, .003, .002)
 
     def test_cli_units_and_quality_sweep(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -32,6 +50,9 @@ class CondensationGradient(unittest.TestCase):
             self.assertAlmostEqual(float(first[name]), expected, delta=.01*expected)
         for row in rows:
             self.assertEqual(row["eligible_for_accuracy_claim"], "False")
+            self.assertEqual(row["evaporation_extrapolation"], "True")
+            for field in dp.CROSS_MODELS:
+                self.assertTrue(0 < float(row[field]) < float("inf"))
             self.assertEqual(row["metric"], "friction_kPa_m")
             self.assertAlmostEqual(float(row["Zhang_Fanning"]), 4*float(row["Zhang_Darcy"]))
             for model in ("Friedel1979", "MSH1986"):

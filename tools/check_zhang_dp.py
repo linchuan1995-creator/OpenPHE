@@ -43,10 +43,44 @@ def integrate(gradient, n):
     return fmean(gradient(1-(i+.5)/n) for i in range(n))
 
 
+CROSS_MODELS = ("HL03_ZhangDh", "HL03_gapDh", "Khan12_mean",
+                "Khan12_exit0", "Khan12_mirror1")
+
+
+def evaporation_proxies(sat, g, dh, gap):
+    """Diagnostic extrapolations only. Keep Zhang's inferred G fixed across diameters."""
+    if not all(math.isfinite(v) and v > 0 for v in
+               (sat.P_kPa, sat.P_crit_kPa, sat.rho_l, sat.rho_g, sat.mu_l, g, dh, gap)):
+        raise ValueError("Positive saturation and geometry inputs required")
+    pr = sat.P_kPa / sat.P_crit_kPa
+    if not 0 < pr < 1 or sat.rho_l <= sat.rho_g:
+        raise ValueError("Subcritical liquid/vapour pair required")
+
+    def gradient(x, diameter, coefficient, exponent):
+        geq = g*((1-x) + x*math.sqrt(sat.rho_l/sat.rho_g))
+        req = geq*diameter/sat.mu_l
+        f = coefficient*req**exponent
+        vm = (1-x)/sat.rho_l + x/sat.rho_g
+        return 2*f*g*g*vm/(1000*diameter)
+
+    # Hsieh & Lin (2003), Eqs. 5 and 12–14. Not the 2002 boiling fit.
+    # Khan et al. (2012), 60/60, Eqs. 12, 14, 17, 19 and 22.
+    # x in Khan is evaporator exit quality. None of these is an in-domain case.
+    k = 212*pr**.53
+    return dict(P_reduced=pr, gap_Dh_mm=2000*gap, evaporation_extrapolation=True,
+                HL03_G_only=50 <= g <= 100, Khan12_G_only=8.5 <= g <= 27,
+                HL03_ZhangDh=gradient(.5, dh, 23820, -1.12),
+                HL03_gapDh=gradient(.5, 2*gap, 23820, -1.12),
+                Khan12_mean=gradient(.5, dh, k, -.51),
+                Khan12_exit0=gradient(0, dh, k, -.51),
+                Khan12_mirror1=gradient(1, dh, k, -.51))
+
+
 def predictions(row, sat, plate, settings, n):
     dh = plate.De_mm * .001
     g = 2*float(row["Re_l"])*sat.mu_l/dh
     out = eq40(sat, g, dh)
+    out.update(evaporation_proxies(sat, g, dh, plate.b_mm*.001))
     out.update(G_kg_m2s=g, in_G_range=16 <= g <= 90)
     for model in ("Friedel1979", "MSH1986"):
         def gradient(x, name=model):
@@ -90,10 +124,11 @@ def main():
             if row["in_G_range"] and row["in_table8"]:
                 groups[row["fluid"], "G+Table8"].append(row)
     print("CoolProp", CoolProp.__version__, "MAPE/Bias %, kPa/m, linear x(z), frozen properties")
+    print("HL03 and Khan12 are out-of-domain evaporation proxies, not sizing models")
     for key, group in groups.items():
         print(*key, len(group))
         for name in ("Zhang_Fanning", "Zhang_Darcy", "Friedel1979_mid", "Friedel1979_fine",
-                     "MSH1986_mid", "MSH1986_fine"):
+                     "MSH1986_mid", "MSH1986_fine", *CROSS_MODELS):
             errors = [100*(r[name]/float(r["value"])-1) for r in group]
             print(name, round(fmean(map(abs, errors)), 2), round(fmean(errors), 2))
     for name in ("Friedel1979", "MSH1986"):
