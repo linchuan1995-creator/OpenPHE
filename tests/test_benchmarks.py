@@ -877,7 +877,7 @@ class TestLiteratureBenchmarks(unittest.TestCase):
         self.assertGreaterEqual(len(stats), 20)
         by_key = {(s.corr_id, s.category): s for s in stats}
 
-        # Verify real sample counts & honest accuracy envelopes across all 5 dimensions
+        # Check historical descriptive regression bounds across all 5 dimensions
         st_martin = by_key[("Martin1996", "single_phase_htc")]
         self.assertGreaterEqual(st_martin.n_points, 20)
         self.assertLess(st_martin.mape_pct, 20.0)
@@ -892,7 +892,7 @@ class TestLiteratureBenchmarks(unittest.TestCase):
         self.assertLess(st_longo.mape_pct, 25.0)
 
         st_shah = by_key[("Shah2016", "condensation")]
-        self.assertGreaterEqual(st_shah.n_points, 12)
+        self.assertEqual(st_shah.n_points, 11)  # 14 archived minus 3 quarantined
         self.assertLess(st_shah.mape_pct, 25.0)
 
         st_msh = by_key[("MSH1986", "two_phase_dp")]

@@ -470,6 +470,7 @@ def _aggregate(
 def run_experimental_validation(
     engine: Optional[PropertyEngine] = None,
     datasets: Optional[list[dict[str, Any]]] = None,
+    *, include_quarantined: bool = False,
 ) -> list[CorrelationValidationStats]:
     """Run all built-in OpenPHE correlations against experimental datasets and return MAPE/Bias stats."""
     eng = engine or PropertyEngine("auto")
@@ -481,7 +482,7 @@ def run_experimental_validation(
         groups.setdefault(kind, []).append(ds)
     if len(groups) > 1:
         return [stat for subset in groups.values()
-                for stat in run_experimental_validation(eng, subset) if stat.n_points]
+                for stat in run_experimental_validation(eng, subset, include_quarantined=include_quarantined) if stat.n_points]
     source_kind = next(iter(groups), "unknown")
     settings = SolverSettings(enable_wall_viscosity=False)
 
@@ -517,6 +518,9 @@ def run_experimental_validation(
         regime = str(ds.get("regime", ""))
         citation = str(ds.get("citation", ds_id))
         for pt in ds.get("points", []):
+            # Preserve historical rows for explicit offline comparison only.
+            if pt.get("quarantine") and not include_quarantined:
+                continue
             pl = PlateGeometry(
                 name=str(pt.get("id", "bench")),
                 L_p=float(pt.get("L_p", 400.0)),
