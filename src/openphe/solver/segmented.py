@@ -21,6 +21,7 @@ import numpy as np
 from scipy.optimize import brentq
 
 from ..correlations.film_comparison import BOILING, CONDENSING, FilmComparison, compare_films
+from ..correlations.geometry import area_ratio, diameter_mm, flow_angle
 from ..correlations.amalfi import extrapolation_notes
 from ..correlations.longo import LongoComparison, compare_condensation
 from ..correlations.single_phase import eval_single_phase
@@ -380,7 +381,6 @@ def _local_htc_and_dp(
     plate = project.plate
     settings = project.solver
     cg = plate.side_geometry(side)
-    De_m = cg.De_mm * 1e-3
 
     # Determine whether this segment is in two-phase boiling/condensation
     force_sp = (project.operating.duty_mode == "liquid_liquid") or (spec.phase_mode == "single_phase")
@@ -410,7 +410,9 @@ def _local_htc_and_dp(
             else:
                 dT_film = abs(state.T_C - T_wall_est) if T_wall_est is not None else 5.0
                 h_val = eval_condensation(settings.cond_corr, plate, sat, G, state.quality, settings, side=side, dT_film_K=dT_film)
-            phi_lo2, f_lo = eval_two_phase_dp_multiplier(two_phase_dp_for_regime(settings.tp_dp_corr, is_evap), plate, sat, G, state.quality, settings, side=side)
+            dp_corr = two_phase_dp_for_regime(settings.tp_dp_corr, is_evap)
+            De_m = diameter_mm(dp_corr, cg) * .001
+            phi_lo2, f_lo = eval_two_phase_dp_multiplier(dp_corr, plate, sat, G, state.quality, settings, side=side)
             # Apply compressor oil correction (exact 1.0, 1.0 for oil-free compressors!)
             oil_h, oil_dp = oil_correction_factors(spec.oil_free, spec.oil_conc_pct, is_evap=is_evap, x=state.quality)
             # Diagnostic HTC is unscaled. The independent hydraulic model
@@ -433,6 +435,7 @@ def _local_htc_and_dp(
 
     corr = settings.sp_corr_hot if side == "hot" else settings.sp_corr_cold
     sp = eval_single_phase(corr, plate, state, G, settings, mu_wall=mu_wall, side=side)
+    De_m = diameter_mm(corr, cg) * .001
     dP_fric = sp.f_darcy * (dz_m / max(De_m, 1e-5)) * (G * G) / (2.0 * max(state.rho, 0.05))
     return sp.h, dP_fric, sp.Re
 
@@ -1976,7 +1979,7 @@ def _solve_project_fixed(
         compare = htc in (BOILING if evap else CONDENSING)
         if compare or (evap and (check_amalfi or check_boiling)):
             cg = plate.side_geometry(side)
-            beta = plate.effective_mixed_beta if plate.thermal_mixing else cg.beta
+            beta = flow_angle(plate, cg)
             fluxes = G_h_seg if side == "hot" else G_c_seg
             local = [(g, seg) for g, seg in zip(fluxes, segs, strict=True)
                      if getattr(seg, "phase_" + side) == "two_phase"]
@@ -2009,7 +2012,7 @@ def _solve_project_fixed(
                 elif htc == "YanLioLin1999" and (spec.fluid_id.upper() != "R134A" or abs(beta - 60) > 1e-6):
                     warnings.append(f"{label} Yan 冷凝参考板型为 R134a、60°，当前为 {spec.fluid_id}、{beta:g}°")
             if evap and check_amalfi:
-                notes = extrapolation_notes(cells, cg.De_mm * 1e-3, beta,
+                notes = extrapolation_notes(cells, diameter_mm("Amalfi2016", cg) * 1e-3, beta,
                                             heat=htc == "Amalfi2016", friction=dp_corr == "Amalfi2016DP")
                 warnings.extend(label + " " + note for note in notes)
             if check_boiling:
@@ -2019,7 +2022,7 @@ def _solve_project_fixed(
                     longo_boiling[side] = BoilingComparison(f"蒸发敏感性对照不可用（{exc}）")
         if not evap and htc in CONDENSATION_CORES:
             cg = plate.side_geometry(side)
-            beta = plate.effective_mixed_beta if plate.thermal_mixing else cg.beta
+            beta = flow_angle(plate, cg)
             note = f"{label} {htc} 冷凝公式对照，仅供诊断，不用于选型。两相冷凝换热未施加标定、含油修正或端点平滑，压降独立计算"
             if plate.thermal_mixing:
                 note += "。混装板采用等效角"
@@ -2030,7 +2033,7 @@ def _solve_project_fixed(
             domain_notes.append(note)
         elif not evap and htc in ("HanLeeKimCond2003", "YanLioLin1999"):
             cg = plate.side_geometry(side)
-            beta = plate.effective_mixed_beta if plate.thermal_mixing else cg.beta
+            beta = flow_angle(plate, cg)
             detail = (f"旧版幂律角为 {90 - max(45., min(70., beta)):g}°，式 21–22 对照角为 {beta:g}°"
                       if htc == "HanLeeKimCond2003" else "含额外角度因子")
             warnings.append(f"{label} {htc} 为工程版，{detail}，含单相和膜状冷凝下限，建议用公式对照复核")
@@ -2223,8 +2226,9 @@ def _solve_project_fixed(
                         getattr(cell, "h_" + side)) for cell, (x, _, _, sat) in zip(cells, tp)]
             try:
                 longo_comparison[side] = compare_condensation(
-                    inlet=inlet, outlet=outlet, G=fluxes[0], dh_m=plate.side_geometry(side).De_mm*.001,
-                    length_m=L_eff_m, area_ratio=plate.A_plate_m2/plate.A_proj_m2, samples=samples)
+                    inlet=inlet, outlet=outlet, G=fluxes[0],
+                    dh_m=diameter_mm("LongoCond2015", plate.side_geometry(side))*.001,
+                    length_m=L_eff_m, area_ratio=area_ratio(plate), samples=samples)
             except (ValueError, ArithmeticError) as exc:
                 longo_comparison[side] = LongoComparison(f"整体判据对照不可用（{exc}）")
 

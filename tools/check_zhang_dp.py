@@ -13,6 +13,7 @@ if __package__:
 else:
     from check_zhang2018 import DATA, DP, geometry
 
+from openphe.correlations.geometry import gap_diameter
 from openphe.correlations.two_phase import eval_two_phase_dp_multiplier
 from openphe.models.project import SolverSettings
 from openphe.properties.backend import PropertyEngine
@@ -66,11 +67,12 @@ def evaporation_proxies(sat, g, dh, gap):
     # Hsieh & Lin (2003), Eqs. 5 and 12–14. Not the 2002 boiling fit.
     # Khan et al. (2012), 60/60, Eqs. 12, 14, 17, 19 and 22.
     # x in Khan is evaporator exit quality. None of these is an in-domain case.
+    gap_dh = gap_diameter(gap)
     k = 212*pr**.53
-    return dict(P_reduced=pr, gap_Dh_mm=2000*gap, evaporation_extrapolation=True,
+    return dict(P_reduced=pr, gap_Dh_mm=1000*gap_dh, evaporation_extrapolation=True,
                 HL03_G_only=50 <= g <= 100, Khan12_G_only=8.5 <= g <= 27,
                 HL03_ZhangDh=gradient(.5, dh, 23820, -1.12),
-                HL03_gapDh=gradient(.5, 2*gap, 23820, -1.12),
+                HL03_gapDh=gradient(.5, gap_dh, 23820, -1.12),
                 Khan12_mean=gradient(.5, dh, k, -.51),
                 Khan12_exit0=gradient(0, dh, k, -.51),
                 Khan12_mirror1=gradient(1, dh, k, -.51))

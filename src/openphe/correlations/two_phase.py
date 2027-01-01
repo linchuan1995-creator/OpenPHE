@@ -28,6 +28,7 @@ from statistics import fmean
 from ..models.plate import PlateGeometry
 from ..models.project import SolverSettings
 from ..properties.backend import FluidState, SaturationState
+from .geometry import area_ratio, diameter_mm, flow_angle, formula_angle, projected_to_plate
 from .longo import local_re_eq, nucleate_term
 from .single_phase import eval_single_phase
 
@@ -229,8 +230,9 @@ def eval_evaporation(
 ) -> float:
     """Evaluate local flow-boiling heat transfer coefficient h_evap (W/(m²·K))."""
     cg = plate.side_geometry(side)
-    beta_eff = plate.effective_mixed_beta if plate.thermal_mixing else cg.beta
-    De_m = cg.De_mm * 1e-3
+    beta_eff = flow_angle(plate, cg)
+    dh_mm = diameter_mm(corr_name, cg)
+    De_m = dh_mm * 1e-3
     xc = max(0.01, min(0.98, float(x)))
     q_eff = max(abs(q_flux_W_m2), 500.0)
     G_eq = _equiv_mass_flux(G_kg_m2s, xc, sat)
@@ -284,8 +286,8 @@ def eval_evaporation(
         # Experimental matrix covers beta_flow in [45, 70] deg (theta = 90 - beta_flow in [20, 45] deg).
         # Outside beta_flow < 45 deg, clamp theta at 45 deg and apply monotonic soft-plate roll-off.
         beta_clamped = max(45.0, min(70.0, beta_eff))
-        theta_rad = math.radians(90.0 - beta_clamped)
-        p_over_dh = max(cg.pitch / max(cg.De_mm, 0.5), 0.5)
+        theta_rad = math.radians(formula_angle(name, beta_clamped))
+        p_over_dh = max(cg.pitch / max(dh_mm, 0.5), 0.5)
         Ge1 = 2.81 * (p_over_dh ** (-0.041)) * (theta_rad ** (-2.83))
         Ge2 = 0.746 * (p_over_dh ** (-0.082)) * (theta_rad ** 0.61)
         Nu = Ge1 * (Re_eq ** Ge2) * (Bo_eq ** 0.3) * (sat.Pr_l ** 0.4)
@@ -323,7 +325,8 @@ def condensation_core(name: str, plate: PlateGeometry, sat: SaturationState,
     if name not in CONDENSATION_CORES:
         raise ValueError(f"未知冷凝对照式: {name}")
     cg = plate.side_geometry(side)
-    diameter = cg.De_mm * 1e-3
+    dh_mm = diameter_mm(name, cg)
+    diameter = dh_mm * 1e-3
     if not 0 <= x <= 1 or not all(math.isfinite(v) and v > 0 for v in
             (G, diameter, sat.rho_l, sat.rho_g, sat.mu_l, sat.Pr_l, sat.k_l)):
         raise ValueError("冷凝对照要求干度在 [0,1]，质量流速、直径和物性有限且为正")
@@ -331,11 +334,11 @@ def condensation_core(name: str, plate: PlateGeometry, sat: SaturationState,
     if name == "HanLeeKimCond2003Core":
         # Han §II.1 measures beta from horizontal. Eqs.21–22 use pi/2-beta,
         # already the flow-axis angle in ChannelGeometry. Keep legacy ID intact.
-        beta = plate.effective_mixed_beta if plate.thermal_mixing else cg.beta
+        beta = flow_angle(plate, cg)
         if not 0 < beta < 90 or not math.isfinite(cg.pitch) or cg.pitch <= 0:
             raise ValueError("Han 冷凝对照要求有效波纹角与正波距")
-        angle = math.radians(beta)
-        ratio = cg.pitch / cg.De_mm
+        angle = math.radians(formula_angle(name, beta))
+        ratio = cg.pitch / dh_mm
         coefficient = 11.22 * ratio**(-2.83) * angle**(-4.5)
         exponent = .35 * ratio**.23 * angle**1.48
     else:
@@ -359,8 +362,9 @@ def eval_condensation(
     if name in CONDENSATION_CORES:
         return condensation_core(name, plate, sat, G_kg_m2s, x, side)
     cg = plate.side_geometry(side)
-    beta_eff = plate.effective_mixed_beta if plate.thermal_mixing else cg.beta
-    De_m = cg.De_mm * 1e-3
+    beta_eff = flow_angle(plate, cg)
+    dh_mm = diameter_mm(corr_name, cg)
+    De_m = dh_mm * 1e-3
     xc = max(0.01, min(0.99, float(x)))
     p_r = max(0.01, min(0.92, sat.P_kPa / max(sat.P_crit_kPa, 100.0)))
     st_l = _liquid_only_state(sat)
@@ -381,22 +385,22 @@ def eval_condensation(
         # Original Eqs. 6–8 use PROJECTED area coefficients. The segmented
         # solver uses A_plate_m2 (developed or catalog area) for both films.
         # Preserve h*A even with a catalog area override/asymmetric geometry.
-        area_ratio = plate.A_plate_m2 / plate.A_proj_m2
+        ratio_area = area_ratio(plate)
         if Re_eq < 1600.0:
             # Eq. 6 uses rho_l² (negligible vapor density approximation).
             h_grav = .943 * (sat.rho_l**2 * g * sat.h_fg * sat.k_l**3
                              / max(sat.mu_l * L_m * dT_eff, 1e-9))**.25
-            h_projected = area_ratio * h_grav
+            h_projected = ratio_area * h_grav
         else:
-            h_projected = 1.875 * area_ratio * (sat.k_l / max(De_m, 1e-5)) * (Re_eq ** 0.445) * (sat.Pr_l ** (1.0 / 3.0))
-        h_tp = h_projected * plate.A_proj_m2 / plate.A_plate_m2
+            h_projected = 1.875 * ratio_area * (sat.k_l / max(De_m, 1e-5)) * (Re_eq ** 0.445) * (sat.Pr_l ** (1.0 / 3.0))
+        h_tp = projected_to_plate(plate, h_projected)
     elif name == "HanLeeKimCond2003":
         # Han, Lee & Kim (2003), J. Korean Phys. Soc. 43(1), 66-73 (BPHE condensation, beta in [45, 70] deg)
         G_eq = _equiv_mass_flux(G_kg_m2s, xc, sat)
         Re_eq = max(G_eq * De_m / max(sat.mu_l, 1e-7), 50.0)
         beta_clamped = max(45.0, min(70.0, beta_eff))
-        theta_rad = math.radians(90.0 - beta_clamped)
-        p_over_dh = max(cg.pitch / max(cg.De_mm, 0.5), 0.5)
+        theta_rad = math.radians(formula_angle(name, beta_clamped))
+        p_over_dh = max(cg.pitch / max(dh_mm, 0.5), 0.5)
         Ge1 = 11.22 * (p_over_dh ** (-2.83)) * (theta_rad ** (-4.5))
         Ge2 = 0.35 * (p_over_dh ** 0.23) * (theta_rad ** 1.48)
         Nu = Ge1 * (Re_eq ** Ge2) * (sat.Pr_l ** (1.0 / 3.0))
@@ -441,8 +445,9 @@ def eval_two_phase_dp_multiplier(
 ) -> tuple[float, float]:
     """Return ``(phi_lo2, f_lo_darcy)`` so ``dP_fric_tp = phi_lo2 * f_lo * (dz/De) * G^2/(2*rho_l)``."""
     cg = plate.side_geometry(side)
-    beta_eff = plate.effective_mixed_beta if plate.thermal_mixing else cg.beta
-    De_m = cg.De_mm * 1e-3
+    beta_eff = flow_angle(plate, cg)
+    dh_mm = diameter_mm(corr_name, cg)
+    De_m = dh_mm * 1e-3
     x_raw = float(x)
     if not math.isfinite(x_raw) or not math.isfinite(G_kg_m2s) or G_kg_m2s <= 0:
         raise ValueError("两相摩擦计算要求有限干度及正质量流速")
@@ -562,18 +567,18 @@ class BoilingComparison:
 def _r1234ze_cases(plate, settings, side, flux, x, q, sat, h0, estimate):
     """Longo baseline, alternative h0, projected area, and no dryout blend."""
     cg = plate.side_geometry(side)
-    dh = cg.De_mm * 1e-3
-    area_ratio = plate.A_plate_m2 / plate.A_proj_m2
+    dh = diameter_mm("Longo2015", cg) * 1e-3
+    ratio_area = area_ratio(plate)
     re = max(_equiv_mass_flux(flux, max(.01, min(.98, x)), sat) * dh / max(sat.mu_l, 1e-7), 50.)
     cb, base = _longo_terms(cg.Phi, dh, sat, re, max(abs(q), 500.), h0)
     _, alt = _longo_terms(cg.Phi, dh, sat, re, max(abs(q), 500.), estimate)
     # If both q and h were projected, hold Q and hA fixed in conversion.
-    _, proj = _longo_terms(cg.Phi, dh, sat, re, max(abs(q)*area_ratio, 500.), h0)
+    _, proj = _longo_terms(cg.Phi, dh, sat, re, max(abs(q)*ratio_area, 500.), h0)
     args = (plate, sat, flux, settings, side, x)
     return base >= cb, (
         _finish_evaporation(max(cb, base), *args),
         _finish_evaporation(max(cb, alt), *args),
-        _finish_evaporation(max(cb, proj) / area_ratio, *args),
+        _finish_evaporation(max(cb, proj) / ratio_area, *args),
         _finish_evaporation(max(cb, base), *args, dryout=False),
     )
 

@@ -30,6 +30,8 @@ from typing import Any, Optional
 from ..models.plate import PlateGeometry
 from ..models.project import SolverSettings
 from ..properties.backend import PropertyEngine
+from .geometry import (_ORIGINAL_BASES, basis_label, geometry_basis, diameter_mm,
+                       projected_to_plate, resolved_basis)
 from .single_phase import eval_single_phase
 from .two_phase import (
     surface_tension_issue,
@@ -208,55 +210,6 @@ CORRELATION_METADATA: dict[str, dict[str, str]] = {
         "published": "密度、黏度均取质量分数加权调和平均，按所选板片摩擦式重算",
     },
 }
-
-
-# Original-source conventions are independent of OpenPHE's computational basis.
-# Never infer an original diameter from an implementation or a different paper.
-_PENDING = "待核"
-_NA = "不适用"
-_HAN = ("2b/Φ", _PENDING, "Han 冷凝式 1–3，b=p−δ")
-_ORIGINAL_BASES = {
-    "Martin1996": ("2b/Φ", _PENDING, "VDI N6 式 4–6，理想 b=2â"),
-    "Dovic2009": (_PENDING, _PENDING, "另有单元流道尺度换算"),
-    "Wanniarachchi1995": (_PENDING, _PENDING, ""),
-    "MuleyManglik1999": (_PENDING, _PENDING, ""),
-    "Kumar1984": (_PENDING, _PENDING, ""),
-    "ChisholmWanniarachchi1992": (_PENDING, _PENDING, ""),
-    "CustomPowerLaw": (_NA, _NA, "用户标定依赖当前几何"),
-    "Amalfi2016": ("2b/Φ", _PENDING, "Part 2 式 15 后，流动截面 bW"),
-    "Longo2015": (_PENDING, _PENDING, "蒸发，不能沿用冷凝依据"),
-    "HanLeeKim2003": (_PENDING, _PENDING, "蒸发"),
-    "Huang2012": ("气泡脱离直径 d_b", _PENDING, "仅核沸腾项采用 d_b，流道压降仍用 Dh"),
-    "LongoCond2015": (_PENDING, "投影面积", "冷凝式 5–9，按 hA 守恒转换"),
-    "HanLeeKimCond2003": _HAN,
-    "HanLeeKimCond2003Core": _HAN,
-    "YanLioLin1999": (_PENDING, _PENDING, ""),
-    "YanLioLin1999Core": (_PENDING, _PENDING, ""),
-    "Shah2016": ("圆管内径", _NA, "使用 1979 圆管式的板换适配"),
-    "Amalfi2016DP": ("2b/Φ", _NA, "Part 1 式 18，Part 2 式 7–8，Fanning ×4"),
-    "Friedel1979": ("圆管内径", _NA, "板换适配"),
-    "MSH1986": ("圆管内径", _NA, "板换适配"),
-    "LockhartMartinelli": (_PENDING, _NA, "板换适配"),
-    "Homogeneous": (_NA, _NA, "均相混合物"),
-}
-
-
-def geometry_basis(corr: str, category: str) -> dict[str, str]:
-    diameter, area, note = _ORIGINAL_BASES.get(corr, (_PENDING, _PENDING, ""))
-    friction = category in ("single_phase_dp", "two_phase_dp")
-    if friction:
-        area = _NA
-    length = "气泡脱离直径 d_b" if corr == "Huang2012" and not friction else "2b/Φ"
-    return dict(solver_diameter=length, solver_area=_NA if friction else "A_plate",
-                original_diameter=diameter, original_area=area, note=note)
-
-
-def basis_label(corr: str, category: str) -> str:
-    basis = geometry_basis(corr, category)
-    text = f"{corr} 原文特征长度={basis['original_diameter']}"
-    if basis["solver_area"] != _NA:
-        text += f"，面积={basis['original_area']}"
-    return text
 
 
 def default_benchmark_json_path() -> Path:
@@ -539,7 +492,7 @@ def run_experimental_validation(
             reported_phi = ds.get("reported_phi")
             if reported_phi is not None and not math.isclose(pl.Phi, reported_phi, abs_tol=0.005):
                 geometry_note = f"{ds_id} 库注 Φ={reported_phi:g}，计算 Φ={pl.Phi:.6f}，几何待核实"
-            De_m = pl.De_mm * 1e-3
+            channel = pl.hot_channel
             L_eff_m = pl.L_eff_mm * 1e-3
             fluid = str(pt["fluid"])
 
@@ -549,7 +502,6 @@ def run_experimental_validation(
                     if not st.valid_domain:
                         raise ValueError(f"物性域外样本不能计入误差统计：{st.domain_note}")
                 Re_t = float(pt["Re"])
-                G = Re_t * st.mu / max(De_m, 1e-6)
                 nu_exp = float(pt.get("Nu_exp", 0.0))
                 f_exp = float(pt.get("f_darcy_exp", 0.0))
                 for c in sp_corrs:
@@ -559,6 +511,7 @@ def run_experimental_validation(
                         if not (0 < gamma < .75 and 0 < cg.beta < 90 and
                                 .1429*gamma**3-.6235*gamma**2+1.0871*gamma-.0014 > 0):
                             continue  # outside original polynomial's mathematical domain
+                    G = Re_t * st.mu / max(diameter_mm(c, channel) * .001, 1e-6)
                     ev = eval_single_phase(c, pl, st, G, settings)
                     if nu_exp > 0:
                         err = 100.0 * (ev.Nu - nu_exp) / nu_exp
@@ -588,7 +541,7 @@ def run_experimental_validation(
                     raise ValueError(f"样本 {pt['id']} 的换热面积基准无效: {basis}")
                 if h_exp > 0:
                     if basis == "projected":
-                        conversion = pl.A_proj_m2 / pl.A_plate_m2
+                        conversion = projected_to_plate(pl, 1.)
                         h_exp *= conversion
                         q_W *= conversion
                         geometry_note += "；投影面积 h、q 已转换至求解器面积"
@@ -626,6 +579,7 @@ def run_experimental_validation(
                         if surface_tension_issue(sat, "", c_dp):
                             continue
                         phi2, f_lo = eval_two_phase_dp_multiplier(c_dp, pl, sat, G, x, settings)
+                        De_m = diameter_mm(c_dp, channel) * .001
                         dp_lo_Pa = f_lo * (L_eff_m / max(De_m, 1e-6)) * (G * G) / (2.0 * max(sat.rho_l, 1.0))
                         dp_pred_kPa = (phi2 * dp_lo_Pa) / 1000.0
                         err_dp = 100.0 * (dp_pred_kPa - dp_exp) / dp_exp
@@ -752,8 +706,9 @@ def project_reference_rows(project, result, *, lookup, engine=None):
             bounds = [min(qualities), max(qualities)] if qualities else None
             if bounds:
                 summary += f"，样本 x={bounds[0]:g}–{bounds[1]:g}"
+            basis = resolved_basis(project.plate, side, corr, category)
             rows.append(dict(quality_range=bounds, side=side, fluid=stream.fluid_id, category=category, regime=regime,
-                             geometry_basis=geometry_basis(corr, category), basis_label=basis_label(corr, category),
+                             geometry_basis=basis, basis_label=basis_label(corr, category) + "；" + basis["applied"],
                              label=label, corr=corr, n=len(points), mape=mape, bias=bias,
                              status_badge=stat.status_badge, summary=summary,
                              geometry_notes=sorted({p.geometry_note for p in points if p.geometry_note}),

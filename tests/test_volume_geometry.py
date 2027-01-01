@@ -101,7 +101,7 @@ class VolumeGeometryTests(unittest.TestCase):
         self.assertEqual(result.status_code, 200, result.text[:200])
         d = result.json()
         self.assertEqual(d["derived_geometry"]["active_volume_hot_ml"], 567.1215)
-        self.assertTrue(d["reference_rows"][0]["geometry_basis"])
+        self.assertIn("流道 Dh=", d["reference_rows"][0]["geometry_basis"]["applied"])
         proj.plate.comp_pitch_mm = 2.41
         self.assertEqual(client.post("/api/solve", json=proj.to_dict()).status_code, 400)
         proj.plate.channel_volume_ml = 0
@@ -122,12 +122,15 @@ class VolumeGeometryTests(unittest.TestCase):
             rows = list(book.worksheets[0].values)
             self.assertTrue(any("567.121500" in str(row[1]) for row in rows))
             self.assertTrue(any(row[0] == "原文几何" for row in rows))
+            self.assertTrue(any(row[0] == "计算几何" and "流道 Dh=" in row[4] for row in rows))
             book.close()
             export_result_summary_csv(proj, res, path / "summary.csv")
             with (path / "summary.csv").open(encoding="utf-8-sig") as f:
                 data = {(a,b): v for a,b,v,_ in csv.reader(f)}
             self.assertEqual(float(data["geometry", "active_volume_hot_ml"]), 567.1215)
             self.assertEqual(data["reference_hot_single_phase_htc", "solver_diameter"], "2b/Φ")
+            self.assertAlmostEqual(float(data["reference_hot_single_phase_htc", "channel_diameter_mm"]),
+                                   proj.plate.hot_channel.De_mm)
 
     def test_basis_coverage(self):
         groups = (SINGLE_PHASE_CORRELATIONS, EVAPORATION_CORRELATIONS,

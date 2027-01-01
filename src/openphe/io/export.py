@@ -153,6 +153,8 @@ def export_result_excel(project: PHEProject, result: SimulationResult, filepath:
         ("同工质参考（待核实）", "按相态及指标分组", "未匹配工况", "全库统计见表三", "不可作为精度承诺"),
         *[("热侧" if r["side"] == "hot" else "冷侧", r["fluid"], r["label"], r["corr"], r["summary"]) for r in refs],
         ("流道基准", "Dh=2b/Φ", "换热面积", "A_plate", "Huang 核沸腾用气泡直径 d_b"),
+        *[("计算几何", r["corr"], "热侧" if r["side"] == "hot" else "冷侧", r["label"],
+           r["geometry_basis"]["applied"]) for r in refs],
         *[("原文几何", r["corr"], r["geometry_basis"]["original_diameter"],
            r["geometry_basis"]["original_area"], r["geometry_basis"]["note"]) for r in refs],
         *[("参考几何待核实", note, "", "", "") for note in sorted({n for r in refs for n in r["geometry_notes"]})],

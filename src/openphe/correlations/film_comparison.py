@@ -7,6 +7,7 @@ from statistics import fmean
 
 from ..models.plate import PlateGeometry
 from ..properties.backend import SaturationState
+from .geometry import diameter_mm, flow_angle, formula_angle
 from .two_phase import condensation_core, eval_condensation, eval_evaporation
 
 BOILING = ("HanLeeKim2003", "Huang2012")
@@ -42,14 +43,15 @@ def boiling_formula(name: str, plate: PlateGeometry, sat: SaturationState, G: fl
     if name != "HanLeeKim2003":
         raise ValueError("未知蒸发对照式")
     cg = plate.side_geometry(side)
-    beta = plate.effective_mixed_beta if plate.thermal_mixing else cg.beta
-    if not 0 < beta < 90 or not all(math.isfinite(v) and v > 0 for v in (cg.De_mm, cg.pitch, sat.mu_l)):
+    beta = flow_angle(plate, cg)
+    dh_mm = diameter_mm(name, cg)
+    if not 0 < beta < 90 or not all(math.isfinite(v) and v > 0 for v in (dh_mm, cg.pitch, sat.mu_l)):
         raise ValueError("Han 对照需要有效波纹角、节距、直径和液相黏度")
     # KU Leuven WP EN2013-09, Eqs. 11–16. Keep the project's horizontal-angle
     # interpretation for this comparison; no soft-plate roll-off or angle clamp.
-    angle = math.radians(90 - beta)
-    ratio = cg.pitch / cg.De_mm
-    dh = cg.De_mm * .001
+    angle = math.radians(formula_angle(name, beta))
+    ratio = cg.pitch / dh_mm
+    dh = dh_mm * .001
     ge = G * (1 - x + x * math.sqrt(sat.rho_l / sat.rho_g))
     c = 2.81 * ratio**(-.041) * angle**(-2.83)
     n = .746 * ratio**(-.082) * angle**.61

@@ -16,6 +16,7 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 
+from .geometry import diameter_mm, formula_angle
 from ..models.plate import PlateGeometry
 from ..models.project import SolverSettings
 from ..properties.backend import FluidState
@@ -111,7 +112,7 @@ def _kumar_1984(Re: float, Pr: float, beta_deg: float, visc_ratio: float) -> tup
     (converted to Darcy via 4 * f_Fanning).
     """
     re = max(Re, 1.0)
-    beta_k = max(30.0, min(65.0, 90.0 - float(beta_deg)))
+    beta_k = max(30.0, min(65.0, formula_angle("Kumar1984", float(beta_deg))))
 
     # Exact Kumar (1984) / Kakaç & Liu Table 10.6 rows by beta_K:
     # Nu regimes: list of (Re_max, Ch, n)
@@ -183,7 +184,7 @@ def _wanniarachchi_1995(Re: float, Pr: float, beta_deg: float, Phi: float, visc_
     factor f_F = (f_l^3 + f_t^3)^(1/3), converted here to Darcy f_D = 4 * f_F.
     """
     re = max(Re, 1.0)
-    beta_t = max(20.0, min(62.0, 90.0 - beta_deg))
+    beta_t = max(20.0, min(62.0, formula_angle("Wanniarachchi1995", beta_deg)))
     phi = max(1.0, min(1.6, Phi))
 
     m = 0.646 + 0.0011 * beta_t
@@ -285,7 +286,7 @@ def eval_single_phase(
     ``calib_ht_scale`` / ``calib_dp_scale`` once at the outer level.
     """
     cg = plate.side_geometry(side)
-    De_m = cg.De_mm * 1e-3
+    De_m = diameter_mm(corr_name, cg) * 1e-3
     mu = max(state.mu, 1e-7)
     k = max(state.k, 1e-4)
     Pr = max(state.Pr, 0.5)
@@ -331,10 +332,20 @@ def eval_single_phase(
                     for idx in range(len(active))
                 ]
                 w_mean = max(sum(active[idx][0] * w_new[idx] for idx in range(len(active))), 1e-9)
+                previous_w = w_list
                 w_list = [w / w_mean for w in w_new]
                 f_d = sum(active[idx][0] * f_list[idx] * w_list[idx] * w_list[idx] for idx in range(len(active)))
             else:
-                raise ValueError("H/M/L 流道分流未达到等压降精度")
+                # Preserve the failure. A trial branch can straddle the Martin
+                # discontinuity even when the bulk Re is well below 2000.
+                detail = ""
+                if name == "Martin1996":
+                    for old, new, (_, angle) in zip(previous_w, w_list, active):
+                        if (Re*old < 2000) != (Re*new < 2000):
+                            detail = (f"，{angle:g}° 流道试算 Re={Re*old:.2f}→{Re*new:.2f}"
+                                      " 跨越 Martin 分界 Re=2000")
+                            break
+                raise ValueError(f"H/M/L 流道分流未达到等压降精度（{name}，平均 Re={Re:.2f}{detail}）")
             Nu = sum(active[idx][0] * nu_list[idx] for idx in range(len(active)))
     else:
         Nu, f_d = _eval_sp_single_angle(name, Re, Pr, cg.beta, cg.Phi, visc_ratio, settings, cg.b_mm, cg.pitch)
