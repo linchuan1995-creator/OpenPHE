@@ -289,6 +289,7 @@ class Round5AuditTests(unittest.TestCase):
         base.operating.hot.flow_unit = "m³/h"
         base.operating.cold.flow_value = 0.72
         base.operating.cold.flow_unit = "kg/s"
+        base.solver.property_backend = "coolprop"
         base.solver.n_segments = 120
 
         # Out-of-range beta=80 must be rejected (HTTP 400 on Web, ValueError in helper)
@@ -422,8 +423,13 @@ const afterBAfterEdit = { scale: state.project.solver.calib_ht_scale, src: state
 
 console.log(JSON.stringify({ afterA, afterBNoEdit, afterEdit, afterBAfterEdit }));
 """
+        import shutil
+
+        node_bin = shutil.which("node")
+        if not node_bin:
+            self.skipTest("node not installed")
         proc = subprocess.run(
-            ["node", "-e", node_script, str(app_js)],
+            [node_bin, "-e", node_script, str(app_js)],
             capture_output=True, text=True, check=True, timeout=15,
         )
         out = json.loads(proc.stdout.strip())

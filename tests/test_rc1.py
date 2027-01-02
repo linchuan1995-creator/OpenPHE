@@ -96,7 +96,9 @@ class TestRC1(unittest.TestCase):
         dt = time.perf_counter() - t0
         self.assertTrue(r.converged)
         self.assertLess(dt, 15.0)
-        self.assertAlmostEqual(r.Q_total_kW, 74.97, delta=0.5)
+        # Updated from RC1 74.97 kW after review/v019-vdi LongoCond2015 exact Eq.6/area_ratio fix
+        # (Windows NIST REFPROP 10.0 = 74.3417 kW; CoolProp 8.1.0 = 73.8262 kW)
+        self.assertAlmostEqual(r.Q_total_kW, 74.34, delta=0.5)
 
     def test_excel_sheet2_columns_aligned(self):
         import tempfile
