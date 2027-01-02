@@ -28,10 +28,13 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, FiniteFloat
 
 from .. import __version__
+from ..correlations.single_phase import SINGLE_PHASE_CORRELATIONS
+from ..correlations.two_phase import (EVAPORATION_CORRELATIONS, CONDENSATION_CORRELATIONS, TWO_PHASE_DP_CORRELATIONS)
 from ..correlations.references import LITERATURE_CATALOG
 from ..correlations.validation import (
     export_validation_report_csv,
     get_correlation_stats,
+    project_reference_rows,
     run_experimental_validation,
 )
 from ..io.export import export_result_csv, export_result_excel, export_result_summary_csv
@@ -81,6 +84,12 @@ def _derived_geometry(proj: PHEProject) -> dict[str, Any]:
     ch_h = p.hot_channel
     ch_c = p.cold_channel
     return {
+        "active_volume_hot_ml": round(ch_h.active_volume_ml, 6),
+        "active_volume_cold_ml": round(ch_c.active_volume_ml, 6),
+        "phi_hot_source": ch_h.phi_source,
+        "phi_cold_source": ch_c.phi_source,
+        "b_hot_source": ch_h.b_source,
+        "b_cold_source": ch_c.b_source,
         "b_hot_mm": round(ch_h.b_mm, 3),
         "b_cold_mm": round(ch_c.b_mm, 3),
         "De_hot_mm": round(ch_h.De_mm, 3),
@@ -118,18 +127,22 @@ def _serialize_result(proj: PHEProject, res: SimulationResult, engine: PropertyE
     d["cold_fluid_label"] = friendly_fluid_label(proj.operating.cold.fluid_id)
     d["derived_geometry"] = _derived_geometry(proj)
 
+    rows = project_reference_rows(proj, res, lookup=get_correlation_stats, engine=engine)
+    d["reference_rows"] = rows
+    # Keep legacy fields, but never pool different sides into a single statistic.
+    def single(category, corr, side=None):
+        matches = [r for r in rows if r["category"] == category and (not side or r["side"] == side)]
+        if len(matches) == 1:
+            return matches[0]
+        return dict(corr=corr, n=0, mape=None, bias=None, status_badge="按侧查看或未使用", range="")
+
     sv = proj.solver
-    st_sp_h = get_correlation_stats(sv.sp_corr_hot, "single_phase_htc", engine=engine)
-    st_sp_c = get_correlation_stats(sv.sp_corr_cold, "single_phase_htc", engine=engine)
-    st_ev = get_correlation_stats(sv.evap_corr, "evaporation", engine=engine)
-    st_cd = get_correlation_stats(sv.cond_corr, "condensation", engine=engine)
-    st_dp = get_correlation_stats(sv.tp_dp_corr, "two_phase_dp", engine=engine)
     d["validation_audit"] = {
-        "sp_hot": {"corr": sv.sp_corr_hot, "n": st_sp_h.n_points, "mape": round(st_sp_h.mape_pct, 2), "bias": round(st_sp_h.bias_pct, 2), "range": st_sp_h.applicability_range},
-        "sp_cold": {"corr": sv.sp_corr_cold, "n": st_sp_c.n_points, "mape": round(st_sp_c.mape_pct, 2), "bias": round(st_sp_c.bias_pct, 2), "range": st_sp_c.applicability_range},
-        "evap": {"corr": sv.evap_corr, "n": st_ev.n_points, "mape": round(st_ev.mape_pct, 2), "bias": round(st_ev.bias_pct, 2), "range": st_ev.applicability_range},
-        "cond": {"corr": sv.cond_corr, "n": st_cd.n_points, "mape": round(st_cd.mape_pct, 2), "bias": round(st_cd.bias_pct, 2), "range": st_cd.applicability_range},
-        "tp_dp": {"corr": sv.tp_dp_corr, "n": st_dp.n_points, "mape": round(st_dp.mape_pct, 2), "bias": round(st_dp.bias_pct, 2), "range": st_dp.applicability_range},
+        "sp_hot": single("single_phase_htc", sv.sp_corr_hot, "hot"),
+        "sp_cold": single("single_phase_htc", sv.sp_corr_cold, "cold"),
+        "evap": single("evaporation", sv.evap_corr),
+        "cond": single("condensation", sv.cond_corr),
+        "tp_dp": single("two_phase_dp", sv.tp_dp_corr),
     }
     return _sanitize_json(d)
 
@@ -293,6 +306,8 @@ def create_app() -> FastAPI:
     def _validate_project_budget(proj: PHEProject) -> None:
         """Enforce safe server-side bounds on plate count, passes, segments, and refprop_path."""
         proj.solver.refprop_path = ""
+        if errors := proj.plate.volume_errors():
+            raise ValueError(errors[0])
         if not 1 <= proj.solver.max_iter <= 2000:
             raise ValueError("迭代上限超出范围")
         n_tot = int(proj.assembly.n_total)
@@ -371,34 +386,10 @@ def create_app() -> FastAPI:
             "braze_fillers": list(BRAZE_FILLERS),
             "gasket_materials": list(GASKET_MATERIALS),
             "correlations": {
-                "single_phase": [
-                    ("Martin1996", "Martin (1996) / VDI Heat Atlas N6（推荐通用）"),
-                    ("Dovic2009", "Dović, Palm & Švaić (2009) 广义单元流道"),
-                    ("Wanniarachchi1995", "Wanniarachchi et al. (1995) 高黏/过渡区平滑"),
-                    ("MuleyManglik1999", "Muley & Manglik (1999) 显式 Φ 多项式"),
-                    ("Kumar1984", "Kumar (1984) Kakaç 分段幂律"),
-                    ("ChisholmWanniarachchi1992", "Chisholm & Wanniarachchi (1992)"),
-                    ("CustomPowerLaw", "自定义幂律 (CustomPowerLaw)"),
-                ],
-                "evaporation": [
-                    ("Amalfi2016", "Amalfi, Vakili-Farahani & Thome (2016)（1903点推荐）"),
-                    ("Longo2015", "Longo, Mancin, Righetti & Zilio (2015) BPHE 沸腾"),
-                    ("HanLeeKim2003", "Han, Lee & Kim (2003) 蒸发"),
-                    ("Huang2012", "Huang, Sheen & Wang (2012) 核态主导"),
-                ],
-                "condensation": [
-                    ("LongoCond2015", "Longo, Righetti & Zilio (2015) 重力/剪切分区（推荐）"),
-                    ("Shah2016", "Shah (1979/2016 修正) 液膜倍增"),
-                    ("YanLioLin1999", "Yan, Lio & Lin (1999) 高流速剪切冷凝"),
-                    ("HanLeeKimCond2003", "Han, Lee & Kim (2003) 冷凝"),
-                ],
-                "two_phase_dp": [
-                    ("Friedel1979", "Friedel (1979) 两相摩擦倍增"),
-                    ("MSH1986", "Müller-Steinhagen & Heck (1986) 全干度平滑（推荐）"),
-                    ("LockhartMartinelli", "Lockhart-Martinelli (Chisholm C=8)"),
-                    ("Amalfi2016DP", "Amalfi et al. (2016) 板换两相压降（f_D=4f_F·待验证，建议对照 Friedel/MSH）"),
-                    ("Homogeneous", "均相流模型 (Homogeneous)"),
-                ],
+                "single_phase": list(SINGLE_PHASE_CORRELATIONS),
+                "evaporation": list(EVAPORATION_CORRELATIONS),
+                "condensation": list(CONDENSATION_CORRELATIONS),
+                "two_phase_dp": list(TWO_PHASE_DP_CORRELATIONS),
             },
             "literature": list(LITERATURE_CATALOG),
         }
@@ -614,6 +605,8 @@ def create_app() -> FastAPI:
                     adopted_proj.solver = prepare_library_screening_solver(proj.solver, c.source_entry)
                     if c.actual_n_segments > 0:
                         adopted_proj.solver.n_segments = c.actual_n_segments
+                if c.actual_n_segments > 0:
+                    adopted_proj.solver.auto_mesh_refine = False
                 q_tgt_val = round(c.Q_target_kW, 2) if (c.target_valid and math.isfinite(c.Q_target_kW)) else None
                 margin_val = round(c.margin_pct, 2) if (c.target_valid and math.isfinite(c.margin_pct)) else None
                 out.append({
@@ -674,7 +667,7 @@ def create_app() -> FastAPI:
             ]
             rows = []
             for v_req, p, v_actual in prepared:
-                r = solve_project(p, eng, cancel_check=_cancelled)
+                r = solve_project(p, eng, cancel_check=_cancelled, verify_mesh=False)
                 dp_ok = bool(r.dp_limits_ok)
                 usable = bool(r.converged and r.design_limits_ok and r.property_domain_valid and dp_ok)
                 rows.append({
@@ -753,23 +746,34 @@ def create_app() -> FastAPI:
                     "category_cn": s.category_cn,
                     "display_name": s.display_name,
                     "n_points": s.n_points,
-                    "mape_pct": round(s.mape_pct, 2),
-                    "bias_pct": round(s.bias_pct, 2),
-                    "within_20_pct": round(s.within_20_pct, 1),
-                    "within_30_pct": round(s.within_30_pct, 1),
+                    **dict(zip(("mape_pct", "bias_pct", "within_20_pct", "within_30_pct"),
+                               s.rounded_metrics())),
                     "applicability_range": s.applicability_range,
                     "validated_fluids": s.validated_fluids,
                     "dataset_sources": s.dataset_sources,
                     "published_benchmark_note": s.published_benchmark_note,
                     "status_badge": s.status_badge,
+                    "source_kind": s.source_kind,
+                    "verification_status": s.verification_status,
+                    "eligible_for_accuracy_claim": s.eligible_for_accuracy_claim,
+                    "max_abs_err_pct": None if s.max_abs_err_pct is None else round(s.max_abs_err_pct, 2),
+                    "evidence_group": s.evidence_group,
+                    "usage_role": s.usage_role,
                     "points": [
                         {
                             "id": p.point_id,
+                            "dataset_id": p.dataset_id, "regime": p.regime, "geometry_note": p.geometry_note,
                             "fluid": p.fluid.replace("INCOMP::", ""),
                             "metric": p.metric,
                             "exp": round(p.exp_val, 4),
                             "pred": round(p.pred_val, 4),
                             "err_pct": round(p.err_pct, 2),
+                            "evidence_group": p.evidence_group,
+                            "usage_role": p.usage_role,
+                            "figure_or_table": p.figure_or_table,
+                            "area_basis": p.area_basis,
+                            "dp_tap_location": p.dp_tap_location,
+                            "exp_uncertainty_pct": p.exp_uncertainty_pct,
                         }
                         for p in s.point_results
                     ],

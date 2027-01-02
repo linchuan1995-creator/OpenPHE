@@ -1,7 +1,8 @@
 """Single-phase chevron plate heat transfer and Darcy friction correlations.
 
-All correlations implemented purely from open engineering literature:
+Literature correlations and OpenPHE engineering options:
 - Martin (1996) / VDI Heat Atlas Section N6 (Chem. Eng. Process. 35, 301-310)
+- Martin1996Smooth (optional numerical blend, not the published switch)
 - Muley & Manglik (1999) (ASME J. Heat Transfer 121, 110-117)
 - Chisholm & Wanniarachchi (1992) (Compact Heat Exchangers)
 - Kumar (1984) (Inst. Chem. Eng. Symp. Ser. 86, 1275-1288)
@@ -16,15 +17,20 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 
+from .geometry import diameter_mm, formula_angle
 from ..models.plate import PlateGeometry
 from ..models.project import SolverSettings
 from ..properties.backend import FluidState
 
+MARTIN_SMOOTH = "Martin1996Smooth"
+MARTIN_BAND = (1800., 2200.)  # Numerical regularization, not a published transition range.
+
 SINGLE_PHASE_CORRELATIONS: tuple[tuple[str, str], ...] = (
     ("Martin1996", "Martin (1996) / VDI Heat Atlas N6（推荐通用）"),
+    (MARTIN_SMOOTH, "Martin 连续过渡（Re 1800–2200，工程修正）"),
     ("Dovic2009", "Dović, Palm & Švaić (2009)（单元流道几何广义模型）"),
     ("Wanniarachchi1995", "Wanniarachchi (1995)（宽Re层流-湍流渐近混合）"),
-    ("MuleyManglik1999", "Muley & Manglik (1999)（人字波纹全角度）"),
+    ("MuleyManglik1999", "Muley & Manglik (1999)（对照角度 30°~60°）"),
     ("Kumar1984", "Kumar (1984)（经典分段幂律）"),
     ("ChisholmWanniarachchi1992", "Chisholm & Wanniarachchi (1992)"),
     ("CustomPowerLaw", "自定义标定幂律 (C·Re^m·Pr^n)"),
@@ -39,15 +45,8 @@ class SinglePhaseEval:
     Re: float
 
 
-def _martin_1996(Re: float, Pr: float, beta_deg: float, visc_ratio: float) -> tuple[float, float]:
-    """Martin (1996) generalized Lévêque & friction correlation (Darcy ξ)."""
-    re = max(Re, 1.0)
-    phi = math.radians(max(15.0, min(78.0, beta_deg)))
-    c_phi = math.cos(phi)
-    s_phi = math.sin(phi)
-    t_phi = math.tan(phi)
-
-    if re < 2000.0:
+def _martin_branch(re: float, c_phi: float, s_phi: float, t_phi: float, laminar: bool) -> float:
+    if laminar:
         xi0 = 64.0 / re
         xi1 = 597.0 / re + 3.85
     else:
@@ -58,7 +57,26 @@ def _martin_1996(Re: float, Pr: float, beta_deg: float, visc_ratio: float) -> tu
     term1 = c_phi / math.sqrt(max(0.18 * t_phi + 0.36 * s_phi + xi0 / max(c_phi, 1e-4), 1e-9))
     term2 = (1.0 - c_phi) / math.sqrt(max(3.8 * xi1, 1e-9))
     inv_sqrt_xi = term1 + term2
-    f_darcy = 1.0 / max(inv_sqrt_xi * inv_sqrt_xi, 1e-9)
+    return 1.0 / max(inv_sqrt_xi * inv_sqrt_xi, 1e-9)
+
+
+def _martin_1996(Re: float, Pr: float, beta_deg: float, visc_ratio: float,
+                 *, smooth: bool = False) -> tuple[float, float]:
+    """Original Martin switch by default. Optional C1 blend of Darcy factors."""
+    re = max(Re, 1.0)
+    phi = math.radians(max(15.0, min(78.0, beta_deg)))
+    c_phi, s_phi, t_phi = math.cos(phi), math.sin(phi), math.tan(phi)
+    lo, hi = MARTIN_BAND
+    if smooth and lo < re < hi:
+        # Both branches at the SAME local Re. Recompute Nu from the blended
+        # friction law to keep heat transfer and hydraulic resistance coupled.
+        t = (re - lo) / (hi - lo)
+        weight = t*t*(3.0 - 2.0*t)
+        low = _martin_branch(re, c_phi, s_phi, t_phi, True)
+        high = _martin_branch(re, c_phi, s_phi, t_phi, False)
+        f_darcy = low + weight*(high - low)
+    else:
+        f_darcy = _martin_branch(re, c_phi, s_phi, t_phi, re < 2000.0)
 
     sin_2phi = max(math.sin(2.0 * phi), 0.15)
     Nu = 0.122 * (Pr ** (1.0 / 3.0)) * (visc_ratio ** (1.0 / 6.0)) * ((f_darcy * re * re * sin_2phi) ** 0.374)
@@ -68,12 +86,12 @@ def _martin_1996(Re: float, Pr: float, beta_deg: float, visc_ratio: float) -> tu
 def _muley_manglik_1999(Re: float, Pr: float, beta_deg: float, Phi: float, visc_ratio: float) -> tuple[float, float]:
     """Muley & Manglik (1999) turbulent/transitional chevron plate correlation.
 
-    Uses the original Muley & Manglik (1999) ASME J. Heat Transfer 121(1), Eq. (11)
+    Uses the original Muley & Manglik (1999) ASME J. Heat Transfer 121(1), Eq. (18)
     enlargement-factor polynomial ``20.78 - 50.94*Phi + 41.16*Phi^2 - 10.51*Phi^3``,
     which normalizes to ``C_Phi(1.29) = 1.0001`` at the authors' own test plates
-    (Phi=1.29, consistent with ``f_p(1.29) = 0.974``) and achieves ~18.0% MAPE on
-    MM99 experimental data (whereas the ``-10.1507*Phi^3`` variant reported in
-    Palm & Claesson 2005 / ht yields ``C_Phi(1.29) = 1.773`` and +53.9% bias).
+    (Phi=1.29, consistent with ``f_p(1.29) = 0.974``) as reproduced independently from Eq. (16). The alternative coefficient
+    -10.1507 changes the multiplier to approximately 1.773 at Phi=1.29;
+    neither comparison establishes universal predictive accuracy.
 
     Note: Clamping ``beta in [30, 65]``, ``Phi in [1.0, 1.5]`` and the ``Re < 400``
     laminar blend are OpenPHE numerical extensions outside the original paper's
@@ -92,14 +110,14 @@ def _muley_manglik_1999(Re: float, Pr: float, beta_deg: float, Phi: float, visc_
     f_b = 2.917 - 0.1277 * b + 2.016e-3 * b * b
     f_p = 5.474 - 19.02 * phi_clamped + 18.93 * phi_clamped ** 2 - 5.341 * phi_clamped ** 3
     n_f = 0.2 + 0.0577 * math.sin((math.pi * b / 45.0) + 2.1)
-    f_fanning = max(f_b, 0.05) * max(f_p, 0.2) * (re ** (-n_f))
+    f_fanning = f_b * f_p * (re ** (-n_f))
     if re < 400.0:
         # Smoothly blend into laminar regime (OpenPHE low-Re extension)
         Nu_lam = 0.44 * ((b / 30.0) ** 0.38) * (re ** 0.5) * (Pr ** (1.0 / 3.0)) * (visc_ratio ** 0.14)
         w = re / 400.0
         Nu = w * Nu + (1.0 - w) * Nu_lam
         f_fanning = max(f_fanning, 24.0 / re)
-    return max(Nu, 3.66), max(4.0 * f_fanning, 0.02)
+    return max(Nu, 3.66), 4.0 * f_fanning
 
 
 def _kumar_1984(Re: float, Pr: float, beta_deg: float, visc_ratio: float) -> tuple[float, float]:
@@ -111,7 +129,7 @@ def _kumar_1984(Re: float, Pr: float, beta_deg: float, visc_ratio: float) -> tup
     (converted to Darcy via 4 * f_Fanning).
     """
     re = max(Re, 1.0)
-    beta_k = max(30.0, min(65.0, 90.0 - float(beta_deg)))
+    beta_k = max(30.0, min(65.0, formula_angle("Kumar1984", float(beta_deg))))
 
     # Exact Kumar (1984) / Kakaç & Liu Table 10.6 rows by beta_K:
     # Nu regimes: list of (Re_max, Ch, n)
@@ -183,7 +201,7 @@ def _wanniarachchi_1995(Re: float, Pr: float, beta_deg: float, Phi: float, visc_
     factor f_F = (f_l^3 + f_t^3)^(1/3), converted here to Darcy f_D = 4 * f_F.
     """
     re = max(Re, 1.0)
-    beta_t = max(20.0, min(62.0, 90.0 - beta_deg))
+    beta_t = max(20.0, min(62.0, formula_angle("Wanniarachchi1995", beta_deg)))
     phi = max(1.0, min(1.6, Phi))
 
     m = 0.646 + 0.0011 * beta_t
@@ -200,30 +218,41 @@ def _wanniarachchi_1995(Re: float, Pr: float, beta_deg: float, Phi: float, visc_
 
 
 def _dovic_2009(Re: float, Pr: float, beta_deg: float, b_mm: float, pitch_mm: float, Phi: float, visc_ratio: float) -> tuple[float, float]:
-    """Dović, Palm & Švaić (2009) generalized chevron cell-geometry correlation.
+    """Dović et al. (2009), DOI 10.1016/j.ijheatmasstransfer.2009.03.074.
 
-    Int. J. Heat Mass Transfer 52(19-20), 4553-4563. Uses explicit channel aspect ratio
-    (b / pitch) and chevron angle beta (relative to main flow axis, 28°~65°) across Re=10..10^4.
+    Eqs. (2)-(11), (17), (19), (23)-(24), (26)-(30): sine-duct apparent
+    Fanning factor, then conversion to channel Nu and Darcy factor.
+    beta is measured from the main flow axis; b is the full channel gap,
+    lambda is the corrugation wavelength (not pitch projected on that axis).
+    Original comparisons: Re 2-10000, beta 15-67 deg, b/lambda 0.26-0.40.
+    The polynomial domain is 0 < b/lambda < 0.75; outside it reject rather
+    than fabricate a pressure drop.
     """
-    re = max(Re, 1.0)
-    beta_rad = math.radians(max(22.0, min(72.0, beta_deg)))
-    sin_b = max(math.sin(beta_rad), 0.25)
-    cos_b = max(math.cos(beta_rad), 0.25)
-    # Effective sinusoidal cell aspect ratio gamma = b / pitch
-    gamma = max(0.12, min(0.85, b_mm / max(pitch_mm, 1.0)))
-    # Dović generalized friction coefficient (Darcy = 4 * f_Fanning)
-    # Combines furrowed-channel helical flow (low beta) and cross-corrugation swirl (high beta)
-    c_f_lam = (24.0 + 48.0 * (sin_b ** 2.6) * (gamma ** 0.55)) / re
-    c_f_turb = (0.34 + 4.80 * (sin_b ** 3.6)) * (gamma ** 0.42) * (re ** (-0.21))
-    f_fanning = (c_f_lam ** 2.0 + c_f_turb ** 2.0) ** 0.5
-    f_darcy = max(4.0 * f_fanning, 0.015)
-
-    # Dović generalized Lévêque-type Nusselt number
-    sin_2b = max(math.sin(2.0 * beta_rad), 0.18)
-    Nu = 0.38 * (0.40377 * (4.0 * f_fanning * re * re * sin_2b / max(Phi, 1.0)) ** 0.375) * (Pr ** (1.0 / 3.0)) * (visc_ratio ** 0.14)
-    # Blend smoothly with laminar asymptote at very low Re
-    Nu_lam = 1.62 * (cos_b ** 0.2) * ((re * Pr * gamma) ** (1.0 / 3.0)) * (visc_ratio ** 0.14)
-    return max(Nu, Nu_lam, 3.66), f_darcy
+    if not all(math.isfinite(v) and v > 0 for v in
+               (Re, Pr, b_mm, pitch_mm, Phi, visc_ratio)) or not 0 < beta_deg < 90:
+        raise ValueError("Dovic2009: 无效雷诺数、物性或几何")
+    gamma = b_mm / pitch_mm
+    if not 0 < gamma < .75:
+        raise ValueError("Dovic2009: b/λ 超出原式多项式范围 (0, 0.75)，请选其他关联式")
+    theta = math.radians(beta_deg)
+    c = math.cos(theta)
+    dh = 2. * b_mm / Phi
+    dh_sine = pitch_mm * (.1429*gamma**3 - .6235*gamma**2 + 1.0871*gamma - .0014)
+    if dh_sine <= 0:
+        raise ValueError("Dovic2009: 正弦流道水力直径非正")
+    # Eqs. 2, 3: the prevailing flow path changes at beta=60 deg.
+    L_cell = pitch_mm / (math.sin(2.*theta) if beta_deg <= 60. else math.sin(theta))
+    C = 2.6624*gamma**4 - 10.586*gamma**3 + 11.262*gamma**2 - .1036*gamma + 9.6
+    Ke = -5.888*gamma**4 + 9.4613*gamma**3 - 4.248*gamma**2 - .1333*gamma + 2.648
+    Kd = -1.7237*gamma**4 + 2.7669*gamma**3 - 1.2651*gamma**2 - .0097*gamma + 1.512
+    B = 2.*(Ke-Kd)*dh_sine / (4.*L_cell)
+    C1 = .25804 * (dh_sine/L_cell)**.375
+    Re_sine = Re*dh_sine/(dh*c)
+    f_app = C/Re_sine+B
+    Nu_sine = C1*(C+Re_sine*B)**.375*Re_sine**.375*Pr**(1./3.)*visc_ratio**.14
+    # Eqs. 19, 23, 24, and Fanning -> Darcy (factor 4, exactly once).
+    factor = 1./(2.*c**3) if beta_deg <= 60. else 1./c**2
+    return Nu_sine*dh/dh_sine, 4.*f_app*dh/dh_sine*factor
 
 
 def _eval_sp_single_angle(
@@ -251,8 +280,8 @@ def _eval_sp_single_angle(
         Nu = max(3.66, settings.custom_C * (Re ** settings.custom_m) * (Pr ** settings.custom_n) * (visc_ratio ** 0.14))
         f_d = max(0.01, settings.custom_K1 * (Re ** settings.custom_n1))
         return Nu, f_d
-    if name == "Martin1996":
-        return _martin_1996(Re, Pr, beta_deg, visc_ratio)
+    if name in ("Martin1996", MARTIN_SMOOTH):
+        return _martin_1996(Re, Pr, beta_deg, visc_ratio, smooth=name == MARTIN_SMOOTH)
     raise ValueError(f"未知单相关联式: {name}")
 
 
@@ -274,7 +303,7 @@ def eval_single_phase(
     ``calib_ht_scale`` / ``calib_dp_scale`` once at the outer level.
     """
     cg = plate.side_geometry(side)
-    De_m = cg.De_mm * 1e-3
+    De_m = diameter_mm(corr_name, cg) * 1e-3
     mu = max(state.mu, 1e-7)
     k = max(state.k, 1e-4)
     Pr = max(state.Pr, 0.5)
@@ -320,10 +349,20 @@ def eval_single_phase(
                     for idx in range(len(active))
                 ]
                 w_mean = max(sum(active[idx][0] * w_new[idx] for idx in range(len(active))), 1e-9)
+                previous_w = w_list
                 w_list = [w / w_mean for w in w_new]
                 f_d = sum(active[idx][0] * f_list[idx] * w_list[idx] * w_list[idx] for idx in range(len(active)))
             else:
-                raise ValueError("H/M/L 流道分流未达到等压降精度")
+                # Preserve the failure. A trial branch can straddle the Martin
+                # discontinuity even when the bulk Re is well below 2000.
+                detail = ""
+                if name == "Martin1996":
+                    for old, new, (_, angle) in zip(previous_w, w_list, active):
+                        if (Re*old < 2000) != (Re*new < 2000):
+                            detail = (f"，{angle:g}° 流道试算 Re={Re*old:.2f}→{Re*new:.2f}"
+                                      " 跨越 Martin 分界 Re=2000")
+                            break
+                raise ValueError(f"H/M/L 流道分流未达到等压降精度（{name}，平均 Re={Re:.2f}{detail}）")
             Nu = sum(active[idx][0] * nu_list[idx] for idx in range(len(active)))
     else:
         Nu, f_d = _eval_sp_single_angle(name, Re, Pr, cg.beta, cg.Phi, visc_ratio, settings, cg.b_mm, cg.pitch)
@@ -336,9 +375,9 @@ def eval_single_phase(
         exp_f = -(0.25 * (1.0 - w_t) + 0.17 * w_t)
         f_d = max(0.01, f_d * (visc_ratio ** exp_f))
 
-    # Apply optional user bench-calibration multipliers (exactly once)
+    # Apply optional user bench-calibration multipliers (exactly once, side-aware)
     if apply_calib:
-        Nu *= max(0.2, min(5.0, float(settings.calib_ht_scale)))
-        f_d *= max(0.2, min(5.0, float(settings.calib_dp_scale)))
+        Nu *= settings.effective_ht_scale(side)
+        f_d *= settings.effective_dp_scale(side)
     h = Nu * k / max(De_m, 1e-5)
     return SinglePhaseEval(Nu=Nu, h=h, f_darcy=f_d, Re=Re)

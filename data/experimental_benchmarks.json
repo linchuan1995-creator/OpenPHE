@@ -1,9 +1,10 @@
 {
   "schema": "openphe.exp_benchmarks.v1",
-  "description": "Curated open-literature experimental (h, dP) benchmark dataset for chevron Plate Heat Exchangers (BPHE/GPHE). Points are digitized from published peer-reviewed figures/envelopes with explicit geometry, fluid state, citation, and reported measurement uncertainty.",
+  "description": "Reference values only. Original digitization claims, uncertainties and geometry are unverified. Not independent evidence of prediction accuracy.",
   "datasets": [
     {
       "id": "muley_manglik_1999_sp",
+      "reported_phi": 1.29,
       "regime": "single_phase",
       "citation": "Muley, A., & Manglik, R. M. (1999). Experimental study of turbulent flow heat transfer and pressure drop in a plate heat exchanger with chevron plates. ASME J. Heat Transfer, 121(1), 110-117. DOI: 10.1115/1.2825923",
       "provenance": "Digitized from Figs. 4-7 (symmetric 30/30, mixed 30/60, symmetric 60/60 water tests, Phi=1.29, Pr~4.3)",
@@ -50,6 +51,7 @@
     },
     {
       "id": "longo_2007_2015_evap",
+      "reported_phi": 1.24,
       "regime": "evaporation",
       "citation": "Longo, G. A., & Gasparella, A. (2007) IJR 30:821-830 & ETFS 32:107-116; Longo, G. A., Mancin, S., Righetti, G., & Zilio, C. (2015) IJHMT 91:144-149 (DOI: 10.1016/j.ijheatmasstransfer.2015.07.078).",
       "provenance": "Digitized Padova herringbone BPHE (L_eff=278 mm, W=72 mm, b=2.0 mm, pitch=8.0 mm, beta=65 deg, Phi=1.24) boiling tests for R134a/R410A/R32/R1234yf/R290",
@@ -106,9 +108,9 @@
         {"id": "LGC-R32-1", "fluid": "R32", "T_sat_C": 30.0, "G": 18.0, "q_kW_m2": 18.0, "x": 0.50, "L_p": 310.0, "W_p": 72.0, "L_eff_mm": 278.0, "b_press": 2.0, "pitch": 8.0, "beta": 65.0, "kb": 1.0, "h_exp": 3750.0, "dP_fric_kPa_exp": 0.52},
         {"id": "LGC-R32-2", "fluid": "R32", "T_sat_C": 40.0, "G": 34.0, "q_kW_m2": 28.0, "x": 0.50, "L_p": 310.0, "W_p": 72.0, "L_eff_mm": 278.0, "b_press": 2.0, "pitch": 8.0, "beta": 65.0, "kb": 1.0, "h_exp": 4650.0, "dP_fric_kPa_exp": 1.48},
         {"id": "LGC-R290-1", "fluid": "R290", "T_sat_C": 35.0, "G": 16.0, "q_kW_m2": 16.0, "x": 0.50, "L_p": 310.0, "W_p": 72.0, "L_eff_mm": 278.0, "b_press": 2.0, "pitch": 8.0, "beta": 65.0, "kb": 1.0, "h_exp": 2850.0, "dP_fric_kPa_exp": 0.68},
-        {"id": "HLKC-45-1", "fluid": "R410A", "T_sat_C": 25.0, "G": 20.0, "q_kW_m2": 14.0, "x": 0.50, "L_p": 476.0, "W_p": 115.0, "L_eff_mm": 420.0, "b_press": 2.0, "pitch": 7.0, "beta": 45.0, "kb": 1.0, "h_exp": 2450.0, "dP_fric_kPa_exp": 0.62},
-        {"id": "HLKC-55-1", "fluid": "R410A", "T_sat_C": 25.0, "G": 28.0, "q_kW_m2": 18.0, "x": 0.60, "L_p": 476.0, "W_p": 115.0, "L_eff_mm": 420.0, "b_press": 2.0, "pitch": 5.2, "beta": 55.0, "kb": 1.0, "h_exp": 3520.0, "dP_fric_kPa_exp": 1.65},
-        {"id": "HLKC-70-1", "fluid": "R410A", "T_sat_C": 25.0, "G": 28.0, "q_kW_m2": 20.0, "x": 0.60, "L_p": 476.0, "W_p": 115.0, "L_eff_mm": 420.0, "b_press": 2.0, "pitch": 4.9, "beta": 70.0, "kb": 1.0, "h_exp": 4480.0, "dP_fric_kPa_exp": 3.40},
+        {"id": "HLKC-45-1", "quarantine": "Han 2003 JKPS §V: T_sat and q outside reported test conditions", "fluid": "R410A", "T_sat_C": 25.0, "G": 20.0, "q_kW_m2": 14.0, "x": 0.50, "L_p": 476.0, "W_p": 115.0, "L_eff_mm": 420.0, "b_press": 2.0, "pitch": 7.0, "beta": 45.0, "kb": 1.0, "h_exp": 2450.0, "dP_fric_kPa_exp": 0.62},
+        {"id": "HLKC-55-1", "quarantine": "Han 2003 JKPS §V: T_sat and q outside reported test conditions", "fluid": "R410A", "T_sat_C": 25.0, "G": 28.0, "q_kW_m2": 18.0, "x": 0.60, "L_p": 476.0, "W_p": 115.0, "L_eff_mm": 420.0, "b_press": 2.0, "pitch": 5.2, "beta": 55.0, "kb": 1.0, "h_exp": 3520.0, "dP_fric_kPa_exp": 1.65},
+        {"id": "HLKC-70-1", "quarantine": "Han 2003 JKPS §V: T_sat and q outside reported test conditions", "fluid": "R410A", "T_sat_C": 25.0, "G": 28.0, "q_kW_m2": 20.0, "x": 0.60, "L_p": 476.0, "W_p": 115.0, "L_eff_mm": 420.0, "b_press": 2.0, "pitch": 4.9, "beta": 70.0, "kb": 1.0, "h_exp": 4480.0, "dP_fric_kPa_exp": 3.40},
         {"id": "YLL99-1", "fluid": "R134a", "T_sat_C": 27.0, "G": 60.0, "q_kW_m2": 16.0, "x": 0.35, "L_p": 500.0, "W_p": 120.0, "L_eff_mm": 450.0, "b_press": 3.3, "pitch": 10.0, "beta": 60.0, "kb": 1.0, "h_exp": 4150.0, "dP_fric_kPa_exp": 3.40},
         {"id": "YLL99-2", "fluid": "R134a", "T_sat_C": 27.0, "G": 60.0, "q_kW_m2": 16.0, "x": 0.70, "L_p": 500.0, "W_p": 120.0, "L_eff_mm": 450.0, "b_press": 3.3, "pitch": 10.0, "beta": 60.0, "kb": 1.0, "h_exp": 5650.0, "dP_fric_kPa_exp": 7.10},
         {"id": "YLL99-3", "fluid": "R134a", "T_sat_C": 32.0, "G": 100.0, "q_kW_m2": 24.0, "x": 0.50, "L_p": 500.0, "W_p": 120.0, "L_eff_mm": 450.0, "b_press": 3.3, "pitch": 10.0, "beta": 60.0, "kb": 1.0, "h_exp": 6850.0, "dP_fric_kPa_exp": 11.20}

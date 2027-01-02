@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>OpenPHE Web Studio — 开源板式换热器设计与仿真平台</title>
-  <link rel="stylesheet" href="/static/styles.css" />
+  <link rel="stylesheet" href="/static/styles.css?v=0.2.0-rc1" />
 </head>
 <body>
   <!-- Top Header -->
@@ -12,7 +12,7 @@
     <div class="brand">
       <div class="brand-logo">PHE</div>
       <div>
-        <div class="brand-title">OpenPHE Web Studio <span id="app-version" class="badge badge-teal">v0.1.9</span></div>
+        <div class="brand-title">OpenPHE Web Studio <span id="app-version" class="badge badge-teal">v0.2.0-rc1</span></div>
         <div class="brand-sub" id="backend-status">正在连接本地计算引擎...</div>
       </div>
     </div>
@@ -84,11 +84,13 @@
               <div class="field"><label>板宽 W_p (mm)</label><input type="number" step="1" id="p-Wp" /></div>
               <div class="field"><label>有效长度 L_eff (mm)</label><input type="number" step="1" min="0" id="p-Leff" placeholder="留空自动计算" title="留空或填 0 时按板长自动扣除角孔区估算；填入正数则直接按指定有效长度计算" /></div>
               <div class="field"><label>有效宽度 W_eff (mm)</label><input type="number" step="1" min="0" id="p-Weff" placeholder="留空自动计算" title="留空或填 0 时按 W_p − 2×封边宽自动计算；填入正数则直接按指定有效宽度计算" /></div>
-              <div class="field"><label>波纹高 h (mm)</label><input type="number" step="0.05" id="p-h" /></div>
+              <div class="field"><label>中面峰谷高 b_press (mm)</label><input type="number" step="0.05" id="p-h" /></div>
               <div class="field"><label>波纹节距 P (mm)</label><input type="number" step="0.1" id="p-pitch" /></div>
               <div class="field"><label>人字波纹角 β (°)</label><input type="number" step="1" id="p-beta" /></div>
               <div class="field"><label>板片壁厚 δ (mm)</label><input type="number" step="0.05" id="p-delta" /></div>
               <div class="field"><label>角孔直径 D_port (mm)</label><input type="number" step="1" id="p-Dport" /></div>
+              <div class="field"><label>压紧板节距 p (mm)</label><input type="number" min="0" step="0.01" id="p-comp" placeholder="与同侧容积二选一" /></div>
+              <div class="field"><label>单流道有效区净容积 (mL)</label><input type="number" min="0" step="any" id="p-vol" placeholder="不含角孔与分配区" /></div>
               <div class="field"><label>间隙系数 kb</label><input type="number" step="0.05" id="p-kb" /></div>
               <div class="field">
                 <label id="lbl-wedge">边部钎焊封边宽 (mm)</label>
@@ -99,14 +101,16 @@
                 <select id="p-material"></select>
               </div>
             </div>
+            <p>中面峰谷高为半振幅的两倍，不含板厚。净间隙 b 默认取峰谷高 × kb。输入有效压紧节距后取 p − δ。冷侧单设峰谷高或 kb 时，该侧按峰谷高 × kb 计算。</p>
 
             <!-- Asymmetric Cold Side Sub-panel -->
             <div id="asym-box" style="display:none;margin-top:9px;padding-top:9px;border-top:1px dashed var(--border-strong)">
               <div style="font-size:11.5px;font-weight:700;color:var(--cold);margin-bottom:6px">冷侧独立通道几何（非对称板）</div>
               <div class="form-grid">
-                <div class="field"><label>冷侧波高 h_c (mm)</label><input type="number" step="0.05" id="p-h-c" placeholder="继承热侧" /></div>
-                <div class="field"><label>冷侧节距 P_c (mm)</label><input type="number" step="0.1" id="p-pitch-c" /></div>
-                <div class="field"><label>冷侧波角 β_c (°)</label><input type="number" step="1" id="p-beta-c" /></div>
+                <div class="field"><label>冷侧单流道净容积 (mL)</label><input type="number" min="0" step="any" id="p-vol-c" placeholder="仅有效区" /></div>
+                <div class="field"><label>冷侧中面峰谷高 (mm)</label><input type="number" step="0.05" id="p-h-c" placeholder="继承热侧" /></div>
+                <div class="field"><label>冷侧节距 P_c (mm)</label><input type="number" step="0.1" id="p-pitch-c" placeholder="继承热侧" /></div>
+                <div class="field"><label>冷侧波角 β_c (°)</label><input type="number" step="1" id="p-beta-c" placeholder="继承热侧" /></div>
                 <div class="field"><label>冷侧间隙系数 kb_c</label><input type="number" step="0.05" id="p-kb-c" placeholder="继承热侧" /></div>
               </div>
             </div>
@@ -382,11 +386,34 @@
             <div class="card-title"><span>离散求解与标定修正</span></div>
             <div class="form-grid">
               <div class="field"><label>轴向分段数 N</label><input type="number" min="10" max="120" id="s-nseg" /></div>
+              <div class="field form-row-full"><label class="checkbox-row"><input type="checkbox" id="s-auto-mesh" />单工况自动加密复核（最多 120 段，计算较慢）</label></div>
               <div class="field"><label>收敛容差 tol</label><input type="number" step="0.0001" id="s-tol" /></div>
-              <div class="field"><label>传热标定倍率</label><input type="number" step="0.02" id="s-htscale" /></div>
-              <div class="field"><label>压降标定倍率</label><input type="number" step="0.02" id="s-dpscale" /></div>
+              <div class="field"><label>全局传热标定倍率</label><input type="number" step="0.02" id="s-htscale" /></div>
+              <div class="field"><label>全局压降标定倍率</label><input type="number" step="0.02" id="s-dpscale" /></div>
+              <div class="field"><label>热侧传热分侧倍率</label><input type="number" step="0.02" id="s-htscale-hot" /></div>
+              <div class="field"><label>冷侧传热分侧倍率</label><input type="number" step="0.02" id="s-htscale-cold" /></div>
+              <div class="field"><label>热侧压降分侧倍率</label><input type="number" step="0.02" id="s-dpscale-hot" /></div>
+              <div class="field"><label>冷侧压降分侧倍率</label><input type="number" step="0.02" id="s-dpscale-cold" /></div>
               <div class="field form-row-full">
                 <label class="checkbox-row"><input type="checkbox" id="s-wallvisc" />启用单相壁面黏度修正 (μ/μ_w)⁰·¹⁴</label>
+              </div>
+              <div class="field form-row-full">
+                <label class="checkbox-row"><input type="checkbox" id="s-evap-dryout-blend" />启用蒸发高干度数值过渡（默认 x&gt;0.88 向汽相线性过渡）</label>
+              </div>
+              <div class="field"><label>蒸发过渡起始干度 x_onset</label><input type="number" min="0.50" max="0.98" step="0.01" id="s-evap-dryout-onset" /></div>
+              <div class="field">
+                <label>Longo 蒸发面积口径</label>
+                <select id="s-longo-area-basis">
+                  <option value="plate">展开面积 A_plate（默认）</option>
+                  <option value="projected">投影面积 A_proj（hA 守恒对照）</option>
+                </select>
+              </div>
+              <div class="field form-row-full">
+                <label>Longo 参考 h₀ 模式</label>
+                <select id="s-longo-h0-mode">
+                  <option value="legacy">历史表值 h₀（默认，R1234ze(E)=4200）</option>
+                  <option value="heos_pf">HEOS 流体参数估算 h₀（R1234ze(E)≈3884.9，仅对照）</option>
+                </select>
               </div>
             </div>
           </div>
@@ -411,7 +438,7 @@
         <button class="main-tab active" data-tab="results">结果与沿程图表</button>
         <button class="main-tab" data-tab="viewer">3D / 2D 交互视图</button>
         <button class="main-tab" data-tab="sizing">选型反算与全库筛选</button>
-        <button class="main-tab" data-tab="validation">文献实验验证 (MAPE/Bias)</button>
+        <button class="main-tab" data-tab="validation">参考数据对照 (MAPE/Bias)</button>
         <button class="main-tab" data-tab="sweep">参数扫描与部分负荷</button>
         <button class="main-tab" data-tab="literature">文献库与数据导出</button>
       </nav>
@@ -470,7 +497,7 @@
 
           <div class="card">
             <div class="card-title">
-              <span>工程校核汇总表（含实测基准 MAPE / Bias 声明）</span>
+              <span>工程校核汇总表（同工质参考点 MAPE / Bias）</span>
               <button class="btn btn-sm" id="btn-export-csv">导出分段 CSV</button>
             </div>
             <div class="table-wrap">
@@ -580,7 +607,7 @@
         <div class="tab-pane" id="tab-validation">
           <div class="card" style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px">
             <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
-              <strong>公开文献原始实测 (h, ΔP) 验证基准：</strong>
+              <strong>内置参考数据对照（待核实）：</strong>
               <div class="seg-group" id="val-cat-group">
                 <button class="seg-btn active" data-vcat="all">全部</button>
                 <button class="seg-btn" data-vcat="single_phase_htc">单相传热</button>
@@ -598,7 +625,7 @@
 
           <div class="val-grid">
             <div class="card">
-              <div class="card-title"><span>各关联式实测 MAPE / Bias / ±20% / 适用范围</span><span class="hint-line" id="val-meta"></span></div>
+              <div class="card-title"><span>各关联式全库 MAPE / Bias / ±20% / 适用范围</span><span class="hint-line" id="val-meta"></span></div>
               <div class="table-wrap" style="max-height:540px;overflow-y:auto">
                 <table>
                   <thead>
@@ -609,10 +636,10 @@
               </div>
             </div>
             <div class="card">
-              <div class="card-title"><span>45° Parity 实测对比图 (±20% / ±30% 误差带)</span></div>
+              <div class="card-title"><span>45° Parity 参考对比图 (±20% / ±30% 误差带)</span></div>
               <div class="canvas-wrap" style="height:360px"><canvas id="chart-parity"></canvas></div>
               <div id="val-detail-box" style="margin-top:10px;font-size:12px;color:var(--text-muted);background:var(--surface-alt);padding:10px;border-radius:6px;border:1px solid var(--border)">
-                点击左侧任意一行查看该关联式的实测工质、适用范围与文献来源。
+                点击左侧任意一行查看该关联式的参考工质、适用范围与文献来源。
               </div>
             </div>
           </div>
@@ -713,6 +740,6 @@
   <div id="chart-tooltip" class="chart-tooltip"></div>
   <div id="toast" class="toast"></div>
 
-  <script type="module" src="/static/app.js?v=0.1.9"></script>
+  <script type="module" src="/static/app.js?v=0.2.0-rc1"></script>
 </body>
 </html>

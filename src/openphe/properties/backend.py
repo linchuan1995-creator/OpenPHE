@@ -97,6 +97,8 @@ class SaturationState:
     molar_mass_g_mol: float = 72.0
     backend_used: str = ""
 
+    sigma_estimated: bool = False
+
     @property
     def h_fg(self) -> float:
         return max(1.0, self.h_g - self.h_l)
@@ -535,7 +537,8 @@ class _RefpropDriver:
             rho_l, h_l, cp_l, k_l, mu_l, pr_l, sigma = (float(rl.Output[i]) for i in range(1, 8))
             T_dew = float(rg.Output[0]) - 273.15
             rho_g, h_g, cp_g, k_g, mu_g, pr_g = (float(rg.Output[i]) for i in range(1, 7))
-            if not (math.isfinite(sigma) and sigma > 0):
+            sigma_estimated = not (math.isfinite(sigma) and sigma > 0)
+            if sigma_estimated:
                 sigma = 0.01
             if not (math.isfinite(pr_l) and pr_l > 0):
                 pr_l = cp_l * mu_l / max(k_l, 1e-6)
@@ -546,7 +549,7 @@ class _RefpropDriver:
                 h_l=h_l, h_g=h_g, rho_l=rho_l, rho_g=rho_g,
                 cp_l=cp_l, cp_g=cp_g, k_l=k_l, k_g=k_g,
                 mu_l=mu_l, mu_g=mu_g, Pr_l=pr_l, Pr_g=pr_g,
-                sigma=sigma, P_crit_kPa=self.p_crit_kPa(rp_name),
+                sigma=sigma, sigma_estimated=sigma_estimated, P_crit_kPa=self.p_crit_kPa(rp_name),
                 molar_mass_g_mol=self.molar_mass_g_mol(rp_name),
                 backend_used=f"REFPROP {self.version}",
             )
@@ -785,6 +788,9 @@ class PropertyEngine:
         try:
             sigma = float(CP.PropsSI("I", "P", P_Pa, "Q", 0, cp_name))
         except Exception:
+            sigma = math.nan
+        sigma_estimated = not (math.isfinite(sigma) and sigma > 0)
+        if sigma_estimated:
             sigma = 0.01
         try:
             pcrit = float(CP.PropsSI("Pcrit", cp_name)) / 1000.0
@@ -801,7 +807,7 @@ class PropertyEngine:
             mu_l=mu_l, mu_g=mu_g,
             Pr_l=cp_l * mu_l / max(k_l, 1e-8),
             Pr_g=cp_g * mu_g / max(k_g, 1e-8),
-            sigma=max(sigma, 1e-4), P_crit_kPa=pcrit,
+            sigma=sigma, sigma_estimated=sigma_estimated, P_crit_kPa=pcrit,
             molar_mass_g_mol=mm_g,
             backend_used="CoolProp",
         )

@@ -41,7 +41,7 @@ class LiteratureDialog(QDialog):
 
     def __init__(self, parent: Optional[QWidget] = None, engine: Optional[PropertyEngine] = None) -> None:
         super().__init__(parent)
-        self.setWindowTitle("OpenPHE — 权威公开文献库与实验数据精度验证 (MAPE / Bias)")
+        self.setWindowTitle("OpenPHE — 文献库与参考数据对照 (MAPE / Bias)")
         self.resize(1160, 680)
         self._engine = engine or PropertyEngine("auto")
         self._filtered: list[dict[str, str]] = []
@@ -53,15 +53,15 @@ class LiteratureDialog(QDialog):
         root.setSpacing(8)
 
         hdr = QLabel(
-            "OpenPHE 全部计算引擎严格基于国际公开发表的工程传热文献与开源/标准物性库构建，不含任何商业软件私有数据。"
-            "您可在下方查看参考文献目录，或实时核验各关联式对照公开实验 (h, ΔP) 数据集的 MAPE、Bias 与适用范围。"
+            "本页列出文献与关联式的全库参考统计。内置数据尚未逐点核验。"
+            "项目结果仅对照同工质、同相态的参考点，不能据此承诺特定板型的预测精度。"
         )
         hdr.setWordWrap(True)
         hdr.setStyleSheet("color: #334155; background: #e2f1ef; padding: 8px 10px; border-radius: 6px;")
         root.addWidget(hdr)
 
         self.tabs = QTabWidget()
-        self.tabs.addTab(self._build_validation_tab(), "公开实验数据验证 (MAPE / Bias)")
+        self.tabs.addTab(self._build_validation_tab(), "参考数据对照 (MAPE / Bias)")
         self.tabs.addTab(self._build_catalog_tab(), "公开文献与数据源目录")
         root.addWidget(self.tabs, 1)
 
@@ -73,7 +73,7 @@ class LiteratureDialog(QDialog):
         root.addLayout(foot)
 
         self._refresh_catalog()
-        self._run_validation()
+        self._reset_and_run_builtin()
 
     def _build_catalog_tab(self) -> QWidget:
         w = QWidget()
@@ -130,7 +130,7 @@ class LiteratureDialog(QDialog):
         self.cmb_val_cat.currentIndexChanged.connect(self._refresh_validation_table)
         bar.addWidget(self.cmb_val_cat)
 
-        self.lbl_val_source = QLabel("数据源: 内置公开文献库 (Muley-Manglik / Focke-Dović / Longo / Han / Yan)")
+        self.lbl_val_source = QLabel("数据源: 内置参考库（待核实）")
         self.lbl_val_source.setStyleSheet("color: #0f766e; font-size: 11px;")
         bar.addWidget(self.lbl_val_source, 1)
 
@@ -148,10 +148,10 @@ class LiteratureDialog(QDialog):
         lay.addLayout(bar)
 
         split = QSplitter(Qt.Orientation.Vertical)
-        self.tbl_val = QTableWidget(0, 10)
+        self.tbl_val = QTableWidget(0, 11)
         self.tbl_val.setHorizontalHeaderLabels([
             "验证维度", "关联式名称", "样本 N", "MAPE (%)", "Bias (%)",
-            "±20% 命中", "±30% 命中", "适用范围", "验证工质", "原文献参考说明",
+            "±20% 命中", "±30% 命中", "适用范围", "验证工质", "原文献参考说明", "数据状态",
         ])
         self.tbl_val.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
         self.tbl_val.setSelectionMode(QTableWidget.SelectionMode.SingleSelection)
@@ -184,23 +184,24 @@ class LiteratureDialog(QDialog):
         self.tbl.resizeRowsToContents()
 
     def _reset_and_run_builtin(self) -> None:
-        self._custom_datasets = None
-        self.lbl_val_source.setText("数据源: 内置公开文献库 (Muley-Manglik / Focke-Dović / Longo / Han / Yan)")
-        self._run_validation()
-
-    def _run_validation(self) -> None:
         try:
-            self._all_stats = run_experimental_validation(engine=self._engine, datasets=self._custom_datasets)
+            self._load_validation(None, "数据源: 内置参考库（待核实）")
         except Exception as exc:
             QMessageBox.warning(self, "实验验证失败", str(exc))
-            self._all_stats = []
+
+    def _load_validation(self, datasets, label: str) -> None:
+        # Parsing and property evaluation must both succeed before replacing a good result.
+        stats = run_experimental_validation(engine=self._engine, datasets=datasets)
+        self._all_stats = stats
+        self._custom_datasets = datasets
+        self.lbl_val_source.setText(label)
         self._refresh_validation_table()
 
     def _refresh_validation_table(self) -> None:
         cat = str(self.cmb_val_cat.currentData() or "all")
         self._filtered_stats = [
             s for s in self._all_stats
-            if (cat == "all" or s.category == cat) and s.n_points > 0
+            if cat == "all" or s.category == cat
         ]
         self.tbl_val.setRowCount(len(self._filtered_stats))
         for r, s in enumerate(self._filtered_stats):
@@ -208,18 +209,18 @@ class LiteratureDialog(QDialog):
                 s.category_cn,
                 s.display_name,
                 str(s.n_points),
-                f"{s.mape_pct:.2f}%",
-                f"{s.bias_pct:+.2f}%",
-                f"{s.within_20_pct:.1f}%",
-                f"{s.within_30_pct:.1f}%",
+                f"{s.mape_pct:.2f}%" if s.n_points else "—",
+                f"{s.bias_pct:+.2f}%" if s.n_points else "—",
+                f"{s.within_20_pct:.1f}%" if s.n_points else "—",
+                f"{s.within_30_pct:.1f}%" if s.n_points else "—",
                 s.applicability_range,
                 s.validated_fluids,
-                s.published_benchmark_note,
+                s.published_benchmark_note, s.status_badge,
             ]
             for c, txt in enumerate(vals):
                 it = QTableWidgetItem(txt)
                 it.setFlags(it.flags() & ~Qt.ItemFlag.ItemIsEditable)
-                if c == 3:
+                if c == 3 and s.n_points and s.eligible_for_accuracy_claim:
                     if s.mape_pct <= 20.0:
                         it.setForeground(QColor("#0f766e"))
                     elif s.mape_pct <= 35.0:
@@ -228,8 +229,9 @@ class LiteratureDialog(QDialog):
                         it.setForeground(QColor("#dc2626"))
                 self.tbl_val.setItem(r, c, it)
         if self._filtered_stats:
-            self.tbl_val.selectRow(0)
-            self._plot_parity(self._filtered_stats[0])
+            first = next((i for i, st in enumerate(self._filtered_stats) if st.n_points), 0)
+            self.tbl_val.selectRow(first)
+            self._plot_parity(self._filtered_stats[first])
         else:
             self.fig_parity.clear()
             self.can_parity.draw_idle()
@@ -243,6 +245,7 @@ class LiteratureDialog(QDialog):
         ax = self.fig_parity.add_subplot(111)
         pts = st.point_results
         if not pts:
+            ax.set_title("无样本，未验证")
             self.can_parity.draw_idle()
             return
         xs = [p.exp_val for p in pts]
@@ -254,11 +257,11 @@ class LiteratureDialog(QDialog):
         ax.plot([lo, hi], [lo * 0.80, hi * 0.80], color="#0f766e", linestyle="--", linewidth=0.9)
         ax.plot([lo, hi], [lo * 1.30, hi * 1.30], color="#f59e0b", linestyle=":", linewidth=0.9, label="±30% 误差带")
         ax.plot([lo, hi], [lo * 0.70, hi * 0.70], color="#f59e0b", linestyle=":", linewidth=0.9)
-        ax.scatter(xs, ys, color="#dc2626", s=34, alpha=0.85, zorder=5, label=f"N={st.n_points} 实测点")
+        ax.scatter(xs, ys, color="#dc2626", s=34, alpha=0.85, zorder=5, label=f"N={st.n_points} 参考点")
         ax.set_xlim(lo, hi)
         ax.set_ylim(lo, hi)
         unit = pts[0].metric
-        ax.set_xlabel(f"文献实测值 ({unit})")
+        ax.set_xlabel(f"参考值 ({unit})")
         ax.set_ylabel(f"OpenPHE 预测值 ({unit})")
         ax.set_title(
             f"{st.display_name} [{st.category_cn}] — MAPE={st.mape_pct:.2f}% | Bias={st.bias_pct:+.2f}% | ±30%命中={st.within_30_pct:.1f}%",
@@ -278,9 +281,7 @@ class LiteratureDialog(QDialog):
             if not ds:
                 QMessageBox.warning(self, "无有效数据", "未识别到符合格式的 single_phase/evaporation/condensation 实测行。")
                 return
-            self._custom_datasets = ds
-            self.lbl_val_source.setText(f"数据源: 自定义 CSV ({fp})")
-            self._run_validation()
+            self._load_validation(ds, f"数据源: 用户 CSV（未核实） {fp}")
         except Exception as exc:
             QMessageBox.warning(self, "导入失败", str(exc))
 

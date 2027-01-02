@@ -1,5 +1,72 @@
 # OpenPHE 变更记录
 
+## v0.2.0-rc1（R1234ze(E) 蒸发核查、数据分级、分侧标定与 Web 3D 重构预发布）
+
+- **蒸发关联式文献核查与显式配置（P0-A / P0-B）**：
+  - 核对 Longo 2016 Purdue IRACC (Paper 2166) 公开原文，明确投影面积基准 `S = N·L·W` 与 `d_h = 2b`；将含油修正明确标注为未标定工程趋势启发项；详见 [蒸发关联式核查报告](docs/evaporation-literature-audit-zh.md)。
+  - 在 `SolverSettings` 中正式接入 `evap_dryout_blend`、`evap_dryout_onset`、`longo_evap_area_basis`、`longo_h0_mode`（默认兼容旧值），打通 JSON / Qt / Web / API / Excel / CSV 全链路并移除脚本 monkey-patch。
+- **R1234ze(E) `570×495 mm` 蒸发器选型研究与实机 NIST REFPROP 10.0 对标（P0-C）**：
+  - 新增 `tools/study_r1234ze_evaporator.py`、`tools/check_refprop_ze.py`（拒绝静默回退 CoolProp）及完整对比报告 [docs/ze-evaporation-p0-report-zh.md](docs/ze-evaporation-p0-report-zh.md)。
+  - 完成 Windows 11 + 实机 NIST REFPROP 10.0 对标归档（10/10 零回退，全机 `max |dQ%| = 0.0177%`、`max |dΔPc%| = 0.0569%`，选型片数 `ΔN = 0`）。
+- **验证数据 A/B/C/D 证据分级与标定/验证严格隔离**：
+  - `validation.py`、`audit_benchmarks.py` 与 `/api/validation` 引入 `evidence_group`（`A_open_experimental` / `B_literature_digitized` / `C_vendor_datasheet` / `D_internal_regression`）、`usage_role` 与 `max_abs_err_pct`，禁止跨组/跨角色混算；明确标注 R1234ze(E) 沸腾 Group A/B 已验证样本数为 `0`；详见 [docs/benchmark-evidence-zh.md](docs/benchmark-evidence-zh.md)。
+- **冷热分侧标定与可辨识性护栏（P1）**：
+  - 支持冷热侧独立 HTC / ΔP 标定因子（`calib_ht_scale_hot/cold`、`calib_dp_scale_hot/cold`）与单值旧项向后兼容；新增流率比覆盖度与 Jacobian 条件数门控，防止弱可辨识工况过拟合。
+- **Web 单片 3D (`plate_3d`) 渲染重构与双端验收闭环**：
+  - 重写 `viewer3d.js` 单片 3D 渲染器为 Z-buffer 逐像素解析法向渲染，实现真实穿透角孔与内孔壁、Nyquist 抗锯齿波纹、正反面材质切换、热力云图 3D 浮雕照明及 8 角点视窗自适应；修复 `test_rc1`、`test_round4`、`test_round5` 在 Windows + REFPROP 10 环境下的 4 项验收问题。
+
+## 开发分支 · 两相压力与网格复核
+
+- 打靶法推进两相流时，按当前单元压力和沿程焓重新闪蒸。高压降项目复算可能改变换热量和选型结论。
+- 自动网格复核检查相区缺失和单元数。高相对压降且接近约束的候选需连续两次比较通过。采纳时固定已评估网格。
+- [复算数据与适用限制](docs/mesh-verification-zh.md)
+
+## 开发分支 · Longo 冷凝流型复核
+
+- 新增单程下行冷凝侧的整体流型对照，保留原正算。Web、Qt、Excel 和摘要 CSV 同步显示。
+- 增加独立 Webb 强制对流过热凝结函数与蒸发核沸腾粗糙度敏感性计算。详见 [对照说明](docs/longo-profile-zh.md)。
+
+## 开发分支 · 冷凝换热公式对照
+
+- Web 与 Qt 新增 Han 和 Yan 冷凝对照选项，工程版 ID 和默认值保持兼容。
+- 冷凝对照模式单独统计，实际使用时阻断选型。详见 [角度、膜温差与计算边界](docs/condensation-comparison-zh.md)。
+
+## 开发分支 · 两相压降和近临界保护
+
+- 重算 LM 分相摩擦与均相摩擦，恢复 MSH、Friedel 端区公式，移除 Muley 摩擦多项式的人为下限。
+- 保留有效表面张力，记录缺失估值。对依赖估值及 Amalfi 低表面张力工况限制选型。旧标定请重新核对。
+- [复算条件和保留假设](docs/correlation-audit-II-zh.md)
+
+## 开发分支：关联式原式与面积/相态修订
+
+- Dović 原式重建；Longo 冷凝投影面积换算；Huang 去除非原式角度因子。
+- Shah 1979 板换适配保留旧 ID；Amalfi DP 只在沸腾使用，冷凝显式回退 MSH。
+- 独立原式回归、面积基准换算、验证统计与 Web/GUI 标签一致性。详见 [核验报告](docs/correlation-audit-zh.md)。
+
+
+## 未发布 · 单工况网格敏感性复核
+
+- 新增可选自动加密模式（默认关闭，保留既有固定网格结果），连续两次独立网格比较通过后才给出网格复核通过状态。达到 120 段、比较不足或物性/求解失败时明确提示。
+- 对 Q、两侧水力/有符号净压降、出口温度、最低壁温、相区及出口干度分别比较，Qt、Web、JSON、Excel 与摘要 CSV 同步记录；批量扫描、选型、标定保持各自固定/自适应策略。
+- 修正选型网格达到上限时未通过原阈值却显示已复核的问题。不修改物理关联式及正式版本号。
+
+## 未发布 · 工程项目参考统计
+
+- 纠正 Qt、Web 和计算书引用跨工质全库误差的问题。Web 增加 reference_rows，摘要 CSV 追加分侧统计。两相摩擦按蒸发和冷凝分开计算。
+- 标明样本干度覆盖及展开系数差异，拒收物性域外单相参考点。补充 Longo 文献依据、独立复算脚本和回归测试。没有改动默认求解系数。
+
+## 未发布 · 几何输入与沸腾参考值
+
+- Web 增加压紧板节距，与 Qt 同时显示净间隙来源。选型拒收低于模型间隙下限的节距。
+- Longo2015 增加参考值核验提示，沿用原有计算系数。增加 VDI N6 水侧算例、摘要导出和 Web 节距往返回归。
+
+## 未发布 · 验证数据完整性 A1–A3
+
+- 导入验证 CSV 采用整批校验，拒绝重复列、无效工况、非有限数及缺少必要物理量的行。缺测请留空，不能用零占位。Qt 在新数据验证成功后才替换旧结果。
+- 区分内置参考、用户导入、合成和未知来源。尚未独立核实的结果仅作对照。验证 CSV 追加三个来源及状态字段。
+- N=0 时，四项统计量均可为空。Python 与 JSON 分别返回 None 与 null，CSV、Excel 留空，界面不再把无数据当作 0% 误差。Web 切换后端后重新请求验证结果。
+- 保持物理关联式、板片几何、模板及实验库原始数据不变。新增 Python 和 Node 回归测试。
+
 ## v0.1.9（第七轮独立审计全量闭环版）
 
 - **板片库事务安全、严格校验与增量导入（`R7-01`、`R7-02`、`R7-04`、`R7-05`）**：

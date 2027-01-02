@@ -75,7 +75,7 @@ class _SweepWorker(QThread):
             self.progress.emit(idx, tot)
             try:
                 proj, v_actual = prepare_sweep_point(self._base, self._code, float(val), mesh_mode=self._mesh_mode)
-                r = solve_project(proj, self._eng, cancel_check=self.isInterruptionRequested)
+                r = solve_project(proj, self._eng, cancel_check=self.isInterruptionRequested, verify_mesh=False)
                 dp_ok = bool(r.dp_limits_ok)
                 usable = bool(r.converged and r.design_limits_ok and r.property_domain_valid and dp_ok)
                 rows.append((
@@ -371,7 +371,7 @@ class SweepPanel(QWidget):
         self._rows.clear()
         for val in xs:
             proj, v_actual = prepare_sweep_point(base, code, float(val), mesh_mode=mesh_mode)
-            r = solve_project(proj, eng)
+            r = solve_project(proj, eng, verify_mesh=False)
             dp_ok = bool(r.dp_limits_ok)
             usable = bool(r.converged and r.design_limits_ok and r.property_domain_valid and dp_ok)
             self._rows.append((

@@ -121,12 +121,19 @@ class PlateLibraryEntry:
                 "sp_corr_cold": getattr(solver, "sp_corr_cold", "Martin1996"),
                 "calib_ht_scale": float(getattr(solver, "calib_ht_scale", 1.0)),
                 "calib_dp_scale": float(getattr(solver, "calib_dp_scale", 1.0)),
+                "calib_ht_scale_hot": float(getattr(solver, "calib_ht_scale_hot", 1.0)),
+                "calib_ht_scale_cold": float(getattr(solver, "calib_ht_scale_cold", 1.0)),
+                "calib_dp_scale_hot": float(getattr(solver, "calib_dp_scale_hot", 1.0)),
+                "calib_dp_scale_cold": float(getattr(solver, "calib_dp_scale_cold", 1.0)),
                 "custom_C": float(getattr(solver, "custom_C", 0.30)),
                 "custom_m": float(getattr(solver, "custom_m", 0.68)),
                 "custom_n": float(getattr(solver, "custom_n", 0.333)),
                 "custom_K1": float(getattr(solver, "custom_K1", 1.20)),
                 "custom_n1": float(getattr(solver, "custom_n1", -0.25)),
             }
+        for _sk in ("calib_ht_scale_hot", "calib_ht_scale_cold", "calib_dp_scale_hot", "calib_dp_scale_cold"):
+            if hasattr(solver, _sk):
+                setattr(solver, _sk, 1.0)
         if self.calib_mode == "power_law":
             solver.sp_corr_hot = "CustomPowerLaw"
             solver.sp_corr_cold = "CustomPowerLaw"
@@ -166,6 +173,12 @@ class PlateLibraryEntry:
             "exchanger_type": self.exchanger_type,
             "plate": self.plate.to_dict(),
         }
+        # Preserve calibration bindings created before optional active volumes existed.
+        for key in ("channel_volume_ml", "channel_volume_cold_ml"):
+            if payload["plate"][key] == 0:
+                del payload["plate"][key]
+            else:
+                payload["plate"][key] = float(payload["plate"][key])
         raw = json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         return hashlib.sha256(raw).hexdigest()
 
@@ -526,6 +539,9 @@ class PlateLibrary:
             self._write_locked()
 
     def _write_locked(self) -> None:
+        for entry in self.entries:
+            if errors := entry.plate.volume_errors():
+                raise ValueError(errors[0])
         self.path.parent.mkdir(parents=True, exist_ok=True)
         payload = {
             "schema": "openphe.plate_library.v1",
@@ -779,7 +795,7 @@ class PlateLibrary:
                 "calibration_stale", "calib_mode", "calib_ht_scale", "calib_dp_scale",
                 "calib_base_corr_hot", "calib_base_corr_cold",
                 "custom_C", "custom_m", "custom_n", "custom_K1", "custom_n1", "calib_mape_pct", "calib_note",
-                "duty_tags", "notes",
+                "duty_tags", "notes", "channel_volume_ml", "channel_volume_cold_ml",
             ])
             for e in self.entries:
                 p = e.plate
@@ -794,7 +810,7 @@ class PlateLibrary:
                     int(e.calibration_stale), e.calib_mode, e.calib_ht_scale, e.calib_dp_scale,
                     e.calib_base_corr_hot, e.calib_base_corr_cold,
                     e.custom_C, e.custom_m, e.custom_n, e.custom_K1, e.custom_n1, e.calib_mape_pct, e.calib_note,
-                    e.duty_tags, e.notes,
+                    e.duty_tags, e.notes, p.channel_volume_ml, p.channel_volume_cold_ml,
                 ])
         return out
 
@@ -899,6 +915,8 @@ class PlateLibrary:
                 ("W_p", ("W_p", "板宽", "FlowWidthBetweengaskets"), len_k, "W_p"),
                 ("b_press", ("b_press", "波纹全深", "波高"), len_k, "b_press"),
                 ("pitch", ("pitch", "波纹节距", "节距"), len_k, "pitch"),
+                ("channel_volume_ml", ("channel_volume_ml",), 1.0, "channel_volume_ml"),
+                ("channel_volume_cold_ml", ("channel_volume_cold_ml",), 1.0, "channel_volume_cold_ml"),
                 ("comp_pitch_mm", ("comp_pitch_mm", "CompPlatePitch", "压紧板间距"), len_k, "comp_pitch_mm"),
                 ("beta", ("beta", "ChevronAngle", "波纹角"), 1.0, "beta"),
                 ("delta", ("delta", "PlateThickness", "板厚"), len_k, "delta"),
@@ -1048,6 +1066,8 @@ class PlateLibrary:
                                 b_press=b_press_raw,
                                 pitch=float(geom_updates.get("pitch", 7.0)),
                                 comp_pitch_mm=comp_p,
+                                channel_volume_ml=float(geom_updates.get("channel_volume_ml", 0.0)),
+                                channel_volume_cold_ml=float(geom_updates.get("channel_volume_cold_ml", 0.0)),
                                 beta=float(geom_updates.get("beta", 45.0)),
                                 angle_convention=str(geom_updates.get("angle_convention", "flow_axis")),
                                 delta=delta_v,

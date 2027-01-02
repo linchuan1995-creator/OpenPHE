@@ -360,6 +360,7 @@ class MainWindow(QMainWindow):
         self.struct_panel.apply_library_entry(entry, n_total=cand.n_total_opt, from_library=from_library)
         if getattr(cand, "actual_n_segments", 0) > 0:
             self.corr_panel.sp_nseg.setValue(int(cand.actual_n_segments))
+            self.corr_panel.chk_auto_mesh.setChecked(False)
         self._solve_seq += 1
         seq = self._solve_seq
         proj = copy.deepcopy(self.collect_project())
@@ -514,7 +515,7 @@ class MainWindow(QMainWindow):
             "【公开文献关联式与实验验证】\n"
             "• 单相传热与压降: Martin (1996) / VDI N6, Dović (2009), Wanniarachchi (1995), Muley & Manglik (1999), Kumar (1984), CW (1992)\n"
             "• 两相蒸发沸腾: Amalfi et al. (2016), Longo et al. (2015), Han, Lee & Kim (2003), Huang (2012)\n"
-            "• 两相冷凝: Longo et al. (2015), Han, Lee & Kim (2003), Shah (1979/2016), Yan, Lio & Lin (1999)\n"
+            "• 两相冷凝: Longo et al. (2015), Han, Lee & Kim (2003), Shah (1979 板换适配，非2016原式), Yan, Lio & Lin (1999)\n"
             "• 两相压降: Friedel (1979), MSH (1986), Amalfi (2016), Lockhart-Martinelli (C=8), Homogeneous\n"
             "• 内置公开文献 (h, ΔP) 实测基准库，支持在「文献与关联式库」与 Excel 计算书中实时审计 MAPE / Bias / 适用范围\n\n"
             "【工程适用边界】\n"

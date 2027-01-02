@@ -157,7 +157,7 @@ def run_part_load_matrix(
             proj.operating.cold.flow_value = proj.operating.cold.flow_value * frac
             proj.operating.cold.dP_distributor_kPa *= frac * frac
 
-        res = solve_project(proj, eng, cancel_check=cancel_check)
+        res = solve_project(proj, eng, cancel_check=cancel_check, verify_mesh=False)
         margins = [m for m in (res.freeze_margin_hot_K, res.freeze_margin_cold_K) if m is not None]
         min_frz = min(margins) if margins else None
         dp_ok = bool(res.dp_limits_ok)

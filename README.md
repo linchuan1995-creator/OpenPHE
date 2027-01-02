@@ -2,6 +2,8 @@
 
 **OpenPHE** 是一款完全净室独立开发的开源桌面级板式换热器（BPHE 钎焊式 / GPHE 垫片式）热力-水力设计与校核软件，基于 **PySide6** 构建，原生整合 **NIST REFPROP 10** 与 **CoolProp** 双物性引擎。
 
+[板片图纸输入与关联式几何基准](docs/channel-geometry-zh.md)
+
 ## 核心特性
 
 1. **双物性引擎协同（NIST REFPROP 10 + CoolProp 8.1）**
@@ -22,12 +24,20 @@
    - **试验台批量标定**：支持多单位 CSV / Excel 导入、双倍率与自定义幂律 $(C, m, K_1, n_1)$ 拟合、45° Parity 图及单板型专属标定固化。
    - **工程交付输出**：支持 2D/3D 板片与整机预览、参数敏感性扫描、四工况部分负荷矩阵与带完整审计信息的 Excel 工程计算书导出。
 
+## 两相工况与网格复核
+
+高压降工况的逐段压力处理已修订。旧项目复算时，请检查热负荷、两侧压降及相区分辨率。选型采纳后固定候选的实际网格。详见 [两相压力修正及网格复核](docs/mesh-verification-zh.md)。
+
 ## 采用的公开工程文献关联式
 
+混装板片在 Re=2000 附近出现等压降迭代失败时，可在对应侧单相关联式中选择 [Martin 连续过渡](docs/martin-transition-zh.md) 复算。原式仍为默认，连续版的过渡区间未经实验标定。
+
+原式复现与实验预测精度是不同层次；详见 [关联式核验与限制](docs/correlation-audit-zh.md) 和 [两相压降复核与近临界选型保护](docs/correlation-audit-II-zh.md)。[Han 与 Yan 冷凝公式对照](docs/condensation-comparison-zh.md) 仅供诊断。旧工程中的关联式 ID 保持兼容，重新计算的结果可能变化。
+
 - **单相传热与压降**：Martin (1996) / VDI Heat Atlas N6、Dović, Palm & Švaić (2009)、Wanniarachchi et al. (1995)、Muley & Manglik (1999)、Kumar (1984)、Chisholm & Wanniarachchi (1992)、自定义幂律（可选壁面黏度修正）。
-- **蒸发沸腾**：Amalfi, Vakili-Farahani & Thome (2016)、Longo, Mancin & Righetti (2015)、Han, Lee & Kim (2003)。
-- **冷凝相变**：Longo, Righetti & Zilio (2015)、Shah (1979 / 2016)、Yan, Lio & Lin (1999)、Han, Lee & Kim (2003)。
-- **两相压降**：Friedel (1979)、Müller-Steinhagen & Heck (1986)、Amalfi et al. (2016)、Lockhart–Martinelli (Chisholm $C=8$)、均相模型。
+- **蒸发沸腾**：Amalfi, Vakili-Farahani & Thome (2016)、Longo, Mancin & Righetti (2015)、Han, Lee & Kim (2003)、Huang, Sheer & Bailey-McEwan (2012)。
+- **冷凝相变**：Longo, Righetti & Zilio (2015)、Shah (1979 圆管模型的板换适配，非2016原式)、Yan, Lio & Lin (1999)、Han, Lee & Kim (2003)。
+- **两相压降**：Friedel (1979)、Müller-Steinhagen & Heck (1986)、Amalfi et al. (2016，仅沸腾；冷凝回退 MSH 并提示)、Lockhart–Martinelli (Chisholm $C=8$)、均相模型。
 
 ## 快速开始
 
@@ -58,7 +68,7 @@ uv run python -m openphe.main
 .venv\Scripts\python.exe -m openphe.main
 ```
 
-### 运行全量自动化测试（27 项单元测试、公开实验基准与回归验证）
+### 运行全量自动化测试（单元测试、基准对照与回归验证）
 
 支持 **NIST REFPROP + CoolProp** 与 **纯 CoolProp-only（无 REFPROP 环境）** 双模式全量通过：
 
@@ -71,9 +81,41 @@ $env:OPENPHE_DISABLE_REFPROP="1"; $env:QT_QPA_PLATFORM="offscreen"
 .venv\Scripts\python.exe -m unittest discover -s tests -v
 ```
 
-### 公开实验 `(h, ΔP)` 验证数据集与 CI/CD 构建
+### 板片几何与 Longo2015 参考值
 
-- 内置 `data/experimental_benchmarks.json`（涵盖 Muley & Manglik 1999、Focke 1985 / Dović 2009、Longo 2007–2015、Han-Lee-Kim 2003、Yan & Lin 1999 等公开文献实测基准点），软件内「文献与关联式库 → 公开实验数据验证 (MAPE / Bias)」、计算结果页及 Excel 计算书第 3 工作表均自动展示各关联式的 `N / MAPE / Bias / ±30% 命中率 / 适用范围`。
+- [Han、Huang、Yan 两相换热系数对照](docs/film-comparison-zh.md) 将相同两相段上的公式复算和工程修正分列，附整机复算命令。
+
+- [R1234ze(E) 蒸发敏感性与整机复算](docs/longo-ze-zh.md) 对比核沸腾参考值、面积基准与高干度过渡。
+- [Longo 冷凝流型对照、过热入口与蒸发参数敏感性](docs/longo-profile-zh.md) 记录整体判据和局部正算的差异。
+
+- `b_press` 为板片中面峰谷高，不含板厚，半振幅为其一半。图纸若标外包高度，请先核对测量基准。波纹节距 `pitch` 沿板面测量，压紧板节距 `comp_pitch_mm` 沿叠片方向测量。
+- 指定单流道有效区净容积时按容积除以有效投影面积反算净间隙。同侧容积和压紧板节距均为零时，净间隙按峰谷高乘 kb 估算。输入有效压紧节距时，净间隙取节距减板厚，不再乘 kb。冷侧另设峰谷高或 kb 且未指定冷侧容积时，该侧采用乘积法。Web 表单和工程选型要求非零节距至少比板厚大 0.2 mm，以免低于模型可表示的间隙下限。
+- Longo2015 沸腾分项保留已有数值。使用旧版参考值、来源待核验的输入或 Cooper 回退时，检查结果告警和计算书。详见 [VDI 算例与来源核对](docs/VDI-review-zh.md)。
+- Web 回归可执行 `node tests/test_pitch_form.mjs` 和 `node tests/test_validation_view.mjs`。
+
+### 参考数据对照与 CSV 导入
+
+项目结果按侧别、工质、相态及传热或摩擦指标分别对照。R1234ze(E) 暂无内置参考点，显示 N=0。全库 MAPE 仍在参考页和 Excel 第三张表中提供。详见[参考数据范围和 R1234ze(E) 敏感性复算](docs/project-references-zh.md)。
+
+在桌面端选择「文献与关联式库 → 参考数据对照」。内置参考库尚未完成逐点核实。误差只说明与所选数据的差异，不代表特定产品预测精度。导入的 CSV 始终按用户数据处理。无样本时 API 返回 null，CSV 和 Excel 留空，界面标示未验证；真实零误差仍显示 0%。
+
+CSV 使用 UTF-8（可带 BOM）或 GBK。每行给出工况类型、工质、波纹角、波高及节距。下表的温度为 °C、压力为绝对 kPa、长度为 mm。列名忽略大小写和首尾空格，不自动换算单位。id 可省略，提供时须唯一。kb 缺省沿用验证库约定 1.0，仅当波高可代表净间隙时适用。
+
+|regime|工况列|至少一个正观测值|
+|---|---|---|
+|single_phase|T_C、P_kPa、Re|Nu_exp、f_darcy_exp|
+|evaporation 或 condensation|T_sat_C、G（kg/m²/s）、x；验证 h 时须提供 q_kW_m2，验证压降时须提供 L_eff_mm|h_exp（W/m²/K）、dP_fric_kPa_exp（纯摩擦压降）|
+
+最小混合文件示例，仅供测试，不得合入实验库。
+
+~~~csv
+id,regime,fluid,beta,b_press,pitch,T_C,P_kPa,Re,Nu_exp,f_darcy_exp,T_sat_C,G,x,q_kW_m2,h_exp,L_eff_mm,dP_fric_kPa_exp
+A,single_phase,Water,45,2,8,40,300,2000,50,0.3,,,,,,,
+B,evaporation,R134a,65,2,8,,,,,,10,22,0.52,10,3050,278,1.55
+~~~
+
+缺测留空。遇到重名列、数量错误、非法数值、未知工况或无观测行时整批拒收；物性计算失败仍保留上一组结果。CSV 导出在原有字段之后增加来源类型、核实状态和精度声明资格。目前尚无已核准的精度声明。混合来源的 Python 数据集按来源拆分统计，因此同一模型可能出现多行。
+
 - GitHub Actions（`.github/workflows/ci.yml`）在每次提交自动执行 **Ubuntu + Windows 纯 CoolProp-only 全量测试** 并自动打包上传 `OpenPHE-win64.zip` 独立可执行构建包。
 
 ### 打包 Windows 独立可执行程序

@@ -11,6 +11,7 @@ Supports all operating regimes cleanly:
 
 from __future__ import annotations
 
+import copy
 import math
 from pathlib import Path
 from dataclasses import dataclass, field
@@ -19,11 +20,21 @@ from typing import Callable, Optional
 import numpy as np
 from scipy.optimize import brentq
 
-from ..correlations.single_phase import eval_single_phase
+from ..correlations.film_comparison import BOILING, CONDENSING, FilmComparison, compare_films
+from ..correlations.geometry import area_ratio, diameter_mm, flow_angle
+from ..correlations.amalfi import extrapolation_notes
+from ..correlations.longo import LongoComparison, compare_condensation
+from ..correlations.single_phase import MARTIN_SMOOTH, eval_single_phase
 from ..correlations.two_phase import (
+    CONDENSATION_CORES,
+    BoilingComparison,
+    compare_r1234ze_boiling,
     eval_condensation,
     eval_evaporation,
-    eval_two_phase_dp_multiplier,
+    longo_reference_note,
+    eval_two_phase_dp_gradient,
+    surface_tension_issue,
+    two_phase_dp_for_regime,
     oil_correction_factors,
 )
 from ..models.assembly import BRAZE_MAX_TEMP_C, GASKET_MAX_TEMP_C
@@ -40,6 +51,7 @@ from .diagnostics import (
     compute_mechanical_hydraulics,
     compute_resistance_breakdown,
 )
+from .mesh import MeshVerification, compare_grids, next_grid
 from .multipass import (
     analyze_bassiouny_martin_maldistribution,
     build_multipass_topology,
@@ -206,6 +218,10 @@ class SimulationResult:
     multipass_network_converged: bool = True
     multipass_inversion_ok: bool = True
     multipass_note: str = ""
+    correlation_domain_note: str = ""
+    film_comparison: dict[str, FilmComparison] = field(default_factory=dict)
+    longo_boiling: dict[str, BoilingComparison] = field(default_factory=dict)
+    longo_comparison: dict[str, LongoComparison] = field(default_factory=dict)
     design_limits_ok: bool = False
     dp_limits_ok: bool = True
     property_domain_valid: bool = True  # False if final states used extrapolated/out-of-domain properties or invalid pressure
@@ -249,6 +265,7 @@ class SimulationResult:
     x_cold_channel_out: float = -1.0
     phase_hot_channel_out: str = ""
     phase_cold_channel_out: str = ""
+    mesh_verification: MeshVerification = field(default_factory=MeshVerification)
 
     @property
     def Q_total_kW(self) -> float:
@@ -364,7 +381,6 @@ def _local_htc_and_dp(
     plate = project.plate
     settings = project.solver
     cg = plate.side_geometry(side)
-    De_m = cg.De_mm * 1e-3
 
     # Determine whether this segment is in two-phase boiling/condensation
     force_sp = (project.operating.duty_mode == "liquid_liquid") or (spec.phase_mode == "single_phase")
@@ -394,11 +410,16 @@ def _local_htc_and_dp(
             else:
                 dT_film = abs(state.T_C - T_wall_est) if T_wall_est is not None else 5.0
                 h_val = eval_condensation(settings.cond_corr, plate, sat, G, state.quality, settings, side=side, dT_film_K=dT_film)
-            phi_lo2, f_lo = eval_two_phase_dp_multiplier(settings.tp_dp_corr, plate, sat, G, state.quality, settings, side=side)
+            dp_corr = two_phase_dp_for_regime(settings.tp_dp_corr, is_evap)
+            De_m = diameter_mm(dp_corr, cg) * .001
+            gradient = eval_two_phase_dp_gradient(dp_corr, plate, sat, G, state.quality, settings, side=side)
             # Apply compressor oil correction (exact 1.0, 1.0 for oil-free compressors!)
             oil_h, oil_dp = oil_correction_factors(spec.oil_free, spec.oil_conc_pct, is_evap=is_evap, x=state.quality)
-            h_val *= oil_h
-            dP_fric = oil_dp * phi_lo2 * f_lo * (dz_m / max(De_m, 1e-5)) * (G * G) / (2.0 * max(sat.rho_l, 1.0))
+            # Diagnostic HTC is unscaled. The independent hydraulic model
+            # retains its own oil and pressure calibration settings.
+            if is_evap or (settings.cond_corr or "").strip() not in CONDENSATION_CORES:
+                h_val *= oil_h
+            dP_fric = oil_dp * gradient * dz_m
             Re_eq = G * ((1.0 - state.quality) + state.quality * math.sqrt(sat.rho_l / max(sat.rho_g, 0.1))) * De_m / max(sat.mu_l, 1e-7)
             return h_val, dP_fric, Re_eq
 
@@ -414,6 +435,7 @@ def _local_htc_and_dp(
 
     corr = settings.sp_corr_hot if side == "hot" else settings.sp_corr_cold
     sp = eval_single_phase(corr, plate, state, G, settings, mu_wall=mu_wall, side=side)
+    De_m = diameter_mm(corr, cg) * .001
     dP_fric = sp.f_darcy * (dz_m / max(De_m, 1e-5)) * (G * G) / (2.0 * max(state.rho, 0.05))
     return sp.h, dP_fric, sp.Re
 
@@ -475,8 +497,71 @@ def solve_project(
     project: PHEProject,
     engine: Optional[PropertyEngine] = None,
     cancel_check: Optional[Callable[[], bool]] = None,
+    *, verify_mesh: bool | None = None,
 ) -> SimulationResult:
-    """Solve the complete 1D segmented thermal-hydraulic problem for ``project``."""
+    """Solve a fixed mesh or opt into bounded grid sensitivity verification.
+
+    Batch/sizing/calibration callers may explicitly request a fixed mesh. Each
+    refinement uses identical inputs and the same property engine; the caller's
+    project and iterative convergence/engineering validity flags are preserved.
+    """
+    if errors := project.plate.volume_errors():
+        raise ValueError(errors[0])
+    enabled = project.solver.auto_mesh_refine if verify_mesh is None else verify_mesh
+    eng = engine or PropertyEngine(mode=project.solver.property_backend,
+                                   refprop_path=project.solver.refprop_path)
+    result = _solve_project_fixed(project, eng, cancel_check)
+    requested = int(project.solver.n_segments)
+    n = len(result.segments)
+    diagnostic = MeshVerification(requested_n=requested, actual_n=n, grids=[n])
+    result.mesh_verification = diagnostic
+    if not enabled:
+        return result
+    stable_count = 0
+    while 10 <= n < 120:
+        if cancel_check is not None and cancel_check():
+            raise InterruptedError("计算已取消")
+        finer = copy.deepcopy(project)
+        finer.solver.n_segments = next_grid(n)
+        finer.solver.auto_mesh_refine = False
+        ref = _solve_project_fixed(finer, eng, cancel_check)
+        step = compare_grids(result, ref)
+        diagnostic.steps.append(step)
+        diagnostic.grids.append(len(ref.segments))
+        stable_count = stable_count + 1 if step.stable else 0
+        result = ref
+        if len(ref.segments) <= n:
+            break
+        n = len(ref.segments)
+        if stable_count >= 2:
+            break
+    diagnostic.actual_n = len(result.segments)
+    if len(result.segments) < 10 or not (result.converged and result.property_domain_valid and result.pressure_converged and result.multipass_converged):
+        diagnostic.status = "invalid"
+        diagnostic.message = "网格复核未通过：最终网格求解或物性域无效，不能据此判断网格稳定性。"
+    elif stable_count >= 2:
+        diagnostic.status = "stable"
+        diagnostic.message = "网格加密复核：连续两次加密满足敏感性阈值（不代表实验精度）。"
+    elif len(diagnostic.steps) < 2:
+        diagnostic.status = "insufficient"
+        diagnostic.message = "网格复核不足：分段上限内无法完成两次加密比较；请用较低起始 N 复核。"
+    else:
+        diagnostic.status = "limit"
+        diagnostic.message = "网格敏感告警：达到分段上限，未获得连续两次满足阈值的比较；结果需人工复核。"
+    if diagnostic.steps and diagnostic.steps[-1].phase_note:
+        diagnostic.message += " " + diagnostic.steps[-1].phase_note
+    if diagnostic.status != "stable":
+        result.warnings.append(diagnostic.message)
+    result.mesh_verification = diagnostic
+    return result
+
+
+def _solve_project_fixed(
+    project: PHEProject,
+    engine: Optional[PropertyEngine] = None,
+    cancel_check: Optional[Callable[[], bool]] = None,
+) -> SimulationResult:
+    """Solve the complete 1D segmented thermal-hydraulic problem at one fixed grid."""
     settings = project.solver
     eng = engine or PropertyEngine(mode=settings.property_backend, refprop_path=settings.refprop_path)
     plate = project.plate
@@ -494,6 +579,8 @@ def solve_project(
             raise InterruptedError("计算已取消")
 
     warnings: list[str] = list(plate.validate())
+    if MARTIN_SMOOTH in (settings.sp_corr_hot, settings.sp_corr_cold):
+        warnings.append("已选 Martin1996Smooth：局部 Re 1800–2200 平滑过渡为工程修正，未经独立实验标定")
     if eng.refprop_error and settings.property_backend != "coolprop":
         warnings.append(f"REFPROP 加载回退 CoolProp: {eng.refprop_error}")
 
@@ -633,6 +720,13 @@ def solve_project(
             Gh_i = G_h_seg[i]
             Gc_i = G_c_seg[i]
 
+            # A cell uses one midpoint pressure. Carry enthalpy across the
+            # pressure step, not the previous cell’s saturation temperature.
+            if not force_zero_flux:
+                if st_h_cur.phase == "two_phase" and st_h_cur.P_kPa != Ph_i:
+                    st_h_cur = eng.state_HP(op.hot.fluid_id, H_h, Ph_i, st_h_cur.T_C)
+                if st_c_cur.phase == "two_phase" and st_c_cur.P_kPa != Pc_i:
+                    st_c_cur = eng.state_HP(op.cold.fluid_id, H_c, Pc_i, st_c_cur.T_C)
             dT_start = st_h_cur.T_C - st_c_cur.T_C
             if force_zero_flux or dT_start <= 1e-6:
                 q_seg = 0.0
@@ -969,7 +1063,14 @@ def solve_project(
                 Th[k], Tc[k] = best_sh[k].T_C, best_sc[k].T_C
             return best_sh, best_sc, best_dt
 
-        sh_faces, sc_faces, _ = _eval_faces(Hh, Hc)
+        # Repeated cold starts can alternate between phase-front locations.
+        # Rebuild both enthalpy profiles under the current pressure and
+        # recheck pinch, cell, energy and profile residuals as usual.
+        if outer >= 3 and bvp_seed is not None:
+            q_arr = bvp_seed.copy()
+            sh_faces, sc_faces, _ = _enforce_post_relax_2nd_law()
+        else:
+            sh_faces, sc_faces, _ = _eval_faces(Hh, Hc)
         for k in range(n_nodes):
             Th[k], Tc[k] = sh_faces[k].T_C, sc_faces[k].T_C
         sh_slopes, sc_slopes = _compute_slopes(sh_faces, sc_faces)
@@ -1323,6 +1424,7 @@ def solve_project(
     dp_c_in_port_kPa = 0.0
     loc_hot = _normalize_inlet_location(getattr(op.hot, "inlet_state_location", "nozzle"))
     loc_cold = _normalize_inlet_location(getattr(op.cold, "inlet_state_location", "nozzle"))
+    bvp_seed: list[float] | None = None
     for outer in range(24):
         _check_cancel()
         p_c_out_est = P_c_prof[0] if is_counter else P_c_prof[-1]
@@ -1364,6 +1466,8 @@ def solve_project(
                 total_evals += 1
         else:
             converged = True
+            if outer and solver_method != "bvp":
+                bvp_seed = None
             solver_method = "shooting"
             cell_res_pct = 0.0
 
@@ -1488,6 +1592,7 @@ def solve_project(
                 converged = bvp_ok
                 best_Q = sum(s.Q_seg_W for s in segs)
                 total_evals += bvp_n_it
+                bvp_seed = [s.Q_seg_W for s in segs] if bvp_ok else None
                 # Remove transient shooting pinch warning if BVP converged cleanly
                 if bvp_ok:
                     warnings = [w for w in warnings if "逼近热力学夹点极限" not in w and "逆流迭代求解未完全收敛" not in w]
@@ -1859,10 +1964,97 @@ def solve_project(
             sat_s = sat_cache.get((op.cold.fluid_id, round(s.P_cold_kPa, 1)))
             cold_tp_samples.append((s.x_cold, s.q_flux_kW_m2 * 1000.0, s.Re_cold, sat_s))
 
+    # Check only final two-phase cells, not discarded BVP trials.
+    film_comparison = {}
+    longo_boiling = {}
+    domain_notes = []
+    for side, label, spec, samples in (
+        ("hot", "热侧", op.hot, hot_tp_samples), ("cold", "冷侧", op.cold, cold_tp_samples)
+    ):
+        if not samples or spec.phase_mode == "single_phase" or op.duty_mode == "liquid_liquid":
+            continue
+        evap = spec.phase_mode == "evap" or (spec.phase_mode != "cond" and side == "cold")
+        dp_corr = two_phase_dp_for_regime(settings.tp_dp_corr, evap)
+        htc = (settings.evap_corr or "Amalfi2016").strip() if evap else (settings.cond_corr or "").strip()
+        check_boiling = (htc == "Longo2015" and spec.fluid_id.strip().lower() in ("r1234zee", "r1234ze(e)"))
+        check_amalfi = htc == "Amalfi2016" or dp_corr == "Amalfi2016DP"
+        compare = htc in (BOILING if evap else CONDENSING)
+        if compare or (evap and (check_amalfi or check_boiling)):
+            cg = plate.side_geometry(side)
+            beta = flow_angle(plate, cg)
+            fluxes = G_h_seg if side == "hot" else G_c_seg
+            local = [(g, seg) for g, seg in zip(fluxes, segs, strict=True)
+                     if getattr(seg, "phase_" + side) == "two_phase"]
+            cells = [(g, x, q, sat) for (g, _), (x, q, _, sat) in zip(local, samples, strict=True)]
+            if compare:
+                replay = ((g, x, abs(q), sat,
+                           abs(getattr(seg, f"T_{side}_C") - getattr(seg, f"T_wall_{side}_C")))
+                          for (g, x, q, sat), (_, seg) in zip(cells, local, strict=True))
+                try:
+                    film_comparison[side] = compare_films(htc, plate, settings, side, replay)
+                except (ValueError, ArithmeticError) as exc:
+                    film_comparison[side] = FilmComparison(htc, f"公式对照不可用（{exc}）")
+                if htc.startswith("HanLeeKim") and not 45 <= beta <= 70:
+                    mode = "蒸发" if evap else "冷凝"
+                    warnings.append(f"{label}{mode} Han-Lee-Kim 主流轴角 {beta:.1f}° 超出程序对照范围 "
+                                    "45°~70°，工程版使用角度限幅或软板外推")
+                if htc == "HanLeeKim2003":
+                    notes = ["Han 蒸发对照采用二次文献转录，角度基准待原文核实"]
+                    if spec.fluid_id.upper() not in ("R410A", "R22"):
+                        notes.append(f"{spec.fluid_id} 超出 R410A/R22 实验工质")
+                    for key, values, lo, hi in (
+                        ("G [kg/(m²·s)]", (g for g, *_ in cells), 13, 34),
+                        ("x", (x for _, x, _, _ in cells), .15, .9),
+                        ("q [kW/m²]", (abs(q)/1000 for _, _, q, _ in cells), 2.5, 8.5),
+                    ):
+                        count = sum(not lo <= v <= hi for v in values)
+                        if count:
+                            notes.append(f"{key} 有 {count} 段超出 {lo}~{hi}")
+                    warnings.append(label + " " + "；".join(notes))
+                elif htc == "YanLioLin1999" and (spec.fluid_id.upper() != "R134A" or abs(beta - 60) > 1e-6):
+                    warnings.append(f"{label} Yan 冷凝参考板型为 R134a、60°，当前为 {spec.fluid_id}、{beta:g}°")
+            if evap and check_amalfi:
+                notes = extrapolation_notes(cells, diameter_mm("Amalfi2016", cg) * 1e-3, beta,
+                                            heat=htc == "Amalfi2016", friction=dp_corr == "Amalfi2016DP")
+                warnings.extend(label + " " + note for note in notes)
+            if check_boiling:
+                try:
+                    longo_boiling[side] = compare_r1234ze_boiling(plate, settings, side, cells)
+                except (ImportError, RuntimeError, ValueError, ArithmeticError) as exc:
+                    longo_boiling[side] = BoilingComparison(f"蒸发敏感性对照不可用（{exc}）")
+        if not evap and htc in CONDENSATION_CORES:
+            cg = plate.side_geometry(side)
+            beta = flow_angle(plate, cg)
+            note = f"{label} {htc} 冷凝公式对照，仅供诊断，不用于选型。两相冷凝换热未施加标定、含油修正或端点平滑，压降独立计算"
+            if plate.thermal_mixing:
+                note += "。混装板采用等效角"
+            if htc == "HanLeeKimCond2003Core" and not 45 <= beta <= 70:
+                note += f"。主流轴角 {beta:g}° 超出 45°~70°"
+            if htc == "YanLioLin1999Core":
+                note += f"。参考板型为 R134a、60°，当前为 {spec.fluid_id}、{beta:g}°"
+            domain_notes.append(note)
+        elif not evap and htc in ("HanLeeKimCond2003", "YanLioLin1999"):
+            cg = plate.side_geometry(side)
+            beta = flow_angle(plate, cg)
+            detail = (f"旧版幂律角为 {90 - max(45., min(70., beta)):g}°，式 21–22 对照角为 {beta:g}°"
+                      if htc == "HanLeeKimCond2003" else "含额外角度因子")
+            warnings.append(f"{label} {htc} 为工程版，{detail}，含单相和膜状冷凝下限，建议用公式对照复核")
+        issues = {surface_tension_issue(sat, htc, dp_corr) if sat else "两相段饱和物性不可用"
+                  for _, _, _, sat in samples}
+        domain_notes.extend(label + " " + note for note in sorted(issues) if note)
+    warnings.extend(domain_notes)
     is_evap_h = (op.hot.phase_mode == "evap")
     is_evap_c = (op.cold.phase_mode != "cond")
-    regime_h = analyze_two_phase_regime(is_evap_h, plate.hot_channel.De_mm * 1e-3, G_h, hot_tp_samples)
-    regime_c = analyze_two_phase_regime(is_evap_c, plate.cold_channel.De_mm * 1e-3, G_c, cold_tp_samples)
+    regime_h = analyze_two_phase_regime(
+        is_evap_h, plate.hot_channel.De_mm * 1e-3, G_h, hot_tp_samples,
+        dryout_blend=bool(settings.evap_dryout_blend),
+        dryout_onset=float(settings.evap_dryout_onset),
+    )
+    regime_c = analyze_two_phase_regime(
+        is_evap_c, plate.cold_channel.De_mm * 1e-3, G_c, cold_tp_samples,
+        dryout_blend=bool(settings.evap_dryout_blend),
+        dryout_onset=float(settings.evap_dryout_onset),
+    )
 
     def _summarize_zones(is_hot: bool) -> ZoneSummary:
         zs = ZoneSummary()
@@ -1974,25 +2166,34 @@ def solve_project(
         warnings.append(f"冷侧{regime_c.dryout_note}")
     zh_sum = _summarize_zones(True)
     zc_sum = _summarize_zones(False)
+    if op.duty_mode != "liquid_liquid":
+        for label, spec, zones, default_evap in (
+            ("热侧", op.hot, zh_sum, False), ("冷侧", op.cold, zc_sum, True)
+        ):
+            evaporating = spec.phase_mode == "evap" or (spec.phase_mode not in ("cond", "single_phase") and default_evap)
+            if not (evaporating and zones.two_phase_area_pct > 0):
+                continue
+            if (settings.evap_corr or "").strip() == "Longo2015":
+                note = longo_reference_note(spec.fluid_id, h0_mode=settings.longo_h0_mode)
+                if note:
+                    warnings.append(label + note)
+                if settings.longo_evap_area_basis == "projected":
+                    warnings.append(
+                        f"{label} Longo2015 已启用投影面积口径（q_proj=q_plate·r、h_plate=h_proj/r，r={area_ratio(plate):.4f}，保持 Q 与 hA 守恒；属模型面积口径对照假设）"
+                    )
+            if not settings.evap_dryout_blend:
+                warnings.append(
+                    f"{label}蒸发已关闭高干度向汽相对流线性过渡（仍保留干度限幅与 x→1 端点线性过渡，属数值假设而非原文献纯公式）"
+                )
+            elif abs(float(settings.evap_dryout_onset) - 0.88) > 1e-6:
+                warnings.append(
+                    f"{label}蒸发高干度数值过渡起始干度设为 x={float(settings.evap_dryout_onset):.2f}（非默认 0.88，属数值敏感性假设，未经板型干涸实测标定）"
+                )
     is_tp_case = (zh_sum.two_phase_area_pct > 0.0) or (zc_sum.two_phase_area_pct > 0.0)
     if op.duty_mode == "evaporator" and zc_sum.two_phase_area_pct <= 0.0:
         warnings.append("当前工况类型为「蒸发器」，但冷侧未进入两相沸腾区，请核对冷侧工质、蒸发压力或进口状态")
     if op.duty_mode == "condenser" and zh_sum.two_phase_area_pct <= 0.0:
         warnings.append("当前工况类型为「冷凝器」，但热侧未进入两相冷凝区，请核对热侧工质、冷凝压力或进口温度")
-    # Warn when Han-Lee-Kim (2003) two-phase correlation is extrapolated below its experimental beta range [45°, 70°]
-    beta_h_eff = plate.effective_mixed_beta if plate.thermal_mixing else plate.hot_channel.beta
-    beta_c_eff = plate.effective_mixed_beta if plate.thermal_mixing else plate.cold_channel.beta
-    if settings.evap_corr == "HanLeeKim2003" and zc_sum.two_phase_area_pct > 0.0 and beta_c_eff < 45.0:
-        warnings.append(
-            f"提示：冷侧蒸发 Han-Lee-Kim (2003) 原实验波纹角范围为 β=45°~70°（主流轴基准），当前冷侧 β={beta_c_eff:.1f}° 处于软板外推区间，"
-            f"建议改用 Amalfi2016 或结合实测标定"
-        )
-    if settings.cond_corr == "HanLeeKimCond2003" and zh_sum.two_phase_area_pct > 0.0 and beta_h_eff < 45.0:
-        warnings.append(
-            f"提示：热侧冷凝 Han-Lee-Kim (2003) 原实验波纹角范围为 β=45°~70°（主流轴基准），当前热侧 β={beta_h_eff:.1f}° 处于软板外推区间，"
-            f"建议改用 LongoCond2015 或结合实测标定"
-        )
-
     # Final property-domain & achievable outlet pressure audit + true nozzle-outlet HP flash (P1-3)
     bad_cells = [i + 1 for i, cell in enumerate(segs) if not cell.valid_domain]
     prop_domain_ok = not bad_cells and profile_valid
@@ -2030,6 +2231,30 @@ def solve_project(
             st_c_ch_out = eng.state_HP(op.cold.fluid_id, st_c_out.h, p_c_ch_exit_face)
         except Exception:
             pass
+
+    # One-way diagnostic on the final profile. No trial states or nozzle qualities.
+    longo_comparison = {}
+    if (settings.cond_corr or "LongoCond2015").strip() == "LongoCond2015" and op.duty_mode != "liquid_liquid":
+        for side, spec, inlet, outlet, signs, fluxes, tp in (
+            ("hot", op.hot, st_h_in, st_h_ch_out, hot_pass_signs, G_h_seg, hot_tp_samples),
+            ("cold", op.cold, st_c_in, st_c_ch_out, cold_pass_signs, G_c_seg, cold_tp_samples),
+        ):
+            cond = spec.phase_mode == "cond" or (side == "hot" and spec.phase_mode not in ("evap", "single_phase"))
+            if not cond or not tp:
+                continue
+            if len(signs) != 1 or asm.orientation != "vertical" or signs[0] >= 0:
+                longo_comparison[side] = LongoComparison("整体判据对照仅支持冷凝侧立式单程向下流")
+                continue
+            cells = [cell for cell in segs if getattr(cell, "phase_" + side) == "two_phase"]
+            samples = [(sat, x, getattr(cell, "T_" + side + "_C") - getattr(cell, "T_wall_" + side + "_C"),
+                        getattr(cell, "h_" + side)) for cell, (x, _, _, sat) in zip(cells, tp)]
+            try:
+                longo_comparison[side] = compare_condensation(
+                    inlet=inlet, outlet=outlet, G=fluxes[0],
+                    dh_m=diameter_mm("LongoCond2015", plate.side_geometry(side))*.001,
+                    length_m=L_eff_m, area_ratio=area_ratio(plate), samples=samples)
+            except (ValueError, ArithmeticError) as exc:
+                longo_comparison[side] = LongoComparison(f"整体判据对照不可用（{exc}）")
 
     st_h_out_term = st_h_ch_out
     st_c_out_term = st_c_ch_out
@@ -2076,11 +2301,50 @@ def solve_project(
         except Exception:
             st_c_first_cell_in = st_c_in
 
-    if settings.tp_dp_corr == "Amalfi2016DP" and is_tp_case:
-        warnings.append(
-            "两相压降分支提示：当前手动选用 Amalfi2016DP（已按原文 Fanning→Darcy f_D=4f_F 换算），"
-            "该分支在内置开放基准库上尚存在系统偏差、有待独立台架复核，工程选型请以 Friedel1979 / MSH1986 对照复核"
-        )
+    if two_phase_dp_for_regime(settings.tp_dp_corr, True) == "Amalfi2016DP" and is_tp_case:
+        for side, label, spec, zones in (
+            ("hot", "热侧", op.hot, zh_sum), ("cold", "冷侧", op.cold, zc_sum)
+        ):
+            if spec.phase_mode == "single_phase" or zones.two_phase_area_pct <= 0:
+                continue
+            evap = spec.phase_mode == "evap" or (spec.phase_mode != "cond" and side == "cold")
+            if evap:
+                warnings.append(label + " Amalfi2016DP：原式仅流动沸腾（f_D=4f_F），"
+                                "内置未溯源数据偏差较大，工程选型请以 Friedel1979 / MSH1986 对照复核")
+            else:
+                warnings.append(label + "冷凝超出 Amalfi2016DP 原式适用范围；实际摩擦压降采用 MSH1986，"
+                                "请以实测复核")
+    # These are range/implementation notes, not claims of experimentally verified accuracy.
+    for side, label, corr, cg in (
+        ("hot", "热侧", settings.sp_corr_hot, plate.hot_channel),
+        ("cold", "冷侧", settings.sp_corr_cold, plate.cold_channel),
+    ):
+        if corr == "MuleyManglik1999":
+            if (not 1 <= cg.Phi <= 1.5 or not 30 <= cg.beta <= 60 or
+                    any(getattr(cell, "Re_" + side) < 1000 for cell in segs
+                        if getattr(cell, "phase_" + side) != "two_phase")):
+                warnings.append(label + " Muley–Manglik：几何或 Re 超出对照范围，存在几何或低 Re 外推")
+        if corr == "Dovic2009":
+            angles = [cg.beta] if not plate.thermal_mixing else [
+                plate._normalize_beta_flow(plate.beta_H), plate._normalize_beta_flow(plate.beta_L)]
+            if not (.26 <= cg.b_mm/cg.pitch <= .40 and all(15 <= a <= 67 for a in angles)):
+                warnings.append(label + " Dovic2009：几何超出原文对照实验范围 "
+                                "(β=15°–67°, b/λ=0.26–0.40)，外推结果须复核")
+            res = [getattr(cell, "Re_" + side) for cell in segs
+                   if getattr(cell, "phase_" + side) != "two_phase"]
+            if any(re < 2 or re > 10000 for re in res):
+                warnings.append(label + " Dovic2009：单相分段 Re 超出原文对照范围 2–10000，须复核")
+        if corr in ("Kumar1984", "ChisholmWanniarachchi1992"):
+            warnings.append(label + f" {corr}：当前实现尚未逐式核验原论文，仅供工程对照")
+    if settings.evap_corr in ("Longo2015", "Huang2012") and is_tp_case:
+        for side, label, spec, zones in (("hot", "热侧", op.hot, zh_sum),
+                                         ("cold", "冷侧", op.cold, zc_sum)):
+            if zones.two_phase_area_pct > 0 and (spec.phase_mode == "evap" or
+                 (spec.phase_mode not in ("cond", "single_phase") and side == "cold")):
+                if settings.evap_corr == "Longo2015":
+                    warnings.append(label + " Longo2015：原论文面积基准及核沸腾参考参数仍需独立核验")
+                else:
+                    warnings.append(label + " Huang2012：原文为过量供液核态沸腾；干式蒸发/高干度结果须复核")
 
     dp_limits_ok = (dp_hot.hydraulic_kPa <= op.hot.dP_allow_kPa) and (dp_cold.hydraulic_kPa <= op.cold.dP_allow_kPa)
 
@@ -2104,8 +2368,12 @@ def solve_project(
         multipass_network_converged=mp_network_converged,
         multipass_inversion_ok=mp_inversion_ok,
         multipass_note=mp_failure_reason,
+        correlation_domain_note="；".join(domain_notes),
+        film_comparison=film_comparison,
+        longo_boiling=longo_boiling,
+        longo_comparison=longo_comparison,
         design_limits_ok=(
-            passes.n_pass_hot == n_pass_h_eff and passes.n_pass_cold == n_pass_c_eff
+            not domain_notes and passes.n_pass_hot == n_pass_h_eff and passes.n_pass_cold == n_pass_c_eff
             and max(p_max_MPa, max(P_h_prof + P_c_prof) / 1000) <= asm.P_design_MPa
             and not estimated_blend
             and max(t_max_op, st_h_out_term.T_C, st_c_out_term.T_C) <= min(asm.T_design_C, mat_tmax, brz_tmax if asm.is_brazed else gsk_tmax)

@@ -1,0 +1,4 @@
+scenario,feasible_rp,N_min_rp,Q_rp_kW,dPc_rp_kPa,feasible_cp,N_min_cp,Q_cp_kW,dPc_cp_kPa,delta_N
+S1_plate_d88,True,58,152.5779,16.5674,True,58,152.5792,16.5732,0
+S1_proj_d88,True,94,152.5215,7.3396,True,94,152.5223,7.3423,0
+S3_dp_plate_d88,True,62,277.5272,44.0916,True,62,277.5279,44.1048,0

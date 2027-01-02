@@ -9,7 +9,7 @@ from pathlib import Path
 from openpyxl import Workbook
 from openpyxl.styles import Alignment, Font, PatternFill
 
-from ..correlations.validation import get_cached_validation_map, get_correlation_stats
+from ..correlations.validation import get_cached_validation_map, get_correlation_stats, project_reference_rows, reference_engine
 from ..models.project import PHEProject
 from ..properties.catalog import friendly_fluid_label
 from ..solver.segmented import SimulationResult
@@ -78,11 +78,7 @@ def export_result_excel(project: PHEProject, result: SimulationResult, filepath:
     oil_h_txt = "无油系统 (0%)" if op.hot.oil_free or op.hot.oil_conc_pct <= 0 else f"含油 {op.hot.oil_conc_pct:.1f}%"
     oil_c_txt = "无油系统 (0%)" if op.cold.oil_free or op.cold.oil_conc_pct <= 0 else f"含油 {op.cold.oil_conc_pct:.1f}%"
 
-    def _fmt_val(corr_id: str, cat: str) -> str:
-        st_v = get_correlation_stats(corr_id, cat)
-        if st_v.n_points <= 0:
-            return f"{corr_id} (自定义/未对照实验验证)"
-        return f"N={st_v.n_points}, MAPE={st_v.mape_pct:.1f}%, Bias={st_v.bias_pct:+.1f}%, ±30%={st_v.within_30_pct:.0f}%"
+    refs = project_reference_rows(project, result, lookup=get_correlation_stats)
 
     rows: list[tuple[str, ...]] = [
         ("一、结构与几何参数",),
@@ -91,7 +87,9 @@ def export_result_excel(project: PHEProject, result: SimulationResult, filepath:
         ("波纹全深 b_press (mm)", f"热 {ch_h.b_press:.2f} / 冷 {ch_c.b_press:.2f}" if p.asymmetric else f"{ch_h.b_press:.2f}", "波纹节距 pitch (mm)", f"热 {ch_h.pitch:.2f} / 冷 {ch_c.pitch:.2f}" if p.asymmetric else f"{ch_h.pitch:.2f}", ""),
         ("波纹角 β (°)", f"热 {ch_h.beta:.1f} / 冷 {ch_c.beta:.1f}" if p.asymmetric else f"{ch_h.beta:.1f}", "板厚 δ (mm)", f"{p.delta:.2f}", ""),
         ("角孔直径 D_port (mm)", f"热 {ch_h.D_port:.1f} / 冷 {ch_c.D_port:.1f}" if p.asymmetric else f"{ch_h.D_port:.1f}", "间隙系数 kb", f"热 {ch_h.kb:.3f} / 冷 {ch_c.kb:.3f}" if p.asymmetric else f"{ch_h.kb:.3f}", ""),
-        ("平均流道间隙 b (mm)", f"热 {ch_h.b_mm:.2f} / 冷 {ch_c.b_mm:.2f}" if p.asymmetric else f"{ch_h.b_mm:.2f}", "波纹展开系数 Φ", f"{p.Phi:.4f}", ""),
+        ("平均流道间隙 b (mm)", f"热 {ch_h.b_mm:.2f} / 冷 {ch_c.b_mm:.2f}" if p.asymmetric else f"{ch_h.b_mm:.2f}", "波纹展开系数 Φ", f"热 {ch_h.Phi:.4f} / 冷 {ch_c.Phi:.4f}", ""),
+        ("净间隙来源 (热/冷)", f"{ch_h.b_source} / {ch_c.b_source}", "Φ 来源 (热/冷)", f"{ch_h.phi_source} / {ch_c.phi_source}", "Dh = 2b/Φ"),
+        ("单流道有效区 (热/冷 mL)", f"{ch_h.active_volume_ml:.6f} / {ch_c.active_volume_ml:.6f}", "有效长×宽 (mm)", f"{p.L_eff_mm:g} × {p.W_eff_mm:g}", "不含角孔和分配区"),
         ("当量直径 De (mm)", f"热 {ch_h.De_mm:.2f} / 冷 {ch_c.De_mm:.2f}" if p.asymmetric else f"{ch_h.De_mm:.2f}", "单片有效面积 A_plate (m²)", f"{p.A_plate_m2:.4f}", ""),
         ("总板片数 N_total", f"{a.n_total}", "有效传热板数 N_e", f"{a.n_thermal_plates}", f"总面积 {result.A_total_m2:.3f} m²"),
         ("流道配置 / 安装姿态", f"{ps.label} ({orient_str})", "流型 / 流向", f"{'逆流' if ps.arrangement != 'parallel' else '并流'} ({flow_dir_str})", f"整机厚度 {a.bundle_length_mm(ch_h.b_mm, p.delta, ch_c.b_mm if p.asymmetric else None):.1f} mm"),
@@ -152,19 +150,52 @@ def export_result_excel(project: PHEProject, result: SimulationResult, filepath:
         ("",),
         ("四、采用文献关联式、物性引擎与工程校核审计信息",),
         ("单相关联式 (热/冷)", f"{sv.sp_corr_hot} / {sv.sp_corr_cold}", "蒸发 / 冷凝关联式", f"{sv.evap_corr} / {sv.cond_corr}", f"两相压降: {sv.tp_dp_corr}"),
-        ("单相传热实验验证 (热/冷)", _fmt_val(sv.sp_corr_hot, "single_phase_htc"), "单相摩擦实验验证 (热/冷)", _fmt_val(sv.sp_corr_hot, "single_phase_dp"), f"适用范围: {get_correlation_stats(sv.sp_corr_hot, 'single_phase_htc').applicability_range}"),
-        ("两相传热实验验证 (蒸/冷)", f"蒸: {_fmt_val(sv.evap_corr, 'evaporation')} | 冷: {_fmt_val(sv.cond_corr, 'condensation')}", "两相压降实验验证", _fmt_val(sv.tp_dp_corr, "two_phase_dp"), f"适用: {get_correlation_stats(sv.evap_corr, 'evaporation').applicability_range}"),
+        (
+            "蒸发数值假设与 Longo 口径",
+            f"高干度过渡: {'开启 (x>' + f'{sv.evap_dryout_onset:.2f})' if sv.evap_dryout_blend else '关闭（仅数值假设）'}",
+            "模型触发段数 (热/冷)",
+            f"{rgh.dryout_model_triggered_segs} / {rgc.dryout_model_triggered_segs}",
+            f"Longo 面积口径={sv.longo_evap_area_basis} | h₀={sv.longo_h0_mode}",
+        ),
+        ("同工质参考（待核实）", "按相态及指标分组", "未匹配工况", "全库统计见表三", "不可作为精度承诺"),
+        *[("热侧" if r["side"] == "hot" else "冷侧", r["fluid"], r["label"], r["corr"], r["summary"]) for r in refs],
+        ("流道基准", "Dh=2b/Φ", "换热面积", "A_plate", "Huang 核沸腾用气泡直径 d_b"),
+        *[("计算几何", r["corr"], "热侧" if r["side"] == "hot" else "冷侧", r["label"],
+           r["geometry_basis"]["applied"]) for r in refs],
+        *[("原文几何", r["corr"], r["geometry_basis"]["original_diameter"],
+           r["geometry_basis"]["original_area"], r["geometry_basis"]["note"]) for r in refs],
+        *[("参考几何待核实", note, "", "", "") for note in sorted({n for r in refs for n in r["geometry_notes"]})],
         (
             "物性模式 / 实际后端",
             f"{sv.property_backend} ({result.backend_hot} + {result.backend_cold})",
             "分段数 / 收敛与物性域",
             f"N_req={sv.n_segments}, N_act={len(result.segments)}, {'已收敛' if result.converged else '未收敛'} [{result.solver_method}] ({result.iterations} iter)",
-            f"物性域: {'正常' if result.property_domain_valid else '⚠超限/回退'} | 标定倍率 ht={sv.calib_ht_scale:.4f}, dp={sv.calib_dp_scale:.4f}",
+            f"物性域: {'正常' if result.property_domain_valid else '⚠超限/回退'} | 标定倍率 ht(热/冷)={sv.effective_ht_scale('hot'):.4f}/{sv.effective_ht_scale('cold'):.4f}, dp(热/冷)={sv.effective_dp_scale('hot'):.4f}/{sv.effective_dp_scale('cold'):.4f}",
         ),
-        ("耦合验收", f"压力残差 {result.pressure_residual_kPa:.4g} kPa", "多流程网络", "通过" if result.multipass_converged else "未通过", "压力/温度/流程检查通过" if result.design_limits_ok else "压力/温度/流程检查未通过"),
+        ("关联式适用性", result.correlation_domain_note or "未触发关联式限用条件", "设计限值",
+         "通过" if result.design_limits_ok else "未通过", "详见告警"),
+        ("网格加密复核", result.mesh_verification.status, "实际网格序列",
+         " → ".join(map(str, result.mesh_verification.grids)), result.mesh_verification.message),
+        *[("网格比较", f"{step.coarse_n}→{step.fine_n}",
+           f"ΔQ={step.q_change_pct:.3g}%, ΔP本体={step.hydraulic_dp_change_pct:.3g}%, ΔP净={step.net_dp_change_pct:.3g}%",
+           f"ΔTout={step.outlet_temperature_change_K:.3g} K, ΔTwall={step.min_wall_temperature_change_K:.3g} K",
+           f"Δ相区={step.zone_change_pp:.3g} pp, Δx={step.outlet_quality_change:.3g}; {'通过' if step.stable else '未通过'}")
+          for step in result.mesh_verification.steps],
+        *[("相区分辨率", f"{step.coarse_n}→{step.fine_n}", step.phase_note, "", "")
+          for step in result.mesh_verification.steps if step.phase_note],
+        ("耦合验收", f"压力残差 {result.pressure_residual_kPa:.4g} kPa", "多流程网络", "通过" if result.multipass_converged else "未通过", "综合设计检查通过" if result.design_limits_ok else "综合设计检查未通过"),
         ("承压与设计限值", f"P_des={a.P_design_MPa:.2f} MPa, T_des={a.T_design_C:.1f}°C", "接管布置", f"{ps.nozzle_layout} 型 ({ps.label})", f"壁面黏度修正: {'启用' if sv.enable_wall_viscosity else '关闭'}"),
         ("工程适用边界说明", "本计算书基于公开文献通用关联式，用于热力/水力校核与方案初筛；正式报价建议结合实测板型标定，且不替代 ASME / GB 150 承压强度机械设计。", "", "", ""),
     ]
+    for side, check in result.film_comparison.items():
+        rows.append(("两相换热系数对照", check.summary, "热侧" if side == "hot" else "冷侧",
+                     "相同两相段，未加油修正与标定", "差值不代表实测误差，不参与选型"))
+    for side, check in result.longo_boiling.items():
+        rows.append(("Longo 蒸发敏感性", check.summary, "热侧" if side == "hot" else "冷侧",
+                     "固定两相段，油修正前", "单项变化，不参与选型"))
+    for side, check in result.longo_comparison.items():
+        rows.append(("Longo 整体判据对照", check.summary, "热侧" if side == "hot" else "冷侧",
+                     "固定温压曲线", "不参与选型"))
     if result.warnings:
         for idx_w, w_txt in enumerate(result.warnings, start=1):
             rows.append((f"校核预警 #{idx_w}", w_txt, "", "", ""))
@@ -182,6 +213,14 @@ def export_result_excel(project: PHEProject, result: SimulationResult, filepath:
             for c_idx, val in enumerate(row, start=1):
                 cell = ws.cell(row=r_idx, column=c_idx, value=val)
                 cell.font = hdr_font if row[0] == "参数项目" else body_font
+        if row[0] in ("Longo 蒸发敏感性", "两相换热系数对照"):
+            ws.row_dimensions[r_idx].height = 190
+            for cell in ws[r_idx]:
+                cell.alignment = Alignment(wrap_text=True, vertical="center")
+        if len(row) == 5 and row[0] in ("热侧", "冷侧", "净间隙来源 (热/冷)", "单流道有效区 (热/冷 mL)", "原文几何", "平均流道间隙 b (mm)", "参考几何待核实", "关联式适用性", "Longo 整体判据对照"):
+            ws.row_dimensions[r_idx].height = 58
+            for cell in ws[r_idx]:
+                cell.alignment = Alignment(wrap_text=True, vertical="center")
         r_idx += 1
 
     for col_letter, width in (("A", 26), ("B", 24), ("C", 24), ("D", 18), ("E", 34)):
@@ -215,18 +254,17 @@ def export_result_excel(project: PHEProject, result: SimulationResult, filepath:
     # Sheet 3: Open-Literature Experimental Validation Benchmark (MAPE / Bias / Scope)
     ws3 = wb.create_sheet("实验验证基准 (MAPE_Bias)")
     ws3.append([
-        "验证维度", "关联式 ID", "关联式名称", "验证状态", "实测样本数 N",
+        "验证维度", "关联式 ID", "关联式名称", "验证状态", "全库参考点 N",
         "MAPE (%)", "Bias (%)", "±20% 命中率 (%)", "±30% 命中率 (%)",
-        "适用范围", "验证工质", "实验数据源", "原文献全库说明",
+        "适用范围", "参考工质", "参考数据源", "原文献全库说明",
     ])
     for c in ws3[1]:
         c.font = hdr_font
         c.fill = sec_fill
-    for st_v in get_cached_validation_map().values():
+    for st_v in get_cached_validation_map(reference_engine(sv.property_backend)).values():
         ws3.append([
             st_v.category_cn, st_v.corr_id, st_v.display_name, st_v.status_badge, st_v.n_points,
-            round(st_v.mape_pct, 2), round(st_v.bias_pct, 2),
-            round(st_v.within_20_pct, 1), round(st_v.within_30_pct, 1),
+            *st_v.rounded_metrics(),
             st_v.applicability_range, st_v.validated_fluids, st_v.dataset_sources,
             st_v.published_benchmark_note,
         ])
@@ -282,12 +320,29 @@ def export_result_summary_csv(project: PHEProject, result: SimulationResult, fil
         ("meta", "n_total", str(project.assembly.n_total), "plates"),
         ("meta", "n_segments_req", str(project.solver.n_segments), "segments"),
         ("meta", "n_segments_act", str(len(result.segments)), "segments"),
+        ("meta", "evap_dryout_blend", str(bool(project.solver.evap_dryout_blend)), ""),
+        ("meta", "evap_dryout_onset", f"{float(project.solver.evap_dryout_onset):.4f}", "-"),
+        ("meta", "longo_evap_area_basis", str(project.solver.longo_evap_area_basis), ""),
+        ("meta", "longo_h0_mode", str(project.solver.longo_h0_mode), ""),
+        ("meta", "calib_ht_scale_hot_eff", f"{project.solver.effective_ht_scale('hot'):.4f}", "-"),
+        ("meta", "calib_ht_scale_cold_eff", f"{project.solver.effective_ht_scale('cold'):.4f}", "-"),
+        ("meta", "calib_dp_scale_hot_eff", f"{project.solver.effective_dp_scale('hot'):.4f}", "-"),
+        ("meta", "calib_dp_scale_cold_eff", f"{project.solver.effective_dp_scale('cold'):.4f}", "-"),
+        ("mesh", "status", result.mesh_verification.status, ""),
+        ("mesh", "grids", " -> ".join(map(str, result.mesh_verification.grids)), "segments"),
+        ("mesh", "message", result.mesh_verification.message, ""),
+        *[("mesh", f"{step.coarse_n}_{step.fine_n}_{key}", str(value), "")
+          for step in result.mesh_verification.steps
+          for key, value in vars(step).items() if key not in ("coarse_n", "fine_n")],
         ("status", "converged", str(result.converged), ""),
         ("status", "pressure_converged", str(result.pressure_converged), ""),
         ("status", "multipass_converged", str(result.multipass_converged), ""),
         ("status", "design_limits_ok", str(result.design_limits_ok), ""),
         ("status", "dp_limits_ok", str(result.dp_limits_ok), ""),
+        ("status", "correlation_domain_note", result.correlation_domain_note, ""),
         ("status", "property_domain_valid", str(result.property_domain_valid), ""),
+        ("status", "dryout_model_triggered_segs_hot", str(int(result.regime_hot.dryout_model_triggered_segs)), "segments"),
+        ("status", "dryout_model_triggered_segs_cold", str(int(result.regime_cold.dryout_model_triggered_segs)), "segments"),
         ("status", "dryout_risk_hot", str(bool(result.regime_hot.dryout_risk)), ""),
         ("status", "dryout_risk_cold", str(bool(result.regime_cold.dryout_risk)), ""),
         ("status", "dryout_risk", str(bool(result.regime_hot.dryout_risk or result.regime_cold.dryout_risk)), ""),
@@ -301,8 +356,14 @@ def export_result_summary_csv(project: PHEProject, result: SimulationResult, fil
         ("thermal", "LMTD_K", f"{result.LMTD_K:.4f}", "K"),
         ("thermal", "energy_balance_err_pct", f"{result.energy_balance_err_pct:.6f}", "%"),
         # Per-side channel geometry & derivation path (R7 geometry audit)
+        ("geometry", "L_eff_mm", str(project.plate.L_eff_mm), "mm"),
+        ("geometry", "W_eff_mm", str(project.plate.W_eff_mm), "mm"),
+        ("geometry", "comp_pitch_mm", str(project.plate.comp_pitch_mm), "mm"),
+        ("geometry", "delta_mm", str(project.plate.delta), "mm"),
         ("geometry", "b_hot_mm", f"{project.plate.hot_channel.b_mm:.4f}", "mm"),
         ("geometry", "Phi_hot", f"{project.plate.hot_channel.Phi:.5f}", "-"),
+        ("geometry", "active_volume_hot_ml", f"{project.plate.hot_channel.active_volume_ml:.6f}", "mL"),
+        ("geometry", "active_volume_cold_ml", f"{project.plate.cold_channel.active_volume_ml:.6f}", "mL"),
         ("geometry", "De_hot_mm", f"{project.plate.hot_channel.De_mm:.4f}", "mm"),
         ("geometry", "b_source_hot", project.plate.hot_channel.b_source, ""),
         ("geometry", "phi_source_hot", project.plate.hot_channel.phi_source, ""),
@@ -384,6 +445,35 @@ def export_result_summary_csv(project: PHEProject, result: SimulationResult, fil
         ("cold_hydraulics", "local_loss_k", k_cold_json, "json"),
         ("cold_hydraulics", "local_losses_kPa", dp_loc_cold_json, "json"),
     ]
+
+    for side, check in result.film_comparison.items():
+        section = "film_comparison_" + side
+        summary_rows.append((section, "basis", "相同两相段，未加油修正与标定，差值不代表实测误差", ""))
+        for key, val in vars(check).items():
+            unit = "W/(m²·K)" if key.startswith("h_") else "%" if key == "delta_pct" else ""
+            summary_rows.append((section, key, "" if val is None else str(val), unit))
+    for side, check in result.longo_boiling.items():
+        section = "longo_boiling_" + side
+        summary_rows.append((section, "basis", "固定两相段，油修正前，单项变化，不参与选型", ""))
+        for key, val in vars(check).items():
+            summary_rows.append((section, key, "" if val is None else str(val),
+                                 "W/(m²·K)" if key.startswith(("h_", "h0_")) else ""))
+    for side, check in result.longo_comparison.items():
+        for key, val in vars(check).items():
+            summary_rows.append(("longo_comparison_" + side, key, "" if val is None else str(val),
+                                 "W/(m²·K)" if key.startswith("h_") else ""))
+    for ref in project_reference_rows(project, result, lookup=get_correlation_stats):
+        section = f"reference_{ref['side']}_{ref['category']}"
+        for key, value in ref["geometry_basis"].items():
+            summary_rows.append((section, key, value, ""))
+        for key in ("fluid", "regime", "corr", "status_badge", "n", "mape", "bias", "quality_range", "geometry_notes"):
+            value = ref[key]
+            if key == "quality_range" and value is not None:
+                value = json.dumps(value)
+            if key == "geometry_notes":
+                value = " | ".join(value)
+            summary_rows.append((section, key, "" if value is None else str(value),
+                                 "%" if key in ("mape", "bias") else ""))
 
     with out.open("w", newline="", encoding="utf-8-sig") as f:
         w = csv.writer(f)

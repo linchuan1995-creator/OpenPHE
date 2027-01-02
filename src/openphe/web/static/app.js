@@ -17,6 +17,7 @@ const state = {
   derived: null,
   result: null,
   validation: null,
+  validationSeq: 0,
   valCategory: 'all',
   selectedValStat: null,
   sizingCandidates: [],
@@ -137,6 +138,9 @@ function projectToForm(proj) {
     $('p-beta').value = p.beta;
     $('p-delta').value = p.delta;
     $('p-Dport').value = p.D_port;
+    $('p-comp').value = p.comp_pitch_mm || '';
+    $('p-vol').value = p.channel_volume_ml || '';
+    $('p-vol-c').value = p.channel_volume_cold_ml || '';
     $('p-kb').value = p.kb;
     $('p-wedge').value = p.w_edge;
     $('p-material').value = p.material;
@@ -144,8 +148,8 @@ function projectToForm(proj) {
     $('p-asym').checked = !!p.asymmetric;
     $('asym-box').style.display = p.asymmetric ? '' : 'none';
     $('p-h-c').value = p.b_press_cold || '';
-    $('p-pitch-c').value = p.pitch_cold || p.pitch;
-    $('p-beta-c').value = p.beta_cold || p.beta;
+    $('p-pitch-c').value = p.pitch_cold || '';
+    $('p-beta-c').value = p.beta_cold || '';
     $('p-kb-c').value = p.kb_cold || '';
 
     $('p-tmix').checked = !!p.thermal_mixing;
@@ -195,10 +199,19 @@ function projectToForm(proj) {
     $('s-cond').value = sv.cond_corr || 'LongoCond2015';
     $('s-tpdp').value = sv.tp_dp_corr || 'MSH1986';
     $('s-nseg').value = sv.n_segments || 40;
+    $('s-auto-mesh').checked = sv.auto_mesh_refine === true;
     $('s-tol').value = sv.tolerance || 1e-4;
     $('s-htscale').value = sv.calib_ht_scale ?? 1.0;
     $('s-dpscale').value = sv.calib_dp_scale ?? 1.0;
+    $('s-htscale-hot').value = sv.calib_ht_scale_hot ?? 1.0;
+    $('s-htscale-cold').value = sv.calib_ht_scale_cold ?? 1.0;
+    $('s-dpscale-hot').value = sv.calib_dp_scale_hot ?? 1.0;
+    $('s-dpscale-cold').value = sv.calib_dp_scale_cold ?? 1.0;
     $('s-wallvisc').checked = sv.enable_wall_viscosity !== false;
+    $('s-evap-dryout-blend').checked = sv.evap_dryout_blend !== false;
+    $('s-evap-dryout-onset').value = sv.evap_dryout_onset ?? 0.88;
+    $('s-longo-area-basis').value = sv.longo_evap_area_basis || 'plate';
+    $('s-longo-h0-mode').value = sv.longo_h0_mode || 'legacy';
     $('s-cC').value = sv.custom_C ?? 0.30;
     $('s-cm').value = sv.custom_m ?? 0.68;
     $('s-cn').value = sv.custom_n ?? 0.333;
@@ -269,14 +282,25 @@ function formToProject() {
   p.beta = parseFloat($('p-beta').value) || 45;
   p.delta = parseFloat($('p-delta').value) || 0.4;
   p.D_port = parseFloat($('p-Dport').value) || 40;
+  p.comp_pitch_mm = numOr($('p-comp').value, 0);
+  if (p.comp_pitch_mm < 0 || (p.comp_pitch_mm > 0 && p.comp_pitch_mm < p.delta + 0.2 - 1e-9)) throw new Error('压紧板节距应留空、填 0 或至少比板厚大 0.2 mm');
   p.kb = parseFloat($('p-kb').value) || 1.0;
   p.w_edge = parseFloat($('p-wedge').value) || 4.0;
   p.material = $('p-material').value;
 
   p.asymmetric = $('p-asym').checked;
+  function volume(id) {
+    const el = $(id);
+    const v = Number(el.value);
+    if (el.validity?.badInput || !Number.isFinite(v) || v < 0 || v > 1e6) throw new Error('单流道净容积应为 0 至 1000000 mL');
+    return v;
+  }
+  p.channel_volume_ml = volume('p-vol');
+  p.channel_volume_cold_ml = p.asymmetric ? volume('p-vol-c') : 0;
+  if (p.channel_volume_ml && p.comp_pitch_mm) throw new Error('同侧压紧板节距与单流道净容积不能同时指定');
   p.b_press_cold = numOr($('p-h-c').value, 0);
-  p.pitch_cold = parseFloat($('p-pitch-c').value) || p.pitch;
-  p.beta_cold = parseFloat($('p-beta-c').value) || p.beta;
+  p.pitch_cold = numOr($('p-pitch-c').value, 0);
+  p.beta_cold = numOr($('p-beta-c').value, 0);
   p.kb_cold = numOr($('p-kb-c').value, 0);
 
   p.thermal_mixing = $('p-tmix').checked;
@@ -303,11 +327,11 @@ function formToProject() {
   if (a.library_source_plate && prevPlate) {
     const geomKeys = [
       'name', 'L_p', 'W_p', 'L_eff_override', 'W_eff_override', 'b_press', 'pitch', 'beta',
-      'delta', 'D_port', 'kb', 'w_edge', 'material', 'asymmetric', 'b_press_cold', 'pitch_cold',
+      'delta', 'D_port', 'kb', 'comp_pitch_mm', 'channel_volume_ml', 'channel_volume_cold_ml', 'w_edge', 'material', 'asymmetric', 'b_press_cold', 'pitch_cold',
       'beta_cold', 'kb_cold', 'thermal_mixing', 'beta_H', 'beta_L', 'frac_H', 'frac_M', 'frac_L',
     ];
     const plateChanged = a.exchanger_type !== prevType || geomKeys.some((k) => {
-      const nv = p[k], ov = prevPlate[k];
+      const nv = p[k], ov = prevPlate[k] ?? (k.startsWith('channel_volume_') ? 0 : undefined);
       return (typeof nv === 'number' && typeof ov === 'number')
         ? Math.abs(nv - ov) > 1e-12
         : String(nv ?? '') !== String(ov ?? '');
@@ -334,6 +358,10 @@ function formToProject() {
     sp_corr_cold: $('s-spc').value,
     calib_ht_scale: numOr($('s-htscale').value, 1.0),
     calib_dp_scale: numOr($('s-dpscale').value, 1.0),
+    calib_ht_scale_hot: numOr($('s-htscale-hot').value, 1.0),
+    calib_ht_scale_cold: numOr($('s-htscale-cold').value, 1.0),
+    calib_dp_scale_hot: numOr($('s-dpscale-hot').value, 1.0),
+    calib_dp_scale_cold: numOr($('s-dpscale-cold').value, 1.0),
     custom_C: numOr($('s-cC').value, 0.30),
     custom_m: numOr($('s-cm').value, 0.68),
     custom_n: numOr($('s-cn').value, 0.333),
@@ -359,10 +387,19 @@ function formToProject() {
   sv.cond_corr = $('s-cond').value;
   sv.tp_dp_corr = $('s-tpdp').value;
   sv.n_segments = Math.max(10, Math.min(120, parseInt($('s-nseg').value, 10) || 40));
+  sv.auto_mesh_refine = $('s-auto-mesh').checked === true;
   sv.tolerance = numOr($('s-tol').value, 1e-4);
   sv.calib_ht_scale = nextCalib.calib_ht_scale;
   sv.calib_dp_scale = nextCalib.calib_dp_scale;
+  sv.calib_ht_scale_hot = nextCalib.calib_ht_scale_hot;
+  sv.calib_ht_scale_cold = nextCalib.calib_ht_scale_cold;
+  sv.calib_dp_scale_hot = nextCalib.calib_dp_scale_hot;
+  sv.calib_dp_scale_cold = nextCalib.calib_dp_scale_cold;
   sv.enable_wall_viscosity = $('s-wallvisc').checked;
+  sv.evap_dryout_blend = $('s-evap-dryout-blend').checked === true;
+  sv.evap_dryout_onset = Math.max(0.50, Math.min(0.98, numOr($('s-evap-dryout-onset').value, 0.88)));
+  sv.longo_evap_area_basis = $('s-longo-area-basis').value || 'plate';
+  sv.longo_h0_mode = $('s-longo-h0-mode').value || 'legacy';
   sv.custom_C = nextCalib.custom_C;
   sv.custom_m = nextCalib.custom_m;
   sv.custom_n = nextCalib.custom_n;
@@ -448,9 +485,12 @@ function renderDerivedGeometry(d) {
   if ($('p-Weff') && d.W_eff_mm) $('p-Weff').placeholder = `自动: ${d.W_eff_mm} mm`;
   $('derived-geo-box').innerHTML = `
     <div>净间隙 b: ${d.b_hot_mm}${d.b_cold_mm !== d.b_hot_mm ? '/' + d.b_cold_mm : ''} mm</div>
+    <div>净间隙来源 (热/冷): ${escapeHtml(d.b_hot_source)} / ${escapeHtml(d.b_cold_source)}</div>
+    <div>单流道有效区 (热/冷): ${d.active_volume_hot_ml} / ${d.active_volume_cold_ml} mL</div>
+    <div>Φ 来源 (热/冷): ${escapeHtml(d.phi_hot_source)} / ${escapeHtml(d.phi_cold_source)}</div>
     <div>有效流道: ${d.L_eff_mm}×${d.W_eff_mm} mm</div>
-    <div>当量直径 De: ${d.De_hot_mm} mm</div>
-    <div>扩展系数 Φ: ${d.Phi_hot}</div>
+    <div>当量直径 De (热/冷): ${d.De_hot_mm} / ${d.De_cold_mm} mm</div>
+    <div>扩展系数 Φ (热/冷): ${d.Phi_hot} / ${d.Phi_cold}</div>
     <div>单片面积: ${d.A_plate_m2} m²</div>
     <div>总换热面积: ${d.A_total_m2} m²</div>
     <div>流道 (热/冷): ${d.n_channels_hot}/${d.n_channels_cold}</div>
@@ -494,6 +534,14 @@ function renderResults(res) {
   const wb = $('warnings-banner');
   $('kpi-LMTD-sub').textContent += ' · ΔP残差 ' + res.pressure_residual_kPa.toFixed(3) + ' kPa · ' +
     (res.property_domain_valid ? '物性域正常' : '物性域无效');
+  if (res.correlation_domain_note) {
+    $('kpi-LMTD-sub').textContent += ' · 关联式限用，仅供诊断';
+  }
+  const mesh = res.mesh_verification;
+  if (mesh) {
+    const meshLabel = mesh.status === 'fixed' ? '固定网格（未复核）' : mesh.status === 'stable' ? '网格复核通过' : '网格待复核';
+    $('kpi-LMTD-sub').textContent += ' · ' + meshLabel + ' N=' + ((res.segments || []).length || mesh.actual_n);
+  }
   if (!res.converged) {
     wb.className = 'banner banner-err';
     wb.innerHTML = `<strong>⚠ 求解未完全收敛 (${res.solver_method})</strong>` + (res.warnings || []).map((w) => `<div>• ${escapeHtml(w)}</div>`).join('');
@@ -512,17 +560,28 @@ function renderResults(res) {
   drawResistanceChart($('chart-res'), res);
 
   // Summary Table
-  const va = res.validation_audit || {};
-  const zh = res.zones_hot || {};
+  const refs = res.reference_rows || [];
   const zc = res.zones_cold || {};
   const mh = res.mech_hydraulics || {};
-  const auditParts = [];
-  if (va.sp_hot) auditParts.push(`热单相 ${va.sp_hot.corr} (MAPE ${va.sp_hot.mape}%, Bias ${va.sp_hot.bias >= 0 ? '+' : ''}${va.sp_hot.bias}%)`);
-  if ((zc.two_phase_area_pct ?? 0) > 1 && va.evap) auditParts.push(`蒸发 ${va.evap.corr} (MAPE ${va.evap.mape}%)`);
-  if ((zh.two_phase_area_pct ?? 0) > 1 && va.cond) auditParts.push(`冷凝 ${va.cond.corr} (MAPE ${va.cond.mape}%)`);
-  if (((zc.two_phase_area_pct ?? 0) > 1 || (zh.two_phase_area_pct ?? 0) > 1) && va.tp_dp) auditParts.push(`两相ΔP ${va.tp_dp.corr} (MAPE ${va.tp_dp.mape}%)`);
+  const auditSide = side => refs.filter(r => r.side === side)
+    .map(r => `${r.label} ${r.corr} · ${r.summary}`).join(' / ') || '—';
+  const basisSide = side => refs.filter(r => r.side === side && r.basis_label)
+    .map(r => r.basis_label).join(' / ') || '—';
+  const geoNotes = [...new Set(refs.flatMap(r => r.geometry_notes || []))];
 
   const rows = [
+    ...(Object.keys(res.film_comparison || {}).length ? [[
+      '两相换热系数对照', res.film_comparison.hot?.summary || '—',
+      res.film_comparison.cold?.summary || '—', '同一两相段，未加油修正与标定，差值不代表实测误差'
+    ]] : []),
+    ...(Object.keys(res.longo_boiling || {}).length ? [[
+      'Longo 蒸发敏感性', res.longo_boiling.hot?.summary || '—',
+      res.longo_boiling.cold?.summary || '—', '固定两相段，油修正前，单项变化，不参与选型'
+    ]] : []),
+    ...(Object.keys(res.longo_comparison || {}).length ? [[
+      'Longo 整体判据对照', res.longo_comparison.hot?.summary || '—',
+      res.longo_comparison.cold?.summary || '—', '固定温压曲线，不参与选型'
+    ]] : []),
     ['介质与物性后端', `${res.hot_fluid_label} [${res.backend_hot}]`, `${res.cold_fluid_label} [${res.backend_cold}]`, 'NIST REFPROP / CoolProp'],
     ['质量 / 体积流量', `${res.m_dot_hot_kgs.toFixed(4)} kg/s (${res.vol_hot_m3h.toFixed(2)} m³/h)`, `${res.m_dot_cold_kgs.toFixed(4)} kg/s (${res.vol_cold_m3h.toFixed(2)} m³/h)`, '进口密度换算'],
     ['进出口温度', `${res.T_hot_in_C.toFixed(2)} → ${res.T_hot_out_C.toFixed(2)} °C`, `${res.T_cold_in_C.toFixed(2)} → ${res.T_cold_out_C.toFixed(2)} °C`, `最小夹点 ΔT = ${minPinch.toFixed(2)} K`],
@@ -544,7 +603,9 @@ function renderResults(res) {
     ),
     ['壁面剪切 / 偏流 m²', `${(mh.wall_shear_hot_Pa ?? 0).toFixed(1)} Pa · m²=${res.maldist_m2_hot.toFixed(3)}`, `${(mh.wall_shear_cold_Pa ?? 0).toFixed(1)} Pa · m²=${res.maldist_m2_cold.toFixed(3)}`, `多流程 F_mp=${res.F_multipass.toFixed(3)} · 端板=${res.end_plate_factor.toFixed(3)}`],
     ['内部容积 / 充注量', `${res.vol_internal_hot_L.toFixed(2)} L / ${res.charge_hot_kg.toFixed(3)} kg`, `${res.vol_internal_cold_L.toFixed(2)} L / ${res.charge_cold_kg.toFixed(3)} kg`, `干重 ${res.weight_dry_kg.toFixed(1)} kg / 湿重 ${res.weight_wet_kg.toFixed(1)} kg`],
-    ['公开文献实测精度基准', auditParts.slice(0, 2).join(' ; ') || '-', auditParts.slice(2).join(' ; ') || '可前往「文献实验验证」查看 Parity 图', '实测 (h, ΔP) 基准自动核算'],
+    ['原文几何口径', basisSide('hot'), basisSide('cold'), '流道 Dh=2b/Φ，Huang 核沸腾用 d_b，换热用 A_plate'],
+    ['同工质参考（待核实）', auditSide('hot'), auditSide('cold'),
+      ['按相态及指标分组，未匹配工况', ...geoNotes].join(' / ')],
   ];
 
   $('summary-tbody').innerHTML = rows.map(
@@ -654,11 +715,15 @@ function applyLibraryEntry(entry, opts = {}) {
   const cn1 = entry.custom_n1 ?? entry.calib_custom_n1;
   if (isCalib) {
     const baseSnap = Object.fromEntries(
-      ['sp_corr_hot','sp_corr_cold','calib_ht_scale','calib_dp_scale','custom_C','custom_m','custom_n','custom_K1','custom_n1']
+      ['sp_corr_hot','sp_corr_cold','calib_ht_scale','calib_dp_scale','calib_ht_scale_hot','calib_ht_scale_cold','calib_dp_scale_hot','calib_dp_scale_cold','custom_C','custom_m','custom_n','custom_K1','custom_n1']
         .map(k => [k, proj.solver[k]]));
     state.beforePlateCalibration = baseSnap;
     proj.solver.calib_base_snapshot = structuredClone(baseSnap);
     proj.solver.calib_source_plate = `${entry.exchanger_type}:${entry.plate.name}`;
+    proj.solver.calib_ht_scale_hot = 1.0;
+    proj.solver.calib_ht_scale_cold = 1.0;
+    proj.solver.calib_dp_scale_hot = 1.0;
+    proj.solver.calib_dp_scale_cold = 1.0;
     if (entry.calib_mode === 'scale') {
       proj.solver.calib_ht_scale = numOr(entry.calib_ht_scale, 1.0);
       proj.solver.calib_dp_scale = numOr(entry.calib_dp_scale, 1.0);
@@ -685,6 +750,7 @@ function applyLibraryEntry(entry, opts = {}) {
   }
   state.project = proj;
   projectToForm(proj);
+  if (typeof viewer !== 'undefined' && viewer) viewer.setState({ project: proj });
   toast(`已选用板型：${entry.plate.name}`);
   if (autoSolve) runSolve();
 }
@@ -767,17 +833,26 @@ async function runSizing(mode) {
 }
 
 async function loadValidation(force = false) {
-  if (state.validation && !force) {
+  const backend = $('s-backend').value || 'auto';
+  const seq = ++state.validationSeq;
+  if (state.validation?.requestedBackend === backend && !force) {
     renderValidation();
     return;
   }
-  $('val-tbody').innerHTML = '<tr><td colspan="8" style="text-align:center;padding:18px">正在实时调用计算引擎核算 5 大类公开文献实测数据集...</td></tr>';
+  state.selectedValStat = null;
+  state.validation = null;
+  $('val-meta').textContent = '';
+  $('val-detail-box').textContent = '';
+  drawParityChart($('chart-parity'), null);
+  $('val-tbody').innerHTML = '<tr><td colspan="8" style="text-align:center;padding:18px">正在实时调用计算引擎核算 5 大类内置参考数据集...</td></tr>';
   try {
-    const data = await api(`/api/validation?backend=${encodeURIComponent($('s-backend').value || 'auto')}`);
-    state.validation = data;
+    const data = await api(`/api/validation?backend=${encodeURIComponent(backend)}`);
+    if (seq !== state.validationSeq || backend !== ($('s-backend').value || 'auto')) return;
+    state.validation = { ...data, requestedBackend: backend };
     $('val-meta').textContent = `引擎: ${data.backend} · 共 ${data.stats.length} 项基准`;
     renderValidation();
   } catch (err) {
+    if (seq !== state.validationSeq) return;
     $('val-tbody').innerHTML = `<tr><td colspan="8" style="color:var(--err);padding:14px">加载失败：${escapeHtml(err.message)}</td></tr>`;
   }
 }
@@ -791,17 +866,17 @@ function renderValidation() {
     state.selectedValStat = list[0] || null;
   }
   $('val-tbody').innerHTML = list.map((s, i) => {
-    const cls = s.mape_pct <= 20 ? 'badge-ok' : s.mape_pct <= 35 ? 'badge-warn' : 'badge-err';
+    const cls = !s.eligible_for_accuracy_claim ? 'badge-slate' : s.mape_pct <= 20 ? 'badge-ok' : s.mape_pct <= 35 ? 'badge-warn' : 'badge-err';
     const sel = s === state.selectedValStat ? 'row-selected' : '';
     return `
       <tr class="${sel}" data-vidx="${i}" style="cursor:pointer">
         <td>${s.category_cn}</td>
         <td><b>${s.display_name}</b></td>
         <td class="mono">${s.n_points}</td>
-        <td class="mono"><b>${s.mape_pct.toFixed(1)}%</b></td>
-        <td class="mono">${s.bias_pct >= 0 ? '+' : ''}${s.bias_pct.toFixed(1)}%</td>
-        <td class="mono">${s.within_20_pct.toFixed(0)}%</td>
-        <td class="mono">${s.within_30_pct.toFixed(0)}%</td>
+        <td class="mono"><b>${s.n_points ? s.mape_pct.toFixed(1) + '%' : '—'}</b></td>
+        <td class="mono">${s.n_points ? s.bias_pct.toFixed(1) + '%' : '—'}</td>
+        <td class="mono">${s.n_points ? s.within_20_pct.toFixed(0) + '%' : '—'}</td>
+        <td class="mono">${s.n_points ? s.within_30_pct.toFixed(0) + '%' : '—'}</td>
         <td><span class="badge ${cls}">${s.status_badge}</span></td>
       </tr>
     `;
@@ -820,9 +895,9 @@ function renderValidation() {
     $('val-detail-box').innerHTML = `
       <div><b>${s.display_name} (${s.category_cn})</b> · ${s.status_badge}</div>
       <div style="margin-top:4px"><b>适用范围：</b>${s.applicability_range}</div>
-      <div style="margin-top:3px"><b>实测工质：</b>${(s.validated_fluids || []).join(', ')}</div>
-      <div style="margin-top:3px"><b>数据集来源：</b>${(s.dataset_sources || []).join(' ; ')}</div>
-      <div style="margin-top:3px"><b>文献说明：</b>${s.published_benchmark_note || '-'}</div>
+      <div style="margin-top:3px"><b>参考工质：</b>${escapeHtml(s.validated_fluids || '—')}</div>
+      <div style="margin-top:3px"><b>数据集来源：</b>${escapeHtml(s.dataset_sources || '—')}</div>
+      <div style="margin-top:3px"><b>文献说明：</b>${escapeHtml(s.published_benchmark_note || '-')}</div>
     `;
   }
 }
@@ -954,6 +1029,9 @@ function switchMainTab(tabName) {
 }
 
 function bindEvents() {
+  $('s-backend').addEventListener('change', () => {
+    if ($('tab-validation').classList.contains('active')) loadValidation();
+  });
   // Dock tabs
   document.querySelectorAll('.dock-tab').forEach((b) => {
     b.onclick = () => {
@@ -1024,6 +1102,22 @@ function bindEvents() {
     const idx = $('sel-quick-plate').value;
     if (idx !== '') applyLibraryEntry(state.plates[parseInt(idx, 10)]);
   };
+  [
+    'p-Lp', 'p-Wp', 'p-bpress', 'p-pitch', 'p-beta', 'p-delta', 'p-Dport',
+    'p-wedge', 'p-Lvport', 'p-Lhport', 'p-angle-conv', 'p-type',
+  ].forEach((id) => {
+    const el = $(id);
+    if (!el) return;
+    const syncViewer = () => {
+      if (state._programmaticFormFill || !viewer || !state.project) return;
+      try {
+        const proj = formToProject();
+        viewer.setState({ project: proj });
+      } catch (_) { /* ignore intermediate incomplete edits */ }
+    };
+    el.addEventListener('input', syncViewer);
+    el.addEventListener('change', syncViewer);
+  });
   $('btn-open-lib').onclick = () => $('lib-modal').classList.add('open');
   $('btn-close-lib').onclick = () => $('lib-modal').classList.remove('open');
   $('lib-modal').onclick = (e) => { if (e.target === $('lib-modal')) $('lib-modal').classList.remove('open'); };
@@ -1172,7 +1266,9 @@ async function init() {
   const meta = await api('/api/meta');
   state.meta = meta;
   $('app-version').textContent = `v${meta.version}`;
-  $('backend-status').textContent = `物性引擎：${meta.backend_status}${meta.readonly_library ? ' · 公开只读库模式' : ''}`;
+  const bsText = String(meta.backend_status || '');
+  const bsPrefix = bsText.startsWith('物性引擎') ? '' : '物性引擎：';
+  $('backend-status').textContent = `${bsPrefix}${bsText}${meta.readonly_library ? ' · 公开只读库模式' : ''}`;
   if (meta.readonly_library && $('btn-save-to-lib')) {
     $('btn-save-to-lib').disabled = true;
     $('btn-save-to-lib').title = '公开云端部署为只读板片库，请点击顶部「保存工程」下载本地 .ophe 文件保存自定义板型';

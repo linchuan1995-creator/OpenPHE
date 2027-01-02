@@ -17,6 +17,7 @@ from ..models.plate import PlateGeometry
 from ..models.plate_library import PlateLibraryEntry
 from ..models.project import PHEProject
 from ..properties.backend import PropertyEngine
+from .mesh import phase_grid_note, phase_resolution
 from .segmented import SimulationResult, _resolve_inlet_state, solve_project
 
 
@@ -301,7 +302,7 @@ def size_single_plate(
             p = copy.deepcopy(proj)
             p.assembly.n_total = n_val
             p.solver.n_segments = nseg_eff
-            cache_by_nseg[key] = solve_project(p, eng, cancel_check=cancel_check)
+            cache_by_nseg[key] = solve_project(p, eng, cancel_check=cancel_check, verify_mesh=False)
         return cache_by_nseg[key]
 
     def _dp_passes_final(res: SimulationResult) -> bool:
@@ -424,6 +425,8 @@ def size_single_plate(
                 abs(req.dp_hot_max_kPa - res.dp_hot.hydraulic_kPa) / max(req.dp_hot_max_kPa, 1.0),
                 abs(req.dp_cold_max_kPa - res.dp_cold.hydraulic_kPa) / max(req.dp_cold_max_kPa, 1.0),
             )
+        if _is_final_feasible(res) and phase_resolution(res)[1]:
+            return True
         if q_slack_rel <= slack_band or dp_slack_rel <= slack_band:
             return True
         return False
@@ -440,9 +443,12 @@ def size_single_plate(
         is_high_dp = dp_ratio >= 0.10
         tag = f"高相对压降 (ΔP/P={dp_ratio*100:.1f}%)" if is_high_dp else "零余量临界边界"
 
+        if not is_high_dp and phase_resolution(res)[1]:
+            tag = "相区分辨率不足"
         cur_res = res
         ever_flipped = False
         mesh_warn = ""
+        consecutive = 0
         # Step upward until mesh shift is strictly smaller than BOTH 1.5% AND half the feasibility slack (or reach 120 segs)
         while cur_nseg < 120:
             if cur_nseg < 48:
@@ -466,12 +472,20 @@ def size_single_plate(
                     abs(req.dp_hot_max_kPa - res_ref.dp_hot.hydraulic_kPa) / max(req.dp_hot_max_kPa, 1.0),
                     abs(req.dp_cold_max_kPa - res_ref.dp_cold.hydraulic_kPa) / max(req.dp_cold_max_kPa, 1.0),
                 )
+            phase_note = phase_grid_note(cur_res, res_ref)
             flipped = _is_final_feasible(res_ref) != _is_final_feasible(cur_res)
             ever_flipped = ever_flipped or flipped
             cur_res = res_ref
             cur_nseg = n_next
             # Stop once mesh shift is safely below both 1.5% and half the decision slack (and feasibility did not flip)
-            if (not flipped) and dq_rel <= min(0.015, max(q_slack_rel * 0.5, 1e-6)) and ddp_rel <= min(0.015, max(dp_slack_rel * 0.5, 1e-6)):
+            within_band = (not phase_note and not flipped
+                           and dq_rel <= min(0.015, max(q_slack_rel * 0.5, 1e-6))
+                           and ddp_rel <= min(0.015, max(dp_slack_rel * 0.5, 1e-6)))
+            consecutive = consecutive + 1 if within_band else 0
+            # High-pressure-loss designs near a decision boundary need a
+            # second comparison even if the first duty shift is very small.
+            required = 2 if is_high_dp and min(dp_slack_rel, q_slack_rel) <= .015 else 1
+            if consecutive >= required:
                 if ever_flipped:
                     mesh_warn = (
                         f"临界网格敏感告警：{tag}在加密复核 ({orig_nseg}→{cur_nseg} 段) 过程中发生可行性翻转，"
@@ -481,13 +495,14 @@ def size_single_plate(
                     mesh_warn = f"{tag}已自动加密复核 ({orig_nseg}→{cur_nseg} 段，末步 ΔQ={dq_rel*100:.2f}%)"
                 break
             if cur_nseg >= 120:
-                if ever_flipped or dq_rel > q_slack_rel or ddp_rel > dp_slack_rel:
-                    mesh_warn = (
-                        f"临界网格敏感告警：{tag}加密至 {cur_nseg} 段后，"
-                        f"末步变化 ΔQ={dq_rel*100:.2f}%/Δ(ΔP)={ddp_rel*100:.2f}% 仍接近余量，建议人工复核"
-                    )
-                else:
-                    mesh_warn = f"{tag}已自动加密复核 ({orig_nseg}→{cur_nseg} 段)"
+                # The same acceptance threshold must apply at the upper bound.
+                # Reaching it is not evidence of a stable grid, even with a large
+                # thermal margin. Preserve the computed feasibility but flag it.
+                mesh_warn = (
+                    f"临界网格敏感告警：{tag}加密至 {cur_nseg} 段后，"
+                    f"末步变化 ΔQ={dq_rel*100:.2f}%/Δ(ΔP)={ddp_rel*100:.2f}% "
+                    "仍未满足网格或余量阈值，建议人工复核" + (f"。{phase_note}" if phase_note else "")
+                )
                 break
         if mesh_warn and mesh_warn not in cur_res.warnings:
             cur_res.warnings.append(mesh_warn)
@@ -496,6 +511,10 @@ def size_single_plate(
     def _finalize_n(n_val: int, res: SimulationResult) -> tuple[SimulationResult, int, str]:
         if _needs_high_dp_mesh_check(res):
             return _verify_high_dp_mesh(n_val, res)
+        if not req.fixed_mesh and len(res.segments) >= 120:
+            note = phase_resolution(res)[1]
+            if note:
+                return res, len(res.segments), "网格已到上限，" + note + "，请人工复核"
         return res, (len(res.segments) if res.segments else orig_nseg), ""
 
     def _build_cand(
@@ -529,6 +548,9 @@ def size_single_plate(
         elif not flash_ok:
             status = "出口目标落在饱和/两相区或闪蒸失败"
             reject_reason = "目标出口温度落在实际出口压力下的饱和/两相边界，目标焓不可唯一确定，请改用 Q_kW 或明确过冷/过热目标"
+        elif getattr(res, "correlation_domain_note", ""):
+            status = "关联式限用，仅供诊断"
+            reject_reason = res.correlation_domain_note
         elif not res.design_limits_ok:
             status = "设计压力、温度或流程不符合要求"
             reject_reason = "运行压力、温度、防冻裕度、流道数或估算工质不满足整机设计限值"
@@ -567,6 +589,8 @@ def size_single_plate(
         if n_val >= 4:
             adopted_snap.assembly.n_total = n_val
         adopted_snap.solver.n_segments = eff_nseg
+        # Replay the evaluated candidate, without starting a second refinement.
+        adopted_snap.solver.auto_mesh_refine = False
         return SizingCandidate(
             plate=proj.plate, exchanger_type=proj.assembly.exchanger_type,
             feasible=feasible, status=status, n_total_opt=n_val,

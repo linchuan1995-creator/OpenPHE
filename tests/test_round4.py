@@ -497,7 +497,12 @@ for (const arr of ['counter', 'parallel']) {{
 }}
 console.log('NOZZLES_4_DISTINCT_OK');
 """
-        proc = subprocess.run(["node", "-e", node_script], capture_output=True, text=True, timeout=15)
+        import shutil
+
+        node_bin = shutil.which("node")
+        if not node_bin:
+            self.skipTest("node not installed")
+        proc = subprocess.run([node_bin, "-e", node_script], capture_output=True, text=True, timeout=15)
         self.assertEqual(proc.returncode, 0, f"Node nozzle check failed:\n{proc.stdout}\n{proc.stderr}")
         self.assertIn("NOZZLES_4_DISTINCT_OK", proc.stdout)
 

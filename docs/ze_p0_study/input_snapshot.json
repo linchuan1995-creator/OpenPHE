@@ -1,0 +1,39 @@
+{
+  "study": "OpenPHE P0-B & P0-C R1234ze(E) Large Evaporator Sensitivity Study",
+  "git_sha": "8df9b796139a3744ec80d0453b6872048524a05f",
+  "python": "3.12.16",
+  "openphe_version": "0.1.9",
+  "coolprop_version": "8.1.0",
+  "refprop_available": false,
+  "property_backend_used": "CoolProp (HEOS) - NIST REFPROP 10 DLL NOT installed in this Linux environment",
+  "longo_h0_legacy_W_m2K": 4200.0,
+  "longo_h0_heos_estimate_W_m2K": 3884.9122,
+  "pitch_for_phi_1.24_mm": 5.994896,
+  "hot_fluid_large_study": "INCOMP::MPG-30% (avoids sub-zero water freezing at 2 C evaporation with pressure drop; consistent with docs/longo-ze-zh.md)",
+  "geometries_research_assumptions": {
+    "net_2.01": {
+      "L_eff_mm": 570.0,
+      "W_eff_mm": 495.0,
+      "b_mm": 2.01,
+      "Phi": 1.24,
+      "Dh_mm": 3.241935,
+      "active_volume_ml": 567.1215,
+      "A_plate_m2": 0.349866,
+      "b_source": "channel_volume_ml / A_proj",
+      "phi_source": "A_plate_override / A_proj",
+      "note": "Research assumption; real drawing thickness, port diameter, and N range unconfirmed."
+    },
+    "press_2.01_kb0.92": {
+      "L_eff_mm": 570.0,
+      "W_eff_mm": 495.0,
+      "b_mm": 1.8492,
+      "Phi": 1.24,
+      "Dh_mm": 2.982581,
+      "active_volume_ml": 521.7518,
+      "A_plate_m2": 0.349866,
+      "b_source": "b_press * kb",
+      "phi_source": "Martin_3pt(h, pitch)",
+      "note": "Geometry-ambiguity variant: b_press=2.01 mm, kb=0.92, volume & comp_pitch overrides cleared."
+    }
+  }
+}

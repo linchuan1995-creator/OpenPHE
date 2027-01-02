@@ -1,0 +1,17 @@
+﻿case_id,mesh_mode,requested_n,actual_n,grids,mesh_status,Q_kW,dP_cold_hyd_kPa,T_cold_out_C,T_dew_out_C,superheat_K,phase_cold_out,x_cold_out,cold_tp_pct,cold_sup_pct,converged,property_domain_valid,elapsed_s,mesh_message,delta_Q_vs_120_pct
+large_wet,fixed_40,40,40,40,fixed,212.972309,64.0742,-6.6848,-6.6848,,two_phase,0.98105,100.0,0.0,True,True,1.6739,,0.013
+large_wet,fixed_80,80,80,80,fixed,212.929806,64.0662,-6.6842,-6.6842,,two_phase,0.98091,100.0,0.0,True,True,3.1946,,-0.0069
+large_wet,fixed_120,120,120,120,fixed,212.944552,64.0659,-6.6843,-6.6843,,two_phase,0.98096,100.0,0.0,True,True,5.8963,,0.0
+large_wet,auto_from_40,40,90,40->60->90,stable,212.942637,64.066,-6.6842,-6.6842,,two_phase,0.98096,100.0,0.0,True,True,7.3987,网格加密复核：连续两次加密满足敏感性阈值（不代表实验精度）。,-0.0009
+large_near_sat,fixed_40,40,40,40,fixed,187.840503,49.3044,-4.4746,-4.4746,,two_phase,0.9995,100.0,0.0,True,True,2.9248,,-0.0721
+large_near_sat,fixed_80,80,80,80,fixed,187.967279,49.2693,-4.4699,-4.4699,,two_phase,0.99999,100.0,0.0,True,True,5.7874,,-0.0047
+large_near_sat,fixed_120,120,120,120,fixed,187.97606,49.2652,-4.4645,-4.4694,0.0049,vapor,1.5,100.0,0.0,True,True,10.8064,,-0.0
+large_near_sat,auto_from_40,40,120,40->60->90->120,limit,187.97606,49.2652,-4.4645,-4.4694,0.0049,vapor,1.5,100.0,0.0,True,True,23.3585,网格敏感告警：达到分段上限，未获得连续两次满足阈值的比较；结果需人工复核。,-0.0
+large_sh_boundary,fixed_40,40,40,40,fixed,152.782333,15.5497,4.7726,0.0778,4.6948,vapor,1.5,90.0,10.0,True,True,2.9195,,-0.0091
+large_sh_boundary,fixed_80,80,80,80,fixed,152.788658,15.5955,4.768,0.0721,4.6959,vapor,1.5,91.25,8.75,True,True,6.1603,,-0.005
+large_sh_boundary,fixed_120,120,120,120,fixed,152.796299,15.5855,4.7944,0.0733,4.721,vapor,1.5,90.83,9.17,True,True,7.9274,,-0.0
+large_sh_boundary,auto_from_40,40,90,40->60->90,stable,152.792276,15.5927,4.7815,0.0724,4.7091,vapor,1.5,91.11,8.89,True,True,12.6288,网格加密复核：连续两次加密满足敏感性阈值（不代表实验精度）。,-0.0026
+large_sh_projected,fixed_40,40,40,40,fixed,148.746435,15.3611,0.4406,0.1007,0.34,vapor,1.5,100.0,0.0,True,True,2.6254,,-0.0622
+large_sh_projected,fixed_80,80,80,80,fixed,148.798438,15.3404,0.4927,0.1032,0.3894,vapor,1.5,100.0,0.0,True,True,5.358,,-0.0273
+large_sh_projected,fixed_120,120,120,120,fixed,148.839075,15.3143,0.5437,0.1065,0.4372,vapor,1.5,99.17,0.83,True,True,7.7885,,0.0
+large_sh_projected,auto_from_40,40,120,40->60->90->120,limit,148.839075,15.3143,0.5437,0.1065,0.4372,vapor,1.5,99.17,0.83,True,True,17.7143,网格敏感告警：达到分段上限，未获得连续两次满足阈值的比较；结果需人工复核。 冷侧汽相区仅 1 个连续单元,0.0

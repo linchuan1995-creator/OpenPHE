@@ -19,7 +19,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from ..correlations.validation import get_correlation_stats
+from ..correlations.validation import get_correlation_stats, project_reference_rows
 from ..models.project import PHEProject
 from ..properties.catalog import friendly_fluid_label
 from ..solver.segmented import SimulationResult
@@ -158,11 +158,17 @@ class ResultsPanel(QWidget):
             else:
                 min_dt_v = min((s.T_hot_C - s.T_cold_C for s in res.segments), default=0.0)
                 self._subs["LMTD"].setText(f"⚠ 未收敛 | 夹点/第二定律 minΔT={min_dt_v:.3f}K")
+        elif res.correlation_domain_note:
+            self._subs["LMTD"].setText("⚠ 关联式限用，仅供诊断")
         elif res.solver_method == "bvp":
             self._subs["LMTD"].setText(f"BVP 单元残差 {res.cell_residual_pct:.3f}%")
         else:
             self._subs["LMTD"].setText(f"能量误差 {res.energy_balance_err_pct:.3f}%")
 
+        mesh = res.mesh_verification
+        mesh_label = ("固定网格（未复核）" if mesh.status == "fixed" else
+                      "网格复核通过" if mesh.status == "stable" else "网格待复核")
+        self._subs["LMTD"].setText(self._subs["LMTD"].text() + f" | {mesh_label} N={len(res.segments)}")
         if res.is_two_phase_case:
             self._kpis["eff"].setText(f"{res.effectiveness*100:.1f}% (参考)")
             self._subs["eff"].setText(f"相变工况 NTU 不适用 | F={res.F_multipass:.3f}")
@@ -225,34 +231,22 @@ class ResultsPanel(QWidget):
             dry_summary = rgh.dryout_note
         else:
             dry_summary = "单相工况"
-        # Active correlations experimental validation audit (MAPE / Bias / Applicability Range)
-        sv = project.solver
-        st_sp_h = get_correlation_stats(sv.sp_corr_hot, "single_phase_htc")
-        st_sp_c = get_correlation_stats(sv.sp_corr_cold, "single_phase_htc")
-        val_h_txt = (
-            f"{sv.sp_corr_hot}: MAPE={st_sp_h.mape_pct:.1f}%, Bias={st_sp_h.bias_pct:+.1f}% (N={st_sp_h.n_points})"
-            if st_sp_h.n_points > 0 else f"{sv.sp_corr_hot} (用户自定义/未验证)"
-        )
-        val_c_txt = (
-            f"{sv.sp_corr_cold}: MAPE={st_sp_c.mape_pct:.1f}%, Bias={st_sp_c.bias_pct:+.1f}% (N={st_sp_c.n_points})"
-            if st_sp_c.n_points > 0 else f"{sv.sp_corr_cold} (用户自定义/未验证)"
-        )
-        val_notes: list[str] = []
-        if res.zones_cold.two_phase_area_pct > 0 or op.duty_mode in ("evaporator", "economizer"):
-            st_ev = get_correlation_stats(sv.evap_corr, "evaporation")
-            val_notes.append(f"蒸发 {sv.evap_corr}: MAPE={st_ev.mape_pct:.1f}%, Bias={st_ev.bias_pct:+.1f}% (N={st_ev.n_points})")
-        if res.zones_hot.two_phase_area_pct > 0 or op.duty_mode in ("condenser", "economizer"):
-            st_cd = get_correlation_stats(sv.cond_corr, "condensation")
-            val_notes.append(f"冷凝 {sv.cond_corr}: MAPE={st_cd.mape_pct:.1f}%, Bias={st_cd.bias_pct:+.1f}% (N={st_cd.n_points})")
-        if res.is_two_phase_case:
-            st_dp = get_correlation_stats(sv.tp_dp_corr, "two_phase_dp")
-            val_notes.append(f"两相ΔP {sv.tp_dp_corr}: MAPE={st_dp.mape_pct:.1f}%, Bias={st_dp.bias_pct:+.1f}% (N={st_dp.n_points})")
-        val_note_txt = " | ".join(val_notes) if val_notes else f"适用范围: {st_sp_h.applicability_range}"
+        refs = project_reference_rows(project, res, lookup=get_correlation_stats)
+
+        def side_notes(side):
+            return " / ".join(f"{r['label']} {r['corr']} {r['summary']}" for r in refs if r["side"] == side) or "—"
+
+        def side_basis(side):
+            return " / ".join(r["basis_label"] for r in refs if r["side"] == side)
+
+        geo_notes = sorted({note for r in refs for note in r["geometry_notes"]})
+        val_note_txt = " | ".join(["同工质及相态，未匹配工况，数据待核实", *geo_notes])
 
         rows = [
             ("介质", friendly_fluid_label(op.hot.fluid_id), friendly_fluid_label(op.cold.fluid_id), "-"),
             ("物性来源引擎", res.backend_hot, res.backend_cold, "NIST REFPROP / CoolProp"),
-            ("关联式公开实验验证 (MAPE/Bias)", val_h_txt, val_c_txt, val_note_txt),
+            ("原文几何口径", side_basis("hot"), side_basis("cold"), "流道 Dh=2b/Φ，Huang 核沸腾用 d_b，换热用 A_plate"),
+            ("关联式参考数据对照 (MAPE/Bias)", side_notes("hot"), side_notes("cold"), val_note_txt),
             ("压缩机润滑 / 油膜", oil_h, oil_c, "无油系统=0%无油衰减"),
             ("质量流量", f"{res.m_dot_hot_kgs:.4f} kg/s ({res.m_dot_hot_kgs*3600:.1f} kg/h)", f"{res.m_dot_cold_kgs:.4f} kg/s ({res.m_dot_cold_kgs*3600:.1f} kg/h)", "进口换算"),
             ("体积流量", f"{res.vol_hot_m3h:.3f} m³/h ({res.vol_hot_Lmin:.1f} L/min)", f"{res.vol_cold_m3h:.3f} m³/h ({res.vol_cold_Lmin:.1f} L/min)", f"ρ={res.rho_hot_in:.1f}/{res.rho_cold_in:.1f} kg/m³"),
@@ -284,10 +278,23 @@ class ResultsPanel(QWidget):
             ("内部容积 / 充注量", f"{res.vol_internal_hot_L:.2f} L / {res.charge_hot_kg:.3f} kg", f"{res.vol_internal_cold_L:.2f} L / {res.charge_cold_kg:.3f} kg", f"干重 {res.weight_dry_kg:.1f} / 湿重 {res.weight_wet_kg:.1f} kg"),
             ("进出口绝压", f"{res.P_hot_in_kPa:.1f} → {res.P_hot_out_kPa:.1f}", f"{res.P_cold_in_kPa:.1f} → {res.P_cold_out_kPa:.1f}", f"独立焓差平衡误差 {res.energy_balance_err_pct:.4f}%"),
         ]
+        if res.film_comparison:
+            rows.append(("两相换热系数对照",
+                         *(res.film_comparison[k].summary if k in res.film_comparison else "—"
+                           for k in ("hot", "cold")), "同一两相段，未加油修正与标定，差值不代表实测误差"))
+        if res.longo_boiling:
+            rows.append(("Longo 蒸发敏感性",
+                         *(res.longo_boiling[k].summary if k in res.longo_boiling else "—"
+                           for k in ("hot", "cold")), "固定两相段，油修正前，单项变化，不参与选型"))
+        if res.longo_comparison:
+            rows.append(("Longo 整体判据对照",
+                         *(res.longo_comparison[k].summary if k in res.longo_comparison else "—"
+                           for k in ("hot", "cold")), "固定温压曲线，不参与选型"))
         self.tbl_summary.setRowCount(len(rows))
         for r, row in enumerate(rows):
             for c, txt in enumerate(row):
                 it = QTableWidgetItem(txt)
+                it.setToolTip(txt)
                 it.setFlags(it.flags() & ~Qt.ItemFlag.ItemIsEditable)
                 self.tbl_summary.setItem(r, c, it)
 

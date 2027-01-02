@@ -28,8 +28,13 @@ class SolverSettings:
     tp_dp_corr: str = "Friedel1979"
     enable_wall_viscosity: bool = True   # True -> real (mu/mu_w) iteration using segment T_wall
     # Optional calibration scaling multipliers (fitted from test bench data)
+    # Legacy global multipliers (default 1.0); side-specific multipliers compose multiplicatively (global * side)
     calib_ht_scale: float = 1.0
     calib_dp_scale: float = 1.0
+    calib_ht_scale_hot: float = 1.0
+    calib_ht_scale_cold: float = 1.0
+    calib_dp_scale_hot: float = 1.0
+    calib_dp_scale_cold: float = 1.0
     # Optional custom power-law overrides when sp_corr == "CustomPowerLaw"
     custom_C: float = 0.30
     custom_m: float = 0.68
@@ -39,6 +44,28 @@ class SolverSettings:
     # Provenance tracking for library-plate calibration isolation (#04)
     calib_source_plate: str = ""
     calib_base_snapshot: dict[str, Any] = field(default_factory=dict)
+    auto_mesh_refine: bool = False     # Opt-in bounded single-point grid sensitivity check
+    # Configurable evaporation numerical assumptions (defaults preserve legacy behavior exactly)
+    evap_dryout_blend: bool = True     # True -> legacy linear blend to vapor HTC above evap_dryout_onset
+    evap_dryout_onset: float = 0.88    # Numerical transition onset quality in [0.50, 0.98]
+    longo_evap_area_basis: str = "plate"   # "plate" (legacy A_plate) | "projected" (hA-conserving A_proj)
+    longo_h0_mode: str = "legacy"          # "legacy" (table h0) | "heos_pf" (R1234ze(E) fluid-param estimate)
+
+    def effective_ht_scale(self, side: str = "hot") -> float:
+        """Return bounded effective heat-transfer calibration multiplier for ``side`` ('hot' | 'cold')."""
+        s = (side or "hot").strip().lower()
+        if s not in ("hot", "cold"):
+            raise ValueError(f"无效流体侧 side={side!r}（仅支持 'hot' 或 'cold'）")
+        side_mult = float(self.calib_ht_scale_hot if s == "hot" else self.calib_ht_scale_cold)
+        return max(0.2, min(5.0, float(self.calib_ht_scale) * side_mult))
+
+    def effective_dp_scale(self, side: str = "hot") -> float:
+        """Return bounded effective friction/pressure-drop calibration multiplier for ``side`` ('hot' | 'cold')."""
+        s = (side or "hot").strip().lower()
+        if s not in ("hot", "cold"):
+            raise ValueError(f"无效流体侧 side={side!r}（仅支持 'hot' 或 'cold'）")
+        side_mult = float(self.calib_dp_scale_hot if s == "hot" else self.calib_dp_scale_cold)
+        return max(0.2, min(5.0, float(self.calib_dp_scale) * side_mult))
 
     def restore_global_calibration(self) -> None:
         """Restore user's pre-library global calibration/correlation settings if current settings came from a library plate."""
@@ -49,6 +76,10 @@ class SolverSettings:
         self.sp_corr_cold = str(snap.get("sp_corr_cold", "Martin1996"))
         self.calib_ht_scale = float(snap.get("calib_ht_scale", 1.0))
         self.calib_dp_scale = float(snap.get("calib_dp_scale", 1.0))
+        self.calib_ht_scale_hot = float(snap.get("calib_ht_scale_hot", 1.0))
+        self.calib_ht_scale_cold = float(snap.get("calib_ht_scale_cold", 1.0))
+        self.calib_dp_scale_hot = float(snap.get("calib_dp_scale_hot", 1.0))
+        self.calib_dp_scale_cold = float(snap.get("calib_dp_scale_cold", 1.0))
         self.custom_C = float(snap.get("custom_C", 0.30))
         self.custom_m = float(snap.get("custom_m", 0.68))
         self.custom_n = float(snap.get("custom_n", 0.333))
@@ -62,8 +93,48 @@ class SolverSettings:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "SolverSettings":
+        import math
+
         valid = {f.name for f in cls.__dataclass_fields__.values()}
         cleaned = {k: v for k, v in data.items() if k in valid}
+        if "auto_mesh_refine" in cleaned and type(cleaned["auto_mesh_refine"]) is not bool:
+            raise ValueError("auto_mesh_refine 必须为布尔值")
+        if "evap_dryout_blend" in cleaned and type(cleaned["evap_dryout_blend"]) is not bool:
+            raise ValueError("evap_dryout_blend 必须为布尔值")
+        for scale_key in (
+            "calib_ht_scale",
+            "calib_dp_scale",
+            "calib_ht_scale_hot",
+            "calib_ht_scale_cold",
+            "calib_dp_scale_hot",
+            "calib_dp_scale_cold",
+        ):
+            if scale_key in cleaned:
+                raw_s = cleaned[scale_key]
+                if type(raw_s) is bool or not isinstance(raw_s, (int, float)):
+                    raise ValueError(f"{scale_key} 必须为正有限实数")
+                val_s = float(raw_s)
+                if not math.isfinite(val_s) or val_s <= 0.0:
+                    raise ValueError(f"{scale_key} 必须为正有限实数")
+                cleaned[scale_key] = val_s
+        if "evap_dryout_onset" in cleaned:
+            raw_onset = cleaned["evap_dryout_onset"]
+            if type(raw_onset) is bool or not isinstance(raw_onset, (int, float)):
+                raise ValueError("evap_dryout_onset 必须为 [0.50, 0.98] 范围内的有限实数")
+            onset = float(raw_onset)
+            if not math.isfinite(onset) or not (0.50 <= onset <= 0.98):
+                raise ValueError("evap_dryout_onset 必须在 [0.50, 0.98] 范围内")
+            cleaned["evap_dryout_onset"] = onset
+        if "longo_evap_area_basis" in cleaned:
+            basis = str(cleaned["longo_evap_area_basis"]).strip().lower()
+            if basis not in ("plate", "projected"):
+                raise ValueError("longo_evap_area_basis 必须为 'plate' 或 'projected'")
+            cleaned["longo_evap_area_basis"] = basis
+        if "longo_h0_mode" in cleaned:
+            mode = str(cleaned["longo_h0_mode"]).strip().lower()
+            if mode not in ("legacy", "heos_pf"):
+                raise ValueError("longo_h0_mode 必须为 'legacy' 或 'heos_pf'")
+            cleaned["longo_h0_mode"] = mode
         if "calib_base_snapshot" in cleaned and not isinstance(cleaned["calib_base_snapshot"], dict):
             cleaned["calib_base_snapshot"] = {}
         return cls(**cleaned)
