@@ -41,3 +41,9 @@ uv run python tools/check_longo_ze.py
 uv run python tools/check_longo_ze.py --mesh-check
 uv run python -m unittest discover -s tests -p test_longo_ze.py -v
 ```
+
+## 2027-01-02 P0-A / P0-B / P0-C 进展补充
+
+- `SolverSettings` 已新增 4 项向后兼容的正式配置：`evap_dryout_blend`（默认 `True`）、`evap_dryout_onset`（默认 `0.88`，可配 `[0.50, 0.98]`）、`longo_evap_area_basis`（默认 `"plate"`，可选 `"projected"` 按 `hA` 守恒换算）及 `longo_h0_mode`（默认 `"legacy"`，可选 `"heos_pf"`）。`tools/check_longo_ze.py` 已移除 `unittest.mock.patch`，改用上述正式配置复算，基线结果保持 6 位有效数字完全一致。
+- 完整文献出处核查（含 Longo et al. 2016 Purdue IRACC Paper 2166 投影面积与 `d_h=2b` 核实，以及含油修正未标定说明）见 `docs/evaporation-literature-audit-zh.md`。
+- `570×495 mm` 大型 R1234ze(E) 蒸发器局部扫描、整机耦合、独立 40/80/120 段网格验证及四工况 56 组选型敏感性对照见 `docs/ze-evaporation-p0-report-zh.md` 与 `tools/study_r1234ze_evaporator.py`。

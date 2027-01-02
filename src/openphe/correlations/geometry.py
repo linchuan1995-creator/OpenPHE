@@ -18,7 +18,7 @@ _ORIGINAL_BASES = {
     "ChisholmWanniarachchi1992": (_PENDING, _PENDING, ""),
     "CustomPowerLaw": (_NA, _NA, "用户标定依赖当前几何"),
     "Amalfi2016": ("2b/Φ", _PENDING, "Part 2 式 15 后，流动截面 bW"),
-    "Longo2015": (_PENDING, _PENDING, "蒸发，不能沿用冷凝依据"),
+    "Longo2015": ("2b (2016 IRACC)", "投影面积 (2016 IRACC)", "2016 Purdue IRACC 实验还原用 S=N·L·W 与 d_h=2b；2015 IJHMT 原文 PDF 待逐式核对，软件默认 A_plate 可选投影换算"),
     "HanLeeKim2003": (_PENDING, _PENDING, "蒸发"),
     "Huang2012": ("气泡脱离直径 d_b", _PENDING, "仅核沸腾项采用 d_b，流道压降仍用 Dh"),
     "LongoCond2015": (_PENDING, "投影面积", "冷凝式 5–9，按 hA 守恒转换"),

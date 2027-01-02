@@ -84,9 +84,12 @@ def oil_correction_factors(
     - Oil-free compressors (magnetic-bearing / oil-free centrifugal / oil-free scroll):
       ``oil_free=True`` or ``oil_conc_pct <= 0`` -> exact ``(1.0, 1.0)`` (zero oil penalty).
     - Oil-lubricated compressors (0.5% ~ 5.0% POE/PAG oil):
-      Applies engineering empirical trends (Shen & Groll 2005 / Longo 2012):
-      * Evaporation: high-quality oil-rich liquid film degrades boiling HTC & raises dP.
-      * Condensation: oil film thermal resistance moderately reduces condensing HTC & raises dP.
+      Applies an OpenPHE uncalibrated engineering trend heuristic (qualitative direction
+      discussed in Shen & Groll 2005 critical review, HVAC&R Res. 11(3):341-369; NOT a
+      published correlation from Shen & Groll 2005 or Longo 2012):
+      * Evaporation: mild low-quality foaming offset, high-quality oil-rich viscosity
+        degradation and higher frictional dP.
+      * Condensation: oil film thermal resistance moderately reduces HTC & raises dP.
     """
     if oil_free or oil_conc_pct <= 1e-4:
         return 1.0, 1.0
@@ -158,11 +161,14 @@ def _fluid_key(fluid_id: str) -> str:
     return str(fluid_id or "").strip().lower().replace("(", "").replace(")", "")
 
 
-def longo_reference_note(fluid_id: str) -> str:
+def longo_reference_note(fluid_id: str, *, h0_mode: str = "legacy") -> str:
     """Report the selected nucleate-boiling input independently of h_cb."""
     key = _fluid_key(fluid_id)
-    h0 = _GORENFLO_H0_W_M2K.get(key)
     prefix = f"Longo2015 {fluid_id}"
+    if (h0_mode or "legacy").strip().lower() == "heos_pf" and key == "r1234zee":
+        est = r1234ze_reference()
+        return f"{prefix} 核沸腾参考 h₀={est:.1f} W/(m²·K)（HEOS 流体参数估算值，非板换实测标定，仅供敏感性对照）"
+    h0 = _GORENFLO_H0_W_M2K.get(key)
     if h0 is None:
         return f"{prefix} 未收录 h₀，核沸腾项使用 Cooper 回退估算"
     old, updated = _VDI_H2_EXP.get(key, (None, None))
@@ -267,8 +273,25 @@ def eval_evaporation(
         h_tp = Nu * sat.k_l / max(De_m, 1e-5)
     elif name == "Longo2015":
         # Longo, Mancin, Righetti & Zilio (2015), Int. J. Heat Mass Transfer 91, 144-149
-        h_cb, h_nb = _longo_terms(cg.Phi, De_m, sat, Re_eq, q_eff, _GORENFLO_H0_W_M2K.get(_fluid_key(fluid_id)))
-        h_tp = max(h_cb, h_nb)
+        key = _fluid_key(fluid_id)
+        h0_mode = (getattr(settings, "longo_h0_mode", "legacy") or "legacy").strip().lower()
+        if h0_mode not in ("legacy", "heos_pf"):
+            raise ValueError(f"未知 Longo h0 模式: {h0_mode}")
+        if h0_mode == "heos_pf" and key == "r1234zee":
+            h0_val = r1234ze_reference()
+        else:
+            h0_val = _GORENFLO_H0_W_M2K.get(key)
+        area_basis = (getattr(settings, "longo_evap_area_basis", "plate") or "plate").strip().lower()
+        if area_basis not in ("plate", "projected"):
+            raise ValueError(f"未知 Longo 蒸发面积口径: {area_basis}")
+        if area_basis == "projected":
+            r_area = area_ratio(plate)
+            q_in = max(abs(q_flux_W_m2) * r_area, 500.0)
+            h_cb, h_nb = _longo_terms(cg.Phi, De_m, sat, Re_eq, q_in, h0_val)
+            h_tp = projected_to_plate(plate, max(h_cb, h_nb))
+        else:
+            h_cb, h_nb = _longo_terms(cg.Phi, De_m, sat, Re_eq, q_eff, h0_val)
+            h_tp = max(h_cb, h_nb)
     elif name == "Huang2012":
         # Huang, Sheer & Bailey-McEwan (2012), DOI 10.1016/j.ijrefrig.2011.11.002.
         # Author thesis Eq. 7.2: no chevron-angle multiplier.
@@ -297,15 +320,24 @@ def eval_evaporation(
     else:
         raise ValueError(f"未知蒸发关联式: {name}")
 
-    return _finish_evaporation(h_tp, plate, sat, G_kg_m2s, settings, side, x)
+    dryout_en = bool(getattr(settings, "evap_dryout_blend", True))
+    onset = float(getattr(settings, "evap_dryout_onset", 0.88))
+    if not math.isfinite(onset) or not (0.50 <= onset <= 0.98):
+        raise ValueError(f"evap_dryout_onset 必须在 [0.50, 0.98] 范围内，当前: {onset}")
+    return _finish_evaporation(
+        h_tp, plate, sat, G_kg_m2s, settings, side, x,
+        dryout=dryout_en, dryout_onset=onset,
+    )
 
 
-def _finish_evaporation(h_tp, plate, sat, G_kg_m2s, settings, side, x, *, dryout=True):
-    # Smooth dryout attenuation near x -> 1 toward unscaled pure vapor convection (avoids double calib scaling!)
-    if dryout and x > 0.88:
+def _finish_evaporation(h_tp, plate, sat, G_kg_m2s, settings, side, x, *, dryout=True, dryout_onset=0.88):
+    # Numerical high-quality attenuation toward unscaled pure vapor convection (avoids double calib scaling!)
+    # Note: turning dryout=False still retains upstream xc=[0.01, 0.98], [300, 65000] clamp, and x>0.99 endpoint blend.
+    if dryout and x > dryout_onset:
         st_g = _vapor_only_state(sat)
         h_g = eval_single_phase(settings.sp_corr_hot if side == "hot" else settings.sp_corr_cold, plate, st_g, G_kg_m2s, settings, side=side, apply_calib=False).h
-        w = min(1.0, max(0.0, (x - 0.88) / 0.12))
+        span = max(1.0 - float(dryout_onset), 1e-6)
+        w = min(1.0, max(0.0, (x - float(dryout_onset)) / span))
         h_tp = (1.0 - w) * h_tp + w * h_g
 
     h_tp *= max(0.2, min(5.0, float(settings.calib_ht_scale)))

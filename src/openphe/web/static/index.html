@@ -393,6 +393,24 @@
               <div class="field form-row-full">
                 <label class="checkbox-row"><input type="checkbox" id="s-wallvisc" />启用单相壁面黏度修正 (μ/μ_w)⁰·¹⁴</label>
               </div>
+              <div class="field form-row-full">
+                <label class="checkbox-row"><input type="checkbox" id="s-evap-dryout-blend" />启用蒸发高干度数值过渡（默认 x&gt;0.88 向汽相线性过渡）</label>
+              </div>
+              <div class="field"><label>蒸发过渡起始干度 x_onset</label><input type="number" min="0.50" max="0.98" step="0.01" id="s-evap-dryout-onset" /></div>
+              <div class="field">
+                <label>Longo 蒸发面积口径</label>
+                <select id="s-longo-area-basis">
+                  <option value="plate">展开面积 A_plate（默认）</option>
+                  <option value="projected">投影面积 A_proj（hA 守恒对照）</option>
+                </select>
+              </div>
+              <div class="field form-row-full">
+                <label>Longo 参考 h₀ 模式</label>
+                <select id="s-longo-h0-mode">
+                  <option value="legacy">历史表值 h₀（默认，R1234ze(E)=4200）</option>
+                  <option value="heos_pf">HEOS 流体参数估算 h₀（R1234ze(E)≈3884.9，仅对照）</option>
+                </select>
+              </div>
             </div>
           </div>
 

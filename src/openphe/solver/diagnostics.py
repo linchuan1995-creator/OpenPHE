@@ -58,6 +58,9 @@ class TwoPhaseRegimeSummary:
     secondary_metric_label: str = ""
     dryout_risk: bool = False
     dryout_note: str = ""
+    dryout_model_enabled: bool = True
+    dryout_model_onset: float = 0.88
+    dryout_model_triggered_segs: int = 0
 
 
 def compute_resistance_breakdown(
@@ -159,6 +162,9 @@ def analyze_two_phase_regime(
     De_m: float,
     G_kg_m2s: float,
     samples: list[tuple[float, float, float, Optional[SaturationState]]],
+    *,
+    dryout_blend: bool = True,
+    dryout_onset: float = 0.88,
 ) -> TwoPhaseRegimeSummary:
     """Analyze dimensionless flow-boiling or condensation regime across two-phase segments.
 
@@ -166,7 +172,13 @@ def analyze_two_phase_regime(
     """
     valid = [(x, q, re_eq, sat) for (x, q, re_eq, sat) in samples if sat is not None]
     if not valid:
-        return TwoPhaseRegimeSummary(active=False, dominant_regime="单相流")
+        return TwoPhaseRegimeSummary(
+            active=False,
+            dominant_regime="单相流",
+            dryout_model_enabled=bool(dryout_blend),
+            dryout_model_onset=float(dryout_onset),
+            dryout_model_triggered_segs=0,
+        )
 
     bo_vals: list[float] = []
     xtt_vals: list[float] = []
@@ -175,6 +187,7 @@ def analyze_two_phase_regime(
     n_nucleate = 0
     n_shear = 0
     dryout_hits = 0
+    dryout_model_hits = 0
     max_x_tp = 0.0
     trig_x = 0.0
     trig_q_kW = 0.0
@@ -182,8 +195,9 @@ def analyze_two_phase_regime(
 
     for x, q_W, re_eq, sat in valid:
         assert sat is not None
-        xc = max(0.02, min(0.98, float(x)))
-        max_x_tp = max(max_x_tp, xc)
+        x_raw = float(x)
+        xc = max(0.02, min(0.98, x_raw))
+        max_x_tp = max(max_x_tp, x_raw)
         bo = abs(q_W) / max(G_kg_m2s * sat.h_fg, 1.0)
         xtt = (((1.0 - xc) / xc) ** 0.9) * ((sat.rho_g / max(sat.rho_l, 1.0)) ** 0.5) * ((sat.mu_l / max(sat.mu_g, 1e-7)) ** 0.1)
         bd = max(0.0, (sat.rho_l - sat.rho_g) * 9.81 * (De_m * De_m) / max(sat.sigma, 1e-4))
@@ -193,10 +207,12 @@ def analyze_two_phase_regime(
         reeq_vals.append(re_eq)
 
         if is_evap:
+            if dryout_blend and x_raw > float(dryout_onset):
+                dryout_model_hits += 1
             # Amalfi / Longo boiling mechanism indicator: high Bo + low vapor shear -> nucleate dominated
             if bo > 2.5e-4 and re_eq < 3500.0:
                 n_nucleate += 1
-            # Dryout risk check: high vapor quality (x > 0.78) combined with elevated heat flux / Bo
+            # Engineering dryout risk heuristic: high vapor quality (x > 0.78) combined with elevated heat flux / Bo
             if xc > 0.78 and (abs(q_W) > 28000.0 or bo > 1.4e-3):
                 dryout_hits += 1
                 # Record the actual worst triggering segment's own (x, q, Bo)
@@ -241,6 +257,9 @@ def analyze_two_phase_regime(
             secondary_metric_label=f"核态区占比 {nuc_pct:.0f}% | Bo={bo_avg:.2e} | Bd={bd_avg:.2f}",
             dryout_risk=dry_flag,
             dryout_note=dry_note,
+            dryout_model_enabled=bool(dryout_blend),
+            dryout_model_onset=float(dryout_onset),
+            dryout_model_triggered_segs=dryout_model_hits,
         )
 
     shear_pct = 100.0 * n_shear / n
@@ -261,4 +280,7 @@ def analyze_two_phase_regime(
         secondary_metric_label=f"剪切区占比 {shear_pct:.0f}% | Re_eq={reeq_avg:.0f} | X_tt={xtt_avg:.2f}",
         dryout_risk=False,
         dryout_note="冷凝过程无干涸风险（按 Longo 2015 Re_eq=1600 判据区分重力/剪切区）",
+        dryout_model_enabled=False,
+        dryout_model_onset=float(dryout_onset),
+        dryout_model_triggered_segs=0,
     )

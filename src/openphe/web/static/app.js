@@ -204,6 +204,10 @@ function projectToForm(proj) {
     $('s-htscale').value = sv.calib_ht_scale ?? 1.0;
     $('s-dpscale').value = sv.calib_dp_scale ?? 1.0;
     $('s-wallvisc').checked = sv.enable_wall_viscosity !== false;
+    $('s-evap-dryout-blend').checked = sv.evap_dryout_blend !== false;
+    $('s-evap-dryout-onset').value = sv.evap_dryout_onset ?? 0.88;
+    $('s-longo-area-basis').value = sv.longo_evap_area_basis || 'plate';
+    $('s-longo-h0-mode').value = sv.longo_h0_mode || 'legacy';
     $('s-cC').value = sv.custom_C ?? 0.30;
     $('s-cm').value = sv.custom_m ?? 0.68;
     $('s-cn').value = sv.custom_n ?? 0.333;
@@ -380,6 +384,10 @@ function formToProject() {
   sv.calib_ht_scale = nextCalib.calib_ht_scale;
   sv.calib_dp_scale = nextCalib.calib_dp_scale;
   sv.enable_wall_viscosity = $('s-wallvisc').checked;
+  sv.evap_dryout_blend = $('s-evap-dryout-blend').checked === true;
+  sv.evap_dryout_onset = Math.max(0.50, Math.min(0.98, numOr($('s-evap-dryout-onset').value, 0.88)));
+  sv.longo_evap_area_basis = $('s-longo-area-basis').value || 'plate';
+  sv.longo_h0_mode = $('s-longo-h0-mode').value || 'legacy';
   sv.custom_C = nextCalib.custom_C;
   sv.custom_m = nextCalib.custom_m;
   sv.custom_n = nextCalib.custom_n;

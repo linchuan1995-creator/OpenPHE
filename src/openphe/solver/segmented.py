@@ -2045,8 +2045,16 @@ def _solve_project_fixed(
     warnings.extend(domain_notes)
     is_evap_h = (op.hot.phase_mode == "evap")
     is_evap_c = (op.cold.phase_mode != "cond")
-    regime_h = analyze_two_phase_regime(is_evap_h, plate.hot_channel.De_mm * 1e-3, G_h, hot_tp_samples)
-    regime_c = analyze_two_phase_regime(is_evap_c, plate.cold_channel.De_mm * 1e-3, G_c, cold_tp_samples)
+    regime_h = analyze_two_phase_regime(
+        is_evap_h, plate.hot_channel.De_mm * 1e-3, G_h, hot_tp_samples,
+        dryout_blend=bool(settings.evap_dryout_blend),
+        dryout_onset=float(settings.evap_dryout_onset),
+    )
+    regime_c = analyze_two_phase_regime(
+        is_evap_c, plate.cold_channel.De_mm * 1e-3, G_c, cold_tp_samples,
+        dryout_blend=bool(settings.evap_dryout_blend),
+        dryout_onset=float(settings.evap_dryout_onset),
+    )
 
     def _summarize_zones(is_hot: bool) -> ZoneSummary:
         zs = ZoneSummary()
@@ -2158,15 +2166,29 @@ def _solve_project_fixed(
         warnings.append(f"冷侧{regime_c.dryout_note}")
     zh_sum = _summarize_zones(True)
     zc_sum = _summarize_zones(False)
-    if op.duty_mode != "liquid_liquid" and (settings.evap_corr or "").strip() == "Longo2015":
+    if op.duty_mode != "liquid_liquid":
         for label, spec, zones, default_evap in (
             ("热侧", op.hot, zh_sum, False), ("冷侧", op.cold, zc_sum, True)
         ):
             evaporating = spec.phase_mode == "evap" or (spec.phase_mode not in ("cond", "single_phase") and default_evap)
-            if evaporating and zones.two_phase_area_pct > 0:
-                note = longo_reference_note(spec.fluid_id)
+            if not (evaporating and zones.two_phase_area_pct > 0):
+                continue
+            if (settings.evap_corr or "").strip() == "Longo2015":
+                note = longo_reference_note(spec.fluid_id, h0_mode=settings.longo_h0_mode)
                 if note:
                     warnings.append(label + note)
+                if settings.longo_evap_area_basis == "projected":
+                    warnings.append(
+                        f"{label} Longo2015 已启用投影面积口径（q_proj=q_plate·r、h_plate=h_proj/r，r={area_ratio(plate):.4f}，保持 Q 与 hA 守恒；属模型面积口径对照假设）"
+                    )
+            if not settings.evap_dryout_blend:
+                warnings.append(
+                    f"{label}蒸发已关闭高干度向汽相对流线性过渡（仍保留干度限幅与 x→1 端点线性过渡，属数值假设而非原文献纯公式）"
+                )
+            elif abs(float(settings.evap_dryout_onset) - 0.88) > 1e-6:
+                warnings.append(
+                    f"{label}蒸发高干度数值过渡起始干度设为 x={float(settings.evap_dryout_onset):.2f}（非默认 0.88，属数值敏感性假设，未经板型干涸实测标定）"
+                )
     is_tp_case = (zh_sum.two_phase_area_pct > 0.0) or (zc_sum.two_phase_area_pct > 0.0)
     if op.duty_mode == "evaporator" and zc_sum.two_phase_area_pct <= 0.0:
         warnings.append("当前工况类型为「蒸发器」，但冷侧未进入两相沸腾区，请核对冷侧工质、蒸发压力或进口状态")

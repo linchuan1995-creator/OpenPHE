@@ -1,11 +1,11 @@
-"""Standalone controlled reruns. Never run the scoped solver patch in a server."""
+"""Standalone controlled reruns using formal SolverSettings options (no monkey-patching)."""
 import argparse
-from unittest.mock import patch
+import copy
 
 import CoolProp
 
 from openphe.correlations.two_phase import (
-    _GORENFLO_H0_W_M2K, _r1234ze_cases, r1234ze_reference,
+    _GORENFLO_H0_W_M2K, r1234ze_reference,
 )
 from openphe.models.project import make_template_project
 from openphe.properties.backend import PropertyEngine
@@ -27,12 +27,12 @@ def main():
     h0 = _GORENFLO_H0_W_M2K["r1234zee"]
     estimate = r1234ze_reference()
 
-    def variant(index):
-        def evaluate(corr, plate, sat, G, x, q, settings, side, fluid_id):
-            if (corr, side, fluid_id) != ("Longo2015", "cold", "R1234zeE"):
-                raise ValueError("This probe is restricted to the specified R1234ze(E) case")
-            return _r1234ze_cases(plate, settings, side, G, x, q, sat, h0, estimate)[1][index]
-        return evaluate
+    variants = (
+        ("baseline", {}),
+        ("HEOS_h0", {"longo_h0_mode": "heos_pf"}),
+        ("projected", {"longo_evap_area_basis": "projected"}),
+        ("no_blend", {"evap_dryout_blend": False}),
+    )
 
     print("CoolProp", CoolProp.__version__, "h0", h0, "HEOS", estimate)
     print("N,Th_in_C,m_cold_kg_s,case,Q_kW,delta_Q_pct,T_out_C,phase,converged,domain")
@@ -44,10 +44,12 @@ def main():
         cold.flow_value = mass
         baseline = segmented.solve_project(p, engine)
         print("#", baseline.longo_boiling["cold"].summary)
-        for index, case in enumerate(("baseline", "HEOS_h0", "projected", "no_blend")):
-            if index:
-                with patch.object(segmented, "eval_evaporation", variant(index)):
-                    result = segmented.solve_project(p, engine)
+        for case, overrides in variants:
+            if overrides:
+                alt = copy.deepcopy(p)
+                for k, v in overrides.items():
+                    setattr(alt.solver, k, v)
+                result = segmented.solve_project(alt, engine)
             else:
                 result = baseline
             valid = result.converged and result.property_domain_valid

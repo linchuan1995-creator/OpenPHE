@@ -99,6 +99,16 @@ class CorrelationPanel(QWidget):
         self.chk_wall_visc = QCheckBox("启用单相壁面黏度修正 (μ/μ_w 真实壁温迭代)")
         self.chk_wall_visc.setChecked(True)
         self.chk_wall_visc.toggled.connect(lambda: (not self._loading) and self.settingsChanged.emit())
+        self.chk_evap_dryout_blend = QCheckBox("启用蒸发高干度数值过渡（默认 x>0.88 向汽相线性过渡）")
+        self.chk_evap_dryout_blend.setChecked(True)
+        self.chk_evap_dryout_blend.toggled.connect(lambda: (not self._loading) and self.settingsChanged.emit())
+        self.sp_evap_dryout_onset = _dspin(0.50, 0.98, 2, 0.02, 0.88)
+        self.cmb_longo_area_basis = QComboBox()
+        self.cmb_longo_area_basis.addItem("展开面积 A_plate（兼容默认）", "plate")
+        self.cmb_longo_area_basis.addItem("投影面积 A_proj（hA 守恒换算对照）", "projected")
+        self.cmb_longo_h0_mode = QComboBox()
+        self.cmb_longo_h0_mode.addItem("历史表值 h₀（兼容默认，R1234ze(E)=4200）", "legacy")
+        self.cmb_longo_h0_mode.addItem("HEOS 流体参数估算 h₀（R1234ze(E)≈3884.9，仅对照）", "heos_pf")
 
         rp_row = QHBoxLayout()
         self.ed_refprop_path = QLineEdit()
@@ -118,6 +128,10 @@ class CorrelationPanel(QWidget):
         nf.addRow("压降标定修正倍率:", self.sp_dp_scale)
         nf.addRow("自定义 REFPROP 目录:", rp_row)
         nf.addRow("", self.chk_wall_visc)
+        nf.addRow("", self.chk_evap_dryout_blend)
+        nf.addRow("蒸发过渡起始干度 x_onset:", self.sp_evap_dryout_onset)
+        nf.addRow("Longo 蒸发面积口径:", self.cmb_longo_area_basis)
+        nf.addRow("Longo 参考 h₀ 模式:", self.cmb_longo_h0_mode)
         root.addWidget(grp_n)
 
         grp_p = QGroupBox("自定义幂律参数（选 CustomPowerLaw 时生效）")
@@ -143,11 +157,11 @@ class CorrelationPanel(QWidget):
 
         for w in (self.cmb_sp_hot, self.cmb_sp_cold):
             w.currentIndexChanged.connect(lambda: (_on_user_calib_edit(), (not self._loading) and self.settingsChanged.emit()))
-        for w in (self.cmb_evap, self.cmb_cond, self.cmb_tp_dp):
+        for w in (self.cmb_evap, self.cmb_cond, self.cmb_tp_dp, self.cmb_longo_area_basis, self.cmb_longo_h0_mode):
             w.currentIndexChanged.connect(lambda: (not self._loading) and self.settingsChanged.emit())
         for w in (self.sp_ht_scale, self.sp_dp_scale, self.sp_C, self.sp_m, self.sp_n, self.sp_K1, self.sp_n1):
             w.valueChanged.connect(lambda: (_on_user_calib_edit(), (not self._loading) and self.settingsChanged.emit()))
-        for w in (self.sp_nseg, self.sp_max_iter, self.sp_tol):
+        for w in (self.sp_nseg, self.sp_max_iter, self.sp_tol, self.sp_evap_dryout_onset):
             w.valueChanged.connect(lambda: (not self._loading) and self.settingsChanged.emit())
 
     def _browse_refprop_dir(self) -> None:
@@ -191,6 +205,10 @@ class CorrelationPanel(QWidget):
             cond_corr=str(self.cmb_cond.currentData() or "LongoCond2015"),
             tp_dp_corr=str(self.cmb_tp_dp.currentData() or "Friedel1979"),
             enable_wall_viscosity=self.chk_wall_visc.isChecked(),
+            evap_dryout_blend=self.chk_evap_dryout_blend.isChecked(),
+            evap_dryout_onset=float(self.sp_evap_dryout_onset.value()),
+            longo_evap_area_basis=str(self.cmb_longo_area_basis.currentData() or "plate"),
+            longo_h0_mode=str(self.cmb_longo_h0_mode.currentData() or "legacy"),
             calib_ht_scale=self.sp_ht_scale.value(),
             calib_dp_scale=self.sp_dp_scale.value(),
             custom_C=self.sp_C.value(),
@@ -338,6 +356,8 @@ class CorrelationPanel(QWidget):
                 (self.cmb_evap, s.evap_corr),
                 (self.cmb_cond, s.cond_corr),
                 (self.cmb_tp_dp, s.tp_dp_corr),
+                (self.cmb_longo_area_basis, s.longo_evap_area_basis),
+                (self.cmb_longo_h0_mode, s.longo_h0_mode),
             ):
                 idx = cmb.findData(val)
                 if idx >= 0:
@@ -348,6 +368,8 @@ class CorrelationPanel(QWidget):
             self.sp_tol.setValue(s.tolerance)
             self.ed_refprop_path.setText(s.refprop_path)
             self.chk_wall_visc.setChecked(s.enable_wall_viscosity)
+            self.chk_evap_dryout_blend.setChecked(bool(s.evap_dryout_blend))
+            self.sp_evap_dryout_onset.setValue(float(s.evap_dryout_onset))
             self.sp_ht_scale.setValue(s.calib_ht_scale)
             self.sp_dp_scale.setValue(s.calib_dp_scale)
             self.sp_C.setValue(s.custom_C)

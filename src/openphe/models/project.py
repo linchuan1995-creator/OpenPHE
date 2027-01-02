@@ -40,6 +40,11 @@ class SolverSettings:
     calib_source_plate: str = ""
     calib_base_snapshot: dict[str, Any] = field(default_factory=dict)
     auto_mesh_refine: bool = False     # Opt-in bounded single-point grid sensitivity check
+    # Configurable evaporation numerical assumptions (defaults preserve legacy behavior exactly)
+    evap_dryout_blend: bool = True     # True -> legacy linear blend to vapor HTC above evap_dryout_onset
+    evap_dryout_onset: float = 0.88    # Numerical transition onset quality in [0.50, 0.98]
+    longo_evap_area_basis: str = "plate"   # "plate" (legacy A_plate) | "projected" (hA-conserving A_proj)
+    longo_h0_mode: str = "legacy"          # "legacy" (table h0) | "heos_pf" (R1234ze(E) fluid-param estimate)
 
     def restore_global_calibration(self) -> None:
         """Restore user's pre-library global calibration/correlation settings if current settings came from a library plate."""
@@ -63,10 +68,32 @@ class SolverSettings:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "SolverSettings":
+        import math
+
         valid = {f.name for f in cls.__dataclass_fields__.values()}
         cleaned = {k: v for k, v in data.items() if k in valid}
         if "auto_mesh_refine" in cleaned and type(cleaned["auto_mesh_refine"]) is not bool:
             raise ValueError("auto_mesh_refine 必须为布尔值")
+        if "evap_dryout_blend" in cleaned and type(cleaned["evap_dryout_blend"]) is not bool:
+            raise ValueError("evap_dryout_blend 必须为布尔值")
+        if "evap_dryout_onset" in cleaned:
+            raw_onset = cleaned["evap_dryout_onset"]
+            if type(raw_onset) is bool or not isinstance(raw_onset, (int, float)):
+                raise ValueError("evap_dryout_onset 必须为 [0.50, 0.98] 范围内的有限实数")
+            onset = float(raw_onset)
+            if not math.isfinite(onset) or not (0.50 <= onset <= 0.98):
+                raise ValueError("evap_dryout_onset 必须在 [0.50, 0.98] 范围内")
+            cleaned["evap_dryout_onset"] = onset
+        if "longo_evap_area_basis" in cleaned:
+            basis = str(cleaned["longo_evap_area_basis"]).strip().lower()
+            if basis not in ("plate", "projected"):
+                raise ValueError("longo_evap_area_basis 必须为 'plate' 或 'projected'")
+            cleaned["longo_evap_area_basis"] = basis
+        if "longo_h0_mode" in cleaned:
+            mode = str(cleaned["longo_h0_mode"]).strip().lower()
+            if mode not in ("legacy", "heos_pf"):
+                raise ValueError("longo_h0_mode 必须为 'legacy' 或 'heos_pf'")
+            cleaned["longo_h0_mode"] = mode
         if "calib_base_snapshot" in cleaned and not isinstance(cleaned["calib_base_snapshot"], dict):
             cleaned["calib_base_snapshot"] = {}
         return cls(**cleaned)
