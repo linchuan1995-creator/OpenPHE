@@ -620,8 +620,13 @@ def _solve_project_fixed(
     if N > 120:
         raise ValueError("流程数超过可用分段上限")
     dA = A_total / N
-    L_eff_m = plate.L_eff_mm * 1e-3
+    L_flow_m = plate.L_flow_mm * 1e-3
     is_counter = passes.arrangement != "parallel"
+    if not asm.is_brazed and plate.normalized_area_model == "bphe_port_net":
+        warnings.append(
+            "可拆垫片板 (GPHE) 角孔周围通常为垫片密封与独立导流槽，开启 BPHE 扣孔净面积模式可能高估有效面积，"
+            "建议改用 core_rect 或下调角孔区参与系数 η_port"
+        )
 
     # Per-segment pass index, exact per-pass mass flux G_p, and alternating vertical elevation sign
     h_pass_of_seg = [min(n_pass_h_eff - 1, int(i * n_pass_h_eff / N)) for i in range(N)]
@@ -629,11 +634,11 @@ def _solve_project_fixed(
         min(n_pass_c_eff - 1, int((((N - 1 - i) if is_counter else i) * n_pass_c_eff) / N))
         for i in range(N)
     ]
-    # Integrate exactly one plate length per pass, including remainder cells.
-    dz_h = [L_eff_m / h_pass_of_seg.count(k) for k in h_pass_of_seg]
+    # Integrate exactly one hydraulic flow path length per pass, including remainder cells.
+    dz_h = [L_flow_m / h_pass_of_seg.count(k) for k in h_pass_of_seg]
     G_h_seg = [m_h / (max(1, ch_h_list[p]) * A_ch_h) for p in h_pass_of_seg]
-    # Integrate exactly one plate length per pass, including remainder cells.
-    dz_c = [L_eff_m / c_pass_of_seg.count(k) for k in c_pass_of_seg]
+    # Integrate exactly one hydraulic flow path length per pass, including remainder cells.
+    dz_c = [L_flow_m / c_pass_of_seg.count(k) for k in c_pass_of_seg]
     G_c_seg = [m_c / (max(1, ch_c_list[p]) * A_ch_c) for p in c_pass_of_seg]
     from ..models.assembly import resolve_flow_directions
 
@@ -855,7 +860,7 @@ def _solve_project_fixed(
             segs.append(SegmentResult(
                 index=i,
                 z_frac=z_frac,
-                z_mm=z_frac * plate.L_eff_mm,
+                z_mm=z_frac * plate.L_flow_mm,
                 T_hot_C=st_h_mid.T_C,
                 T_cold_C=st_c_mid.T_C,
                 T_wall_C=T_wall,
@@ -1200,7 +1205,7 @@ def _solve_project_fixed(
             T_wc = sc_m.T_C + (R_conv_c / max(R_tot_loc, 1e-9)) * dT_loc
             z_f = (i + 0.5) / N
             segs_out.append(SegmentResult(
-                index=i, z_frac=z_f, z_mm=z_f * plate.L_eff_mm,
+                index=i, z_frac=z_f, z_mm=z_f * plate.L_flow_mm,
                 T_hot_C=sh_m.T_C, T_cold_C=sc_m.T_C, T_wall_C=0.5 * (T_wh + T_wc),
                 P_hot_kPa=Ph_i, P_cold_kPa=Pc_i,
                 x_hot=sh_m.quality, x_cold=sc_m.quality,
@@ -1343,7 +1348,7 @@ def _solve_project_fixed(
             T_wc = sc_m.T_C + (R_conv_c / max(R_tot_loc, 1e-9)) * dT_loc
             z_f = (i + 0.5) / N
             segs_out.append(SegmentResult(
-                index=i, z_frac=z_f, z_mm=z_f * plate.L_eff_mm,
+                index=i, z_frac=z_f, z_mm=z_f * plate.L_flow_mm,
                 T_hot_C=sh_m.T_C, T_cold_C=sc_m.T_C, T_wall_C=0.5 * (T_wh + T_wc),
                 P_hot_kPa=Ph_i, P_cold_kPa=Pc_i,
                 x_hot=sh_m.quality, x_cold=sc_m.quality,
@@ -1837,8 +1842,8 @@ def _solve_project_fixed(
         dp_h_grav_Pa = sum(segs[idx].rho_hot * 9.81 * dz_h[idx] * s_h_seg[idx] for idx in range(N))
         dp_c_grav_Pa = sum(segs[idx].rho_cold * 9.81 * dz_c[idx] * s_c_seg[idx] for idx in range(N))
     else:
-        dp_h_grav_Pa = gravity_pressure_drop_Pa(rho_h_mean, L_eff_m, flow_upward=(flow_info["hot_flow_dir"] == "up")) if (n_pass_h_eff % 2 == 1) else 0.0
-        dp_c_grav_Pa = gravity_pressure_drop_Pa(rho_c_mean, L_eff_m, flow_upward=(flow_info["cold_flow_dir"] == "up")) if (n_pass_c_eff % 2 == 1) else 0.0
+        dp_h_grav_Pa = gravity_pressure_drop_Pa(rho_h_mean, L_flow_m, flow_upward=(flow_info["hot_flow_dir"] == "up")) if (n_pass_h_eff % 2 == 1) else 0.0
+        dp_c_grav_Pa = gravity_pressure_drop_Pa(rho_c_mean, L_flow_m, flow_upward=(flow_info["cold_flow_dir"] == "up")) if (n_pass_c_eff % 2 == 1) else 0.0
 
     dp_hot = PressureDropBreakdown(
         friction_kPa=dp_h_fric_Pa / 1000.0,
@@ -1894,8 +1899,8 @@ def _solve_project_fixed(
 
     # Hold-up volumes (L), exact density-integrated fluid/refrigerant charge (kg), dry/wet weight (kg)
     pack_m = asm.n_thermal_plates * asm.plate_pitch_mm(plate.b_mm, plate.delta, plate.b_cold_mm if plate.asymmetric else None) * 1e-3
-    vol_ch_h_m3 = asm.n_channels_hot * A_ch_h * L_eff_m
-    vol_ch_c_m3 = asm.n_channels_cold * A_ch_c * L_eff_m
+    vol_ch_h_m3 = asm.n_channels_hot * plate.hot_channel.active_volume_ml * 1e-6
+    vol_ch_c_m3 = asm.n_channels_cold * plate.cold_channel.active_volume_ml * 1e-6
     vol_port_h_m3 = 2.0 * plate.hot_channel.A_port_m2 * pack_m * 0.5
     vol_port_c_m3 = 2.0 * plate.cold_channel.A_port_m2 * pack_m * 0.5
     vol_h_L = (vol_ch_h_m3 + vol_port_h_m3) * 1000.0
@@ -1948,7 +1953,7 @@ def _solve_project_fixed(
     mech_diag = compute_mechanical_hydraulics(
         dp_h_fric_Pa, dp_c_fric_Pa,
         plate.hot_channel.De_mm * 1e-3, plate.cold_channel.De_mm * 1e-3,
-        n_pass_h_eff * L_eff_m, n_pass_c_eff * L_eff_m,
+        n_pass_h_eff * L_flow_m, n_pass_c_eff * L_flow_m,
         0.5 * (st_h_in.rho + st_h_out.rho), v_port_h,
         0.5 * (st_c_in.rho + st_c_out.rho), v_port_c,
         st_h_in.phase, st_c_in.phase,
@@ -2252,7 +2257,7 @@ def _solve_project_fixed(
                 longo_comparison[side] = compare_condensation(
                     inlet=inlet, outlet=outlet, G=fluxes[0],
                     dh_m=diameter_mm("LongoCond2015", plate.side_geometry(side))*.001,
-                    length_m=L_eff_m, area_ratio=area_ratio(plate), samples=samples)
+                    length_m=L_flow_m, area_ratio=area_ratio(plate), samples=samples)
             except (ValueError, ArithmeticError) as exc:
                 longo_comparison[side] = LongoComparison(f"整体判据对照不可用（{exc}）")
 

@@ -173,12 +173,19 @@ class PlateLibraryEntry:
             "exchanger_type": self.exchanger_type,
             "plate": self.plate.to_dict(),
         }
-        # Preserve calibration bindings created before optional active volumes existed.
+        # Preserve calibration bindings created before optional active volumes / port-area model existed.
         for key in ("channel_volume_ml", "channel_volume_cold_ml"):
             if payload["plate"][key] == 0:
                 del payload["plate"][key]
             else:
                 payload["plate"][key] = float(payload["plate"][key])
+        if (payload["plate"].get("area_model") or "core_rect") == "core_rect":
+            for key in ("area_model", "port_zone_eta", "port_collar_mm"):
+                payload["plate"].pop(key, None)
+        else:
+            payload["plate"]["area_model"] = str(payload["plate"]["area_model"])
+            payload["plate"]["port_zone_eta"] = float(payload["plate"].get("port_zone_eta", 0.80))
+            payload["plate"]["port_collar_mm"] = float(payload["plate"].get("port_collar_mm", 5.0))
         raw = json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         return hashlib.sha256(raw).hexdigest()
 
@@ -242,15 +249,17 @@ def default_open_templates() -> list[PlateLibraryEntry]:
                 name="Open-BPHE-S200 (紧凑小板)",
                 L_p=206.0, W_p=76.0, b_press=1.80, pitch=6.50,
                 beta=45.0, delta=0.40, D_port=20.0, w_edge=3.0, kb=0.90, material="SUS316L",
+                area_model="bphe_port_net",
             ),
             exchanger_type="brazed", duty_tags="小冷量蒸发/冷凝/生活热水", n_min=10, n_max=80, P_design_MPa=3.0,
-            notes="通用紧凑型钎焊参考板型（单片约 0.014 m²）", is_builtin=True,
+            notes="通用紧凑型钎焊参考板型（单片约 0.016 m²，含角孔周边人字纹）", is_builtin=True,
         ),
         PlateLibraryEntry(
             plate=PlateGeometry(
                 name="Open-BPHE-M310-H (中高角度)",
                 L_p=310.0, W_p=112.0, b_press=2.00, pitch=7.00,
                 beta=60.0, delta=0.40, D_port=28.0, w_edge=3.2, kb=0.90, material="SUS316L",
+                area_model="bphe_port_net",
             ),
             exchanger_type="brazed", duty_tags="热泵蒸发器/冷凝器/高NTU", n_min=12, n_max=120, P_design_MPa=4.5,
             notes="通用中型高θ角钎焊参考板型（高传热系数，适合两相制冷剂）", is_builtin=True,
@@ -260,6 +269,7 @@ def default_open_templates() -> list[PlateLibraryEntry]:
                 name="Open-BPHE-M310-L (中低角度)",
                 L_p=310.0, W_p=112.0, b_press=2.10, pitch=7.20,
                 beta=35.0, delta=0.40, D_port=28.0, w_edge=3.2, kb=0.92, material="SUS316L",
+                area_model="bphe_port_net",
             ),
             exchanger_type="brazed", duty_tags="液-液/防冻液/低压降", n_min=12, n_max=120, P_design_MPa=3.0,
             notes="通用中型低θ角钎焊参考板型（适合高黏度乙二醇/丙二醇溶液）", is_builtin=True,
@@ -269,15 +279,17 @@ def default_open_templates() -> list[PlateLibraryEntry]:
                 name="Open-BPHE-L526-M (中大型通用)",
                 L_p=526.0, W_p=246.0, b_press=2.00, pitch=7.00,
                 beta=45.0, delta=0.45, D_port=54.0, w_edge=3.5, kb=0.90, material="SUS316L",
+                area_model="bphe_port_net",
             ),
             exchanger_type="brazed", duty_tags="冷水机组/水-丙二醇/蒸发/冷凝", n_min=16, n_max=180, P_design_MPa=3.0,
-            notes="通用中大型 45° 钎焊参考板型（单片约 0.12 m²）", is_builtin=True,
+            notes="通用中大型 45° 钎焊参考板型（单片约 0.13 m²，含角孔周边人字纹）", is_builtin=True,
         ),
         PlateLibraryEntry(
             plate=PlateGeometry(
                 name="Open-BPHE-L526-H (中大型蒸发冷凝)",
                 L_p=526.0, W_p=246.0, b_press=2.00, pitch=7.00,
                 beta=60.0, delta=0.45, D_port=48.0, w_edge=3.5, kb=0.90, material="SUS316L",
+                area_model="bphe_port_net",
             ),
             exchanger_type="brazed", duty_tags="R410A/R32 蒸发器与冷凝器", n_min=16, n_max=160, P_design_MPa=4.5,
             notes="通用中大型高θ角 4.5 MPa 制冷专用参考板型", is_builtin=True,
@@ -287,9 +299,10 @@ def default_open_templates() -> list[PlateLibraryEntry]:
                 name="Open-BPHE-XL620 (大型大流量)",
                 L_p=620.0, W_p=280.0, b_press=2.30, pitch=8.00,
                 beta=45.0, delta=0.50, D_port=68.0, w_edge=4.0, kb=0.92, material="SUS316L",
+                area_model="bphe_port_net",
             ),
             exchanger_type="brazed", duty_tags="大型冷水机组/大流量载冷剂", n_min=20, n_max=220, P_design_MPa=3.0,
-            notes="通用大型大角孔钎焊参考板型（单片约 0.16 m²）", is_builtin=True,
+            notes="通用大型大角孔钎焊参考板型（单片约 0.18 m²，含角孔周边人字纹）", is_builtin=True,
         ),
         PlateLibraryEntry(
             plate=PlateGeometry(
@@ -315,6 +328,7 @@ def default_open_templates() -> list[PlateLibraryEntry]:
                 L_p=526.0, W_p=246.0, b_press=2.60, pitch=7.50,
                 beta=45.0, delta=0.45, D_port=54.0, w_edge=3.5, kb=0.92, material="SUS316L",
                 asymmetric=True, b_press_cold=1.45, pitch_cold=6.50, beta_cold=60.0, kb_cold=0.88, D_port_cold=36.0,
+                area_model="bphe_port_net",
             ),
             exchanger_type="brazed", duty_tags="非对称蒸发器/宽水侧窄冷媒/低充注", n_min=16, n_max=160, P_design_MPa=4.5,
             notes="非对称宽窄通道参考板型（热侧宽流道降压降，冷侧窄流道提质流与传热）", is_builtin=True,
@@ -353,6 +367,7 @@ def default_open_templates() -> list[PlateLibraryEntry]:
                 name="Open-BPHE-CO2-HP310 (CO2超临界12MPa)",
                 L_p=320.0, W_p=115.0, b_press=1.60, pitch=6.00,
                 beta=60.0, delta=0.60, D_port=24.0, w_edge=4.0, kb=0.88, material="SUS316L",
+                area_model="bphe_port_net",
             ),
             exchanger_type="brazed", duty_tags="CO2跨临界气冷器/超临界热泵", n_min=12, n_max=100, P_design_MPa=12.0,
             notes="通用高压 CO2 跨临界厚板钎焊参考板型（δ=0.60 mm，承压 12 MPa）", is_builtin=True,
@@ -796,6 +811,7 @@ class PlateLibrary:
                 "calib_base_corr_hot", "calib_base_corr_cold",
                 "custom_C", "custom_m", "custom_n", "custom_K1", "custom_n1", "calib_mape_pct", "calib_note",
                 "duty_tags", "notes", "channel_volume_ml", "channel_volume_cold_ml",
+                "area_model", "port_zone_eta", "port_collar_mm",
             ])
             for e in self.entries:
                 p = e.plate
@@ -811,6 +827,7 @@ class PlateLibrary:
                     e.calib_base_corr_hot, e.calib_base_corr_cold,
                     e.custom_C, e.custom_m, e.custom_n, e.custom_K1, e.custom_n1, e.calib_mape_pct, e.calib_note,
                     e.duty_tags, e.notes, p.channel_volume_ml, p.channel_volume_cold_ml,
+                    p.normalized_area_model, p.port_zone_eta, p.port_collar_mm,
                 ])
         return out
 
@@ -938,6 +955,8 @@ class PlateLibrary:
                 ("frac_H", ("frac_H",), 1.0, "frac_H"),
                 ("frac_M", ("frac_M",), 1.0, "frac_M"),
                 ("frac_L", ("frac_L",), 1.0, "frac_L"),
+                ("port_zone_eta", ("port_zone_eta", "角孔参与系数"), 1.0, "port_zone_eta"),
+                ("port_collar_mm", ("port_collar_mm", "角孔封边环宽"), len_k, "port_collar_mm"),
             ):
                 pres, val = _opt_float(keys, label)
                 if pres:
@@ -945,6 +964,9 @@ class PlateLibrary:
 
             if ang_present:
                 geom_updates["angle_convention"] = ang_conv
+            am_pres, am_val = _opt_str(("area_model", "面积口径"))
+            if am_pres:
+                geom_updates["area_model"] = am_val.strip().lower()
             mat_pres, mat_val = _opt_str(("material", "材料"))
             if mat_pres:
                 geom_updates["material"] = mat_val
@@ -1092,6 +1114,9 @@ class PlateLibrary:
                                 frac_H=float(geom_updates.get("frac_H", 0.50)),
                                 frac_M=float(geom_updates.get("frac_M", 0.0)),
                                 frac_L=float(geom_updates.get("frac_L", 0.50)),
+                                area_model=str(geom_updates.get("area_model", "core_rect")),
+                                port_zone_eta=float(geom_updates.get("port_zone_eta", 0.80)),
+                                port_collar_mm=float(geom_updates.get("port_collar_mm", 5.0)),
                             )
                             base_pdes = (
                                 matched_existing.P_design_MPa

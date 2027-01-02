@@ -408,7 +408,7 @@ def eval_condensation(
         h_lo = eval_single_phase(base, plate, st_l, G_kg_m2s, settings, side=side, apply_calib=False).h
 
     g = 9.81
-    L_m = max(plate.L_eff_mm * 1e-3, 0.1)
+    L_m = max(plate.L_flow_mm * 1e-3, 0.1)
     dT_eff = max(0.5, min(40.0, abs(float(dT_film_K))))
     h_nusselt = 0.943 * (
         (sat.rho_l * max(sat.rho_l - sat.rho_g, 1.0) * g * sat.h_fg * (sat.k_l ** 3))

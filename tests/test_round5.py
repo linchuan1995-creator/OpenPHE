@@ -127,6 +127,7 @@ class Round5AuditTests(unittest.TestCase):
     # ------------------------------------------------------------------
     def test_f02_high_dp_bidirectional_mesh_check_on_borderline_dp_failure(self) -> None:
         base = make_template_project("evaporator")
+        base.plate.area_model = "core_rect"
         base.assembly.n_total = 12
         base.operating.hot.flow_value = 2.0
         base.operating.hot.flow_unit = "m³/h"

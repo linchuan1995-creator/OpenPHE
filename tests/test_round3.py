@@ -432,6 +432,7 @@ class TestRoundThree(unittest.TestCase):
         # High dP/P (35%) R410A evaporator: n=48 agrees within ~1% of n=120,
         # and coarse sizing (n_segments=12) automatically upgrades verification mesh to >= 48 segments.
         p = make_template_project("evaporator")
+        p.plate.area_model = "core_rect"
         p.solver.property_backend = "coolprop"
         p.assembly.n_total = 12
         p.operating.hot.flow_value = 2.0

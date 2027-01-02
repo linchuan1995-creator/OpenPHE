@@ -32,7 +32,10 @@
         "beta_L": 30.0,
         "frac_H": 0.5,
         "frac_M": 0.0,
-        "frac_L": 0.5
+        "frac_L": 0.5,
+        "area_model": "bphe_port_net",
+        "port_zone_eta": 0.8,
+        "port_collar_mm": 5.0
       },
       "exchanger_type": "brazed",
       "duty_tags": "用户自建",
@@ -82,7 +85,10 @@
         "beta_L": 30.0,
         "frac_H": 0.5,
         "frac_M": 0.0,
-        "frac_L": 0.5
+        "frac_L": 0.5,
+        "area_model": "bphe_port_net",
+        "port_zone_eta": 0.8,
+        "port_collar_mm": 5.0
       },
       "exchanger_type": "brazed",
       "duty_tags": "小冷量蒸发/冷凝/生活热水",
@@ -132,7 +138,10 @@
         "beta_L": 30.0,
         "frac_H": 0.5,
         "frac_M": 0.0,
-        "frac_L": 0.5
+        "frac_L": 0.5,
+        "area_model": "bphe_port_net",
+        "port_zone_eta": 0.8,
+        "port_collar_mm": 5.0
       },
       "exchanger_type": "brazed",
       "duty_tags": "热泵蒸发器/冷凝器/高NTU",
@@ -182,7 +191,10 @@
         "beta_L": 30.0,
         "frac_H": 0.5,
         "frac_M": 0.0,
-        "frac_L": 0.5
+        "frac_L": 0.5,
+        "area_model": "bphe_port_net",
+        "port_zone_eta": 0.8,
+        "port_collar_mm": 5.0
       },
       "exchanger_type": "brazed",
       "duty_tags": "液-液/防冻液/低压降",
@@ -232,7 +244,10 @@
         "beta_L": 30.0,
         "frac_H": 0.5,
         "frac_M": 0.0,
-        "frac_L": 0.5
+        "frac_L": 0.5,
+        "area_model": "bphe_port_net",
+        "port_zone_eta": 0.8,
+        "port_collar_mm": 5.0
       },
       "exchanger_type": "brazed",
       "duty_tags": "冷水机组/水-丙二醇/蒸发/冷凝",
@@ -282,7 +297,10 @@
         "beta_L": 30.0,
         "frac_H": 0.5,
         "frac_M": 0.0,
-        "frac_L": 0.5
+        "frac_L": 0.5,
+        "area_model": "bphe_port_net",
+        "port_zone_eta": 0.8,
+        "port_collar_mm": 5.0
       },
       "exchanger_type": "brazed",
       "duty_tags": "R410A/R32 蒸发器与冷凝器",
@@ -332,7 +350,10 @@
         "beta_L": 30.0,
         "frac_H": 0.5,
         "frac_M": 0.0,
-        "frac_L": 0.5
+        "frac_L": 0.5,
+        "area_model": "bphe_port_net",
+        "port_zone_eta": 0.8,
+        "port_collar_mm": 5.0
       },
       "exchanger_type": "brazed",
       "duty_tags": "大型冷水机组/大流量载冷剂",
@@ -382,7 +403,8 @@
         "beta_L": 30.0,
         "frac_H": 0.5,
         "frac_M": 0.0,
-        "frac_L": 0.5
+        "frac_L": 0.5,
+        "area_model": "core_rect"
       },
       "exchanger_type": "gasketed",
       "duty_tags": "水-水/暖通空调/化工单相",
@@ -432,7 +454,8 @@
         "beta_L": 30.0,
         "frac_H": 0.5,
         "frac_M": 0.0,
-        "frac_L": 0.5
+        "frac_L": 0.5,
+        "area_model": "core_rect"
       },
       "exchanger_type": "gasketed",
       "duty_tags": "水-水/集中供暖/冷却塔隔离",
@@ -482,7 +505,10 @@
         "beta_L": 30.0,
         "frac_H": 0.5,
         "frac_M": 0.0,
-        "frac_L": 0.5
+        "frac_L": 0.5,
+        "area_model": "bphe_port_net",
+        "port_zone_eta": 0.8,
+        "port_collar_mm": 5.0
       },
       "exchanger_type": "brazed",
       "duty_tags": "非对称蒸发器/宽水侧窄冷媒/低充注",
@@ -532,7 +558,8 @@
         "beta_L": 30.0,
         "frac_H": 0.5,
         "frac_M": 0.0,
-        "frac_L": 0.5
+        "frac_L": 0.5,
+        "area_model": "core_rect"
       },
       "exchanger_type": "gasketed",
       "duty_tags": "非对称混装/油-水/不等流量",
@@ -582,7 +609,8 @@
         "beta_L": 30.0,
         "frac_H": 0.5,
         "frac_M": 0.0,
-        "frac_L": 0.5
+        "frac_L": 0.5,
+        "area_model": "core_rect"
       },
       "exchanger_type": "gasketed",
       "duty_tags": "区域供冷供热/大流量水-水",
@@ -632,7 +660,8 @@
         "beta_L": 30.0,
         "frac_H": 0.5,
         "frac_M": 0.0,
-        "frac_L": 0.5
+        "frac_L": 0.5,
+        "area_model": "core_rect"
       },
       "exchanger_type": "gasketed",
       "duty_tags": "宽流道/高黏度/含纤维/食品浆料",
@@ -682,7 +711,10 @@
         "beta_L": 30.0,
         "frac_H": 0.5,
         "frac_M": 0.0,
-        "frac_L": 0.5
+        "frac_L": 0.5,
+        "area_model": "bphe_port_net",
+        "port_zone_eta": 0.8,
+        "port_collar_mm": 5.0
       },
       "exchanger_type": "brazed",
       "duty_tags": "CO2跨临界气冷器/超临界热泵",
@@ -732,7 +764,8 @@
         "beta_L": 30.0,
         "frac_H": 0.5,
         "frac_M": 0.0,
-        "frac_L": 0.5
+        "frac_L": 0.5,
+        "area_model": "core_rect"
       },
       "exchanger_type": "gasketed",
       "duty_tags": "区域供热/数据中心液冷/海水冷却",

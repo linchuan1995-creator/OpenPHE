@@ -1097,7 +1097,7 @@ export class PHEViewer {
     ctx.strokeStyle = '#cbd5e1';
     ctx.lineWidth = 1;
     ctx.beginPath();
-    ctx.roundRect(sx, sy, sw, 265, 8);
+    ctx.roundRect(sx, sy, sw, 286, 8);
     ctx.fill();
     ctx.stroke();
 
@@ -1109,7 +1109,8 @@ export class PHEViewer {
     const specs = [
       ['换热器类型', isBrazed ? '钎焊式 BPHE' : '可拆垫片式 GPHE'],
       ['外形 L_p × W_p', `${p.L_p} × ${p.W_p} mm`],
-      ['有效流道 L_eff × W_eff', `${d.L_eff_mm || '-'} × ${d.W_eff_mm || '-'} mm`],
+      ['主区 L_eff × W_eff', `${d.L_eff_mm || '-'} × ${d.W_eff_mm || '-'} mm`],
+      ['沿程流路 L_flow / 口径', `${d.L_flow_mm || d.L_eff_mm || '-'} mm (${d.area_model === 'bphe_port_net' ? '含角孔带' : '主区'})`],
       ['角孔直径 D_port', `${p.D_port} mm`],
       ['人字波纹角 β', p.asymmetric ? `热 ${p.beta}° / 冷 ${p.beta_cold}°` : `${p.beta}°`],
       ['波高 h / 节距 P / 板厚 δ', `${p.b_press} / ${p.pitch} / ${p.delta} mm`],
