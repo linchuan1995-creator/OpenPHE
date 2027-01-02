@@ -1,0 +1,12 @@
+{
+  "git_sha": "30abce48203eb32c907b67aeab3fe96f9043ea15",
+  "os": "Windows-11-10.0.26300-SP0",
+  "python": "3.12.9",
+  "openphe_version": "0.1.9",
+  "coolprop_version": "8.1.0",
+  "refprop_available": true,
+  "refprop_version": "10.0",
+  "refprop_dir": "C:\\Program Files (x86)\\REFPROP",
+  "status_summary": "物性引擎: NIST REFPROP 10.0（强制优先）",
+  "dry_run_coolprop_only": false
+}

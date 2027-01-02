@@ -1,0 +1,11 @@
+case_id,backend_cold_rp,backend_hot_rp,backend_cold_cp,Q_rp_kW,Q_cp_kW,dQ_pct,dPc_rp_kPa,dPc_cp_kPa,ddPc_pct,Tout_rp_C,Tout_cp_C,SH_rp_K,SH_cp_K,phase_rp,phase_cp,conv_rp,conv_cp,fallback_count,elapsed_rp_s,elapsed_cp_s
+legacy_46_12_025,REFPROP 10.0,CoolProp INCOMP,CoolProp,37.886454,37.886497,-0.0001,8.2946,8.2964,-0.0213,11.6762,11.6762,10.6897,10.6899,vapor,vapor,True,True,0,2.04,1.384
+legacy_24_8_040,REFPROP 10.0,CoolProp INCOMP,CoolProp,39.972004,39.979077,-0.0177,47.0332,47.06,-0.0569,-4.1493,-4.1531,,,two_phase,two_phase,True,True,0,1.321,1.22
+legacy_46_12_010,REFPROP 10.0,CoolProp INCOMP,CoolProp,15.164059,15.164083,-0.0002,1.5958,1.5961,-0.0164,11.9944,11.9944,10.1931,10.1931,vapor,vapor,True,True,0,8.548,3.919
+legacy_24_18_015,REFPROP 10.0,CoolProp INCOMP,CoolProp,23.580918,23.580958,-0.0002,11.1982,11.1994,-0.0108,17.948,17.948,17.3179,17.318,vapor,vapor,True,True,0,6.197,3.416
+large_wet_plate_d88,REFPROP 10.0,CoolProp INCOMP,CoolProp,212.946153,212.972309,-0.0123,64.0377,64.0742,-0.0569,-6.6792,-6.6848,,,two_phase,two_phase,True,True,0,1.135,1.515
+large_near_sat_plate_d88,REFPROP 10.0,CoolProp INCOMP,CoolProp,187.830598,187.840503,-0.0053,49.2839,49.3044,-0.0417,-4.4717,-4.4746,,,two_phase,two_phase,True,True,0,2.334,2.451
+large_sh_plate_d88,REFPROP 10.0,CoolProp INCOMP,CoolProp,152.781274,152.782333,-0.0007,15.5442,15.5497,-0.0352,4.7719,4.7726,4.6934,4.6948,vapor,vapor,True,True,0,2.319,1.822
+large_sh_proj_d88,REFPROP 10.0,CoolProp INCOMP,CoolProp,148.744043,148.746435,-0.0016,15.3548,15.3611,-0.0404,0.4386,0.4406,0.3371,0.34,vapor,vapor,True,True,0,1.656,2.055
+large_sh_plate_off,REFPROP 10.0,CoolProp INCOMP,CoolProp,153.724677,153.725724,-0.0007,15.3184,15.3236,-0.0337,5.8032,5.8035,5.6965,5.6975,vapor,vapor,True,True,0,3.31,3.534
+large_dp_plate_d88,REFPROP 10.0,CoolProp INCOMP,CoolProp,239.407671,239.407504,0.0001,47.7037,47.7181,-0.0302,8.5723,8.5727,12.8049,12.8073,vapor,vapor,True,True,0,3.839,3.846
