@@ -258,6 +258,7 @@ class TestRoundFour(unittest.TestCase):
     # --- P1-4: Adaptive high-dP mesh check removes 47 vs 48 segment threshold flip ---
     def test_p1_4_adaptive_mesh_refinement_eliminates_47_vs_48_flip(self) -> None:
         base = make_template_project("evaporator")
+        base.plate.area_model = "core_rect"
         base.solver.property_backend = "coolprop"
         base.assembly.n_total = 12
         base.operating.hot.flow_value = 2.0

@@ -204,6 +204,20 @@ class TestBPHEPortAreaModel(unittest.TestCase):
         self.assertAlmostEqual(p_out.port_collar_mm, 4.5, places=4)
         self.assertIn("bphe_port_net", panel.lbl_plate_derived.text())
 
+    def test_builtin_bphe_defaults_to_port_net_and_gphe_stays_core_rect(self) -> None:
+        from openphe.models.plate_library import default_open_templates
+        from openphe.models.project import make_template_project
+
+        for key in ("glycol_chiller", "evaporator", "condenser", "asym_evaporator"):
+            proj = make_template_project(key)
+            self.assertEqual(proj.plate.normalized_area_model, "bphe_port_net", key)
+        gphe = make_template_project("gasketed_water")
+        self.assertEqual(gphe.plate.normalized_area_model, "core_rect")
+
+        for entry in default_open_templates():
+            expected = "bphe_port_net" if entry.exchanger_type == "brazed" else "core_rect"
+            self.assertEqual(entry.plate.normalized_area_model, expected, entry.plate.name)
+
 
 if __name__ == "__main__":
     unittest.main()

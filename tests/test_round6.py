@@ -362,6 +362,7 @@ class Round6AuditTests(unittest.TestCase):
     # ------------------------------------------------------------------
     def test_r6_09_low_dp_zero_margin_boundary_refines_consistently(self) -> None:
         p_base = make_template_project("glycol_chiller")
+        p_base.plate.area_model = "core_rect"
         p_base.solver.property_backend = "coolprop"
         req = SizingRequest(
             target_mode="Q_kW", target_value=196.850, safety_margin_pct=0.0,

@@ -91,6 +91,7 @@ class TestRC1(unittest.TestCase):
         self.assertLess(abs(st_pq.T_C - st_hp.T_C), 0.01)
         # Condenser N=40 should solve fast (< 15s, down from 80s)
         p = make_template_project("condenser")
+        p.plate.area_model = "core_rect"
         t0 = time.perf_counter()
         r = solve_project(p, eng)
         dt = time.perf_counter() - t0
