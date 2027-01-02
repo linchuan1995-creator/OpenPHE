@@ -173,12 +173,19 @@ class PlateLibraryEntry:
             "exchanger_type": self.exchanger_type,
             "plate": self.plate.to_dict(),
         }
-        # Preserve calibration bindings created before optional active volumes existed.
+        # Preserve calibration bindings created before optional active volumes / port-area model existed.
         for key in ("channel_volume_ml", "channel_volume_cold_ml"):
             if payload["plate"][key] == 0:
                 del payload["plate"][key]
             else:
                 payload["plate"][key] = float(payload["plate"][key])
+        if (payload["plate"].get("area_model") or "core_rect") == "core_rect":
+            for key in ("area_model", "port_zone_eta", "port_collar_mm"):
+                payload["plate"].pop(key, None)
+        else:
+            payload["plate"]["area_model"] = str(payload["plate"]["area_model"])
+            payload["plate"]["port_zone_eta"] = float(payload["plate"].get("port_zone_eta", 0.80))
+            payload["plate"]["port_collar_mm"] = float(payload["plate"].get("port_collar_mm", 5.0))
         raw = json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         return hashlib.sha256(raw).hexdigest()
 
@@ -796,6 +803,7 @@ class PlateLibrary:
                 "calib_base_corr_hot", "calib_base_corr_cold",
                 "custom_C", "custom_m", "custom_n", "custom_K1", "custom_n1", "calib_mape_pct", "calib_note",
                 "duty_tags", "notes", "channel_volume_ml", "channel_volume_cold_ml",
+                "area_model", "port_zone_eta", "port_collar_mm",
             ])
             for e in self.entries:
                 p = e.plate
@@ -811,6 +819,7 @@ class PlateLibrary:
                     e.calib_base_corr_hot, e.calib_base_corr_cold,
                     e.custom_C, e.custom_m, e.custom_n, e.custom_K1, e.custom_n1, e.calib_mape_pct, e.calib_note,
                     e.duty_tags, e.notes, p.channel_volume_ml, p.channel_volume_cold_ml,
+                    p.normalized_area_model, p.port_zone_eta, p.port_collar_mm,
                 ])
         return out
 
@@ -938,6 +947,8 @@ class PlateLibrary:
                 ("frac_H", ("frac_H",), 1.0, "frac_H"),
                 ("frac_M", ("frac_M",), 1.0, "frac_M"),
                 ("frac_L", ("frac_L",), 1.0, "frac_L"),
+                ("port_zone_eta", ("port_zone_eta", "角孔参与系数"), 1.0, "port_zone_eta"),
+                ("port_collar_mm", ("port_collar_mm", "角孔封边环宽"), len_k, "port_collar_mm"),
             ):
                 pres, val = _opt_float(keys, label)
                 if pres:
@@ -945,6 +956,9 @@ class PlateLibrary:
 
             if ang_present:
                 geom_updates["angle_convention"] = ang_conv
+            am_pres, am_val = _opt_str(("area_model", "面积口径"))
+            if am_pres:
+                geom_updates["area_model"] = am_val.strip().lower()
             mat_pres, mat_val = _opt_str(("material", "材料"))
             if mat_pres:
                 geom_updates["material"] = mat_val
@@ -1092,6 +1106,9 @@ class PlateLibrary:
                                 frac_H=float(geom_updates.get("frac_H", 0.50)),
                                 frac_M=float(geom_updates.get("frac_M", 0.0)),
                                 frac_L=float(geom_updates.get("frac_L", 0.50)),
+                                area_model=str(geom_updates.get("area_model", "core_rect")),
+                                port_zone_eta=float(geom_updates.get("port_zone_eta", 0.80)),
+                                port_collar_mm=float(geom_updates.get("port_collar_mm", 5.0)),
                             )
                             base_pdes = (
                                 matched_existing.P_design_MPa

@@ -121,6 +121,21 @@ class StructurePanel(QWidget):
         self.sp_Lh = _dspin(0.0, 1400.0, 1, 5.0, 0.0)
         self.sp_Lh.setSpecialValueText("自动估算")
 
+        self.cmb_area_model = QComboBox()
+        self.cmb_area_model.addItem("仅中心主区 (L_eff×W_eff, 保守/GPHE)", "core_rect")
+        self.cmb_area_model.addItem("BPHE 含角孔周边人字纹净面积", "bphe_port_net")
+        self.cmb_area_model.setToolTip(
+            "BPHE 钎焊板无垫片槽，左右角孔之间及角孔外围同样铺满人字波纹。\n"
+            "开启后按净板面扣除 4 角孔及封边环计算角孔周边净人字纹面积，并乘以参与系数 η_port；\n"
+            "沿程摩擦压降仍按孔心距 L_flow 解耦计算，避免重复放大压降。"
+        )
+        self.lbl_port_eta = QLabel("角孔周边参与系数 η_port:")
+        self.sp_port_eta = _dspin(0.0, 1.0, 2, 0.05, 0.80)
+        self.sp_port_eta.setToolTip("角孔周边人字纹的热力有效参与系数（0=仅主区，0.75~0.85 工程常用，1.0=全几何净面积）")
+        self.lbl_port_collar = QLabel("角孔封边环宽 (mm):")
+        self.sp_port_collar = _dspin(0.0, 30.0, 1, 0.5, 5.0)
+        self.sp_port_collar.setToolTip("角孔周边的平环/钎焊密封环径向宽度（常规 BPHE 约 4~6 mm）")
+
         pf.addRow("型号标注:", self.ed_plate_name)
         lib_row = QHBoxLayout()
         self.btn_open_lib = QPushButton("打开开放板片库...")
@@ -147,6 +162,9 @@ class StructurePanel(QWidget):
         pf.addRow("板片材料:", self.cmb_mat)
         pf.addRow("垂直角孔中心距 L_v (mm):", self.sp_Lv)
         pf.addRow("水平角孔中心距 L_h (mm):", self.sp_Lh)
+        pf.addRow("有效面积口径:", self.cmb_area_model)
+        pf.addRow(self.lbl_port_eta, self.sp_port_eta)
+        pf.addRow(self.lbl_port_collar, self.sp_port_collar)
         pf.addRow("单片面积覆盖 (m²):", self.sp_A_ovr)
         pf.addRow("有效长度指定 L_eff (mm):", self.sp_L_ovr)
         pf.addRow("有效宽度指定 W_eff (mm):", self.sp_W_ovr)
@@ -332,11 +350,26 @@ class StructurePanel(QWidget):
         self.sp_npc.valueChanged.connect(self._sync_vertical_flow_dirs)
         self.chk_asym.toggled.connect(self._on_asym_toggled)
         self.chk_mix.toggled.connect(self._on_mix_toggled)
+        self.cmb_area_model.currentIndexChanged.connect(self._on_area_model_changed)
+        self.sp_port_eta.valueChanged.connect(self._on_changed)
+        self.sp_port_collar.valueChanged.connect(self._on_changed)
 
         self._sync_exchanger_type_visibility()
         self._sync_asym_visibility()
         self._sync_mix_visibility()
+        self._sync_area_model_visibility()
         self._refresh_derived()
+
+    def _on_area_model_changed(self) -> None:
+        self._sync_area_model_visibility()
+        if not self._loading:
+            self._refresh_derived()
+            self.structureChanged.emit()
+
+    def _sync_area_model_visibility(self) -> None:
+        is_port_net = str(self.cmb_area_model.currentData() or "core_rect") == "bphe_port_net"
+        for w in (self.lbl_port_eta, self.sp_port_eta, self.lbl_port_collar, self.sp_port_collar):
+            w.setVisible(is_port_net)
 
     def _sync_vertical_flow_dirs(self) -> None:
         if self._loading:
@@ -503,6 +536,11 @@ class StructurePanel(QWidget):
             self.sp_W_ovr.setValue(p.W_eff_override)
             self.sp_Lv.setValue(p.L_v_port)
             self.sp_Lh.setValue(p.L_h_port)
+            idx_am = self.cmb_area_model.findData(p.normalized_area_model)
+            self.cmb_area_model.setCurrentIndex(max(0, idx_am))
+            self.sp_port_eta.setValue(float(p.port_zone_eta))
+            self.sp_port_collar.setValue(float(p.port_collar_mm))
+            self._sync_area_model_visibility()
 
             self.chk_asym.setChecked(p.asymmetric)
             self.sp_bpress_c.setValue(p.b_press_cold)
@@ -570,21 +608,24 @@ class StructurePanel(QWidget):
                 f"【非对称通道】截面积比 A_h/A_c = {p.channel_area_ratio:.2f} | 展开系数 Φ={p.Phi:.4f}{conv_note}\n"
                 f"热侧: b_h={ch_h.b_mm:.2f} mm | De_h={ch_h.De_mm:.2f} mm | A_ch={ch_h.A_channel_m2*1e6:.1f} mm²\n"
                 f"冷侧: b_c={ch_c.b_mm:.2f} mm | De_c={ch_c.De_mm:.2f} mm | A_ch={ch_c.A_channel_m2*1e6:.1f} mm²\n"
-                f"有效尺寸 {p.L_eff_mm:.1f}×{p.W_eff_mm:.1f} mm | 单片面积 {p.A_plate_m2:.4f} m²"
+                f"主区尺寸 {p.L_eff_mm:.1f}×{p.W_eff_mm:.1f} mm | 流路 L_flow={p.L_flow_mm:.1f} mm | 单片面积 {p.A_plate_m2:.4f} m²"
             )
         else:
             txt = (
                 f"半幅 a={p.amplitude_mm:.2f} mm | X={p.X:.3f} | 展开系数 Φ={p.Phi:.4f}{cat_note}{conv_note}\n"
                 f"平均间隙 b={p.b_mm:.2f} mm | 当量直径 De={p.De_mm:.2f} mm\n"
-                f"有效尺寸 {p.L_eff_mm:.1f}×{p.W_eff_mm:.1f} mm | 单片面积 {p.A_plate_m2:.4f} m²\n"
+                f"主区尺寸 {p.L_eff_mm:.1f}×{p.W_eff_mm:.1f} mm | 流路 L_flow={p.L_flow_mm:.1f} mm | 单片面积 {p.A_plate_m2:.4f} m²\n"
                 f"单流道截面积 {p.A_channel_m2 * 1e6:.1f} mm² | 导热系数 {p.k_wall:.1f} W/(m·K)"
             )
+        txt += f"\n面积口径：{p.area_source} | 投影 {p.A_core_proj_m2:.4f} + {p.A_port_band_eff_m2:.4f} = {p.A_proj_m2:.4f} m²"
         txt += f"\n净间隙来源：{ch_h.b_source}"
         if p.asymmetric:
             txt += f"（热） / {ch_c.b_source}（冷）"
         txt += f"\nΦ 来源 (热/冷)：{ch_h.phi_source} / {ch_c.phi_source}"
         txt += f"\n单流道有效区 (热/冷)：{ch_h.active_volume_ml:.4f} / {ch_c.active_volume_ml:.4f} mL"
         warns = p.validate()
+        if not a.is_brazed and p.normalized_area_model == "bphe_port_net":
+            warns = list(warns) + ["GPHE 角孔外围多为垫片与导流区，建议改用 core_rect 或降低 η_port"]
         if warns:
             txt += "\n⚠ " + "；".join(warns[:2])
         self.lbl_plate_derived.setText(txt)
@@ -629,6 +670,9 @@ class StructurePanel(QWidget):
             W_eff_override=self.sp_W_ovr.value(),
             L_v_port=self.sp_Lv.value(),
             L_h_port=self.sp_Lh.value(),
+            area_model=str(self.cmb_area_model.currentData() or "core_rect"),
+            port_zone_eta=self.sp_port_eta.value(),
+            port_collar_mm=self.sp_port_collar.value(),
             asymmetric=asym,
             b_press_cold=self.sp_bpress_c.value() if asym else 0.0,
             pitch_cold=self.sp_pitch_c.value() if asym else 0.0,
@@ -717,6 +761,11 @@ class StructurePanel(QWidget):
             self.sp_W_ovr.setValue(p.W_eff_override)
             self.sp_Lv.setValue(p.L_v_port)
             self.sp_Lh.setValue(p.L_h_port)
+            idx_am = self.cmb_area_model.findData(p.normalized_area_model)
+            self.cmb_area_model.setCurrentIndex(max(0, idx_am))
+            self.sp_port_eta.setValue(float(p.port_zone_eta))
+            self.sp_port_collar.setValue(float(p.port_collar_mm))
+            self._sync_area_model_visibility()
 
             self.chk_asym.setChecked(p.asymmetric)
             self.sp_bpress_c.setValue(p.b_press_cold)

@@ -144,6 +144,13 @@ function projectToForm(proj) {
     $('p-kb').value = p.kb;
     $('p-wedge').value = p.w_edge;
     $('p-material').value = p.material;
+    if ($('p-area-model')) {
+      const am = (p.area_model === 'bphe_port_net') ? 'bphe_port_net' : 'core_rect';
+      $('p-area-model').value = am;
+      if ($('port-area-box')) $('port-area-box').style.display = am === 'bphe_port_net' ? '' : 'none';
+    }
+    if ($('p-port-eta')) $('p-port-eta').value = p.port_zone_eta ?? 0.80;
+    if ($('p-port-collar')) $('p-port-collar').value = p.port_collar_mm ?? 5.0;
 
     $('p-asym').checked = !!p.asymmetric;
     $('asym-box').style.display = p.asymmetric ? '' : 'none';
@@ -287,6 +294,19 @@ function formToProject() {
   p.kb = parseFloat($('p-kb').value) || 1.0;
   p.w_edge = parseFloat($('p-wedge').value) || 4.0;
   p.material = $('p-material').value;
+  if ($('p-area-model')) {
+    p.area_model = $('p-area-model').value === 'bphe_port_net' ? 'bphe_port_net' : 'core_rect';
+  }
+  if ($('p-port-eta')) {
+    const eta = Number($('p-port-eta').value);
+    if (!Number.isFinite(eta) || eta < 0 || eta > 1) throw new Error('角孔周边参与系数 η_port 必须在 0 至 1 之间');
+    p.port_zone_eta = eta;
+  }
+  if ($('p-port-collar')) {
+    const col = Number($('p-port-collar').value);
+    if (!Number.isFinite(col) || col < 0 || col > 30) throw new Error('角孔封边环宽必须在 0 至 30 mm 之间');
+    p.port_collar_mm = col;
+  }
 
   p.asymmetric = $('p-asym').checked;
   function volume(id) {
@@ -327,11 +347,19 @@ function formToProject() {
   if (a.library_source_plate && prevPlate) {
     const geomKeys = [
       'name', 'L_p', 'W_p', 'L_eff_override', 'W_eff_override', 'b_press', 'pitch', 'beta',
-      'delta', 'D_port', 'kb', 'comp_pitch_mm', 'channel_volume_ml', 'channel_volume_cold_ml', 'w_edge', 'material', 'asymmetric', 'b_press_cold', 'pitch_cold',
+      'delta', 'D_port', 'kb', 'comp_pitch_mm', 'channel_volume_ml', 'channel_volume_cold_ml', 'w_edge', 'material',
+      'area_model', 'port_zone_eta', 'port_collar_mm',
+      'asymmetric', 'b_press_cold', 'pitch_cold',
       'beta_cold', 'kb_cold', 'thermal_mixing', 'beta_H', 'beta_L', 'frac_H', 'frac_M', 'frac_L',
     ];
     const plateChanged = a.exchanger_type !== prevType || geomKeys.some((k) => {
-      const nv = p[k], ov = prevPlate[k] ?? (k.startsWith('channel_volume_') ? 0 : undefined);
+      const nv = p[k], ov = prevPlate[k] ?? (
+        k.startsWith('channel_volume_') ? 0
+          : k === 'area_model' ? 'core_rect'
+          : k === 'port_zone_eta' ? 0.80
+          : k === 'port_collar_mm' ? 5.0
+          : undefined
+      );
       return (typeof nv === 'number' && typeof ov === 'number')
         ? Math.abs(nv - ov) > 1e-12
         : String(nv ?? '') !== String(ov ?? '');
@@ -483,19 +511,26 @@ function renderDerivedGeometry(d) {
   state.derived = d;
   if ($('p-Leff') && d.L_eff_mm) $('p-Leff').placeholder = `自动: ${d.L_eff_mm} mm`;
   if ($('p-Weff') && d.W_eff_mm) $('p-Weff').placeholder = `自动: ${d.W_eff_mm} mm`;
+  const areaLine = d.area_model === 'bphe_port_net'
+    ? `<div>投影拆解: 主区 ${d.A_core_proj_m2} + 角孔带 ${d.A_port_band_eff_m2} = ${d.A_proj_m2} m²</div>`
+    : `<div>投影面积: ${d.A_proj_m2 ?? '-'} m² (${escapeHtml(d.area_source || 'core_rect')})</div>`;
+  const flowLine = (d.L_flow_mm && d.L_flow_mm !== d.L_eff_mm)
+    ? `<div>主区/流路: ${d.L_eff_mm} / ${d.L_flow_mm} × ${d.W_eff_mm} mm</div>`
+    : `<div>有效流道: ${d.L_eff_mm}×${d.W_eff_mm} mm</div>`;
   $('derived-geo-box').innerHTML = `
     <div>净间隙 b: ${d.b_hot_mm}${d.b_cold_mm !== d.b_hot_mm ? '/' + d.b_cold_mm : ''} mm</div>
     <div>净间隙来源 (热/冷): ${escapeHtml(d.b_hot_source)} / ${escapeHtml(d.b_cold_source)}</div>
     <div>单流道有效区 (热/冷): ${d.active_volume_hot_ml} / ${d.active_volume_cold_ml} mL</div>
     <div>Φ 来源 (热/冷): ${escapeHtml(d.phi_hot_source)} / ${escapeHtml(d.phi_cold_source)}</div>
-    <div>有效流道: ${d.L_eff_mm}×${d.W_eff_mm} mm</div>
+    ${flowLine}
+    ${areaLine}
     <div>当量直径 De (热/冷): ${d.De_hot_mm} / ${d.De_cold_mm} mm</div>
     <div>扩展系数 Φ (热/冷): ${d.Phi_hot} / ${d.Phi_cold}</div>
     <div>单片面积: ${d.A_plate_m2} m²</div>
     <div>总换热面积: ${d.A_total_m2} m²</div>
     <div>流道 (热/冷): ${d.n_channels_hot}/${d.n_channels_cold}</div>
   `;
-  if (viewer) viewer.setState({ project: state.project, derived: d });
+  if (typeof viewer !== 'undefined' && viewer) viewer.setState({ project: state.project, derived: d });
 }
 
 function renderResults(res) {
@@ -1102,14 +1137,24 @@ function bindEvents() {
     const idx = $('sel-quick-plate').value;
     if (idx !== '') applyLibraryEntry(state.plates[parseInt(idx, 10)]);
   };
+  if ($('p-area-model')) {
+    $('p-area-model').onchange = () => {
+      if ($('port-area-box')) {
+        $('port-area-box').style.display = $('p-area-model').value === 'bphe_port_net' ? '' : 'none';
+      }
+      if (!state._programmaticFormFill && typeof viewer !== 'undefined' && viewer && state.project) {
+        try { viewer.setState({ project: formToProject() }); } catch (_) { /* ignore */ }
+      }
+    };
+  }
   [
-    'p-Lp', 'p-Wp', 'p-bpress', 'p-pitch', 'p-beta', 'p-delta', 'p-Dport',
-    'p-wedge', 'p-Lvport', 'p-Lhport', 'p-angle-conv', 'p-type',
+    'p-Lp', 'p-Wp', 'p-h', 'p-pitch', 'p-beta', 'p-delta', 'p-Dport',
+    'p-wedge', 'p-port-eta', 'p-port-collar', 'a-type',
   ].forEach((id) => {
     const el = $(id);
     if (!el) return;
     const syncViewer = () => {
-      if (state._programmaticFormFill || !viewer || !state.project) return;
+      if (state._programmaticFormFill || typeof viewer === 'undefined' || !viewer || !state.project) return;
       try {
         const proj = formToProject();
         viewer.setState({ project: proj });

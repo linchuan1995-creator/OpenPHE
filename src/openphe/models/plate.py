@@ -39,6 +39,9 @@ PLATE_MATERIALS: dict[str, tuple[float, float, float]] = {
 }
 
 
+AREA_MODELS: tuple[str, ...] = ("core_rect", "bphe_port_net")
+
+
 @dataclass(frozen=True)
 class ChannelGeometry:
     """Resolved geometric & hydraulic dimensions for one side (hot or cold channel)."""
@@ -56,10 +59,17 @@ class ChannelGeometry:
     phi_override: float = 0.0   # Optional surface enlargement factor inferred from catalog A_plate
 
     channel_volume_ml: float = 0.0  # active fluid only, excluding ports/headers
+    A_proj_m2: float = 0.0          # Optional effective projected area (m²); 0 -> W_eff * L_eff
+
+    @property
+    def _proj_mm2(self) -> float:
+        if self.A_proj_m2 > 0.0:
+            return self.A_proj_m2 * 1e6
+        return self.W_eff_mm * self.L_eff_mm
 
     @property
     def active_volume_ml(self) -> float:
-        return self.b_mm * self.W_eff_mm * self.L_eff_mm / 1000.0
+        return self.b_mm * self._proj_mm2 / 1000.0
 
     @property
     def amplitude_mm(self) -> float:
@@ -68,7 +78,7 @@ class ChannelGeometry:
     @property
     def b_mm(self) -> float:
         if self.channel_volume_ml > 0:
-            return 1000.0 * self.channel_volume_ml / (self.W_eff_mm * self.L_eff_mm)
+            return 1000.0 * self.channel_volume_ml / max(self._proj_mm2, 1e-6)
         if self.comp_pitch_mm > self.delta_mm + 0.1:
             return max(0.2, self.comp_pitch_mm - self.delta_mm)
         return max(0.2, self.b_press * self.kb)
@@ -165,6 +175,12 @@ class PlateGeometry:
 
     channel_volume_ml: float = 0.0
     channel_volume_cold_ml: float = 0.0
+    # Effective area model:
+    #   "core_rect"     = conservative rectangular core strip L_eff * W_eff (legacy default)
+    #   "bphe_port_net" = BPHE net corrugated area including port-surround chevrons weighted by port_zone_eta
+    area_model: str = "core_rect"
+    port_zone_eta: float = 0.80
+    port_collar_mm: float = 5.0
 
     def volume_errors(self) -> list[str]:
         volumes = (self.channel_volume_ml, self.channel_volume_cold_ml)
@@ -176,7 +192,7 @@ class PlateGeometry:
             return ["冷侧独立净容积仅适用于非对称板片"]
         if self.channel_volume_ml and self.comp_pitch_mm:
             return ["同侧压紧板节距与单流道净容积不能同时指定"]
-        area = self.L_eff_mm * self.W_eff_mm
+        area = self.A_proj_m2 * 1e6
         if not math.isfinite(area) or area <= 0:
             return ["容积反算需要正的有效投影面积"]
         for v in volumes:
@@ -215,8 +231,9 @@ class PlateGeometry:
 
         # With a directly specified gap and catalog area, infer exact Phi = A_plate / A_proj
         phi_ovr = 0.0
-        if (volume > 0 or cp_mm > self.delta + 0.1) and self.A_plate_override > 0.0 and self.A_proj_m2 > 1e-6:
-            ratio = self.A_plate_override / self.A_proj_m2
+        a_proj = self.A_proj_m2
+        if (volume > 0 or cp_mm > self.delta + 0.1) and self.A_plate_override > 0.0 and a_proj > 1e-6:
+            ratio = self.A_plate_override / a_proj
             if 1.02 <= ratio <= 1.55:
                 phi_ovr = ratio
 
@@ -224,7 +241,8 @@ class PlateGeometry:
             side="cold" if s == "cold" else "hot",
             b_press=bp, pitch=pt, beta=bt, kb=kb, D_port=dp,
             W_eff_mm=self.W_eff_mm, L_eff_mm=self.L_eff_mm,
-            channel_volume_ml=volume, comp_pitch_mm=cp_mm, delta_mm=float(self.delta), phi_override=phi_ovr,
+            channel_volume_ml=volume, comp_pitch_mm=cp_mm, delta_mm=float(self.delta),
+            phi_override=phi_ovr, A_proj_m2=a_proj,
         )
 
     @property
@@ -313,8 +331,95 @@ class PlateGeometry:
         return fh * bH + fm * bm + fl * bL
 
     @property
-    def A_proj_m2(self) -> float:
+    def normalized_area_model(self) -> str:
+        raw = (self.area_model or "core_rect").strip().lower()
+        return "bphe_port_net" if raw == "bphe_port_net" else "core_rect"
+
+    @property
+    def A_core_proj_m2(self) -> float:
+        """Projected area of the central rectangular strip L_eff × W_eff (m²)."""
         return (self.L_eff_mm * self.W_eff_mm) * 1e-6
+
+    @property
+    def A_port_band_net_m2(self) -> float:
+        """Geometric net corrugated projected area around/between the 4 corner ports (m²).
+
+        Computed as inside-rim rounded-rectangle area minus the 4 circular port cutouts
+        (including annular brazing collars), minus the central rectangular core strip.
+        Supports asymmetric hot/cold port diameters.
+        """
+        w_in = self.W_eff_mm
+        l_in = max(float(self.L_p) - 2.0 * float(self.w_edge), self.L_eff_mm)
+        d_hot = max(0.0, float(self.D_port))
+        d_cold = (
+            max(0.0, float(self.D_port_cold))
+            if (self.asymmetric and self.D_port_cold > 0.0)
+            else d_hot
+        )
+        d_max = max(d_hot, d_cold)
+        if self.L_h_port > 0.0 and self.L_v_port > 0.0:
+            margin = min(
+                0.5 * max(0.0, float(self.W_p) - float(self.L_h_port)),
+                0.5 * max(0.0, float(self.L_p) - float(self.L_v_port)),
+            )
+            r_corner = max(
+                0.0,
+                min(margin, 0.5 * d_max + 6.0, 0.35 * w_in, 0.35 * l_in) - float(self.w_edge),
+            )
+        else:
+            r_corner = max(0.0, min(0.5 * d_max, 0.25 * w_in, 0.25 * l_in))
+        collar = max(0.0, min(30.0, float(self.port_collar_mm)))
+        a_inside_mm2 = l_in * w_in - (4.0 - math.pi) * (r_corner * r_corner)
+        a_ports_mm2 = (
+            2.0 * 0.25 * math.pi * ((d_hot + 2.0 * collar) ** 2)
+            + 2.0 * 0.25 * math.pi * ((d_cold + 2.0 * collar) ** 2)
+        )
+        a_net_m2 = max(self.A_core_proj_m2, (a_inside_mm2 - a_ports_mm2) * 1e-6)
+        return max(0.0, a_net_m2 - self.A_core_proj_m2)
+
+    @property
+    def A_port_band_eff_m2(self) -> float:
+        """Effective projected area contributed by port-surround chevron regions (m²)."""
+        if self.normalized_area_model != "bphe_port_net":
+            return 0.0
+        eta = max(0.0, min(1.0, float(self.port_zone_eta)))
+        return eta * self.A_port_band_net_m2
+
+    @property
+    def A_proj_m2(self) -> float:
+        return self.A_core_proj_m2 + self.A_port_band_eff_m2
+
+    @property
+    def L_th_equiv_mm(self) -> float:
+        """Area-equivalent projected length A_proj / W_eff (mm)."""
+        return (self.A_proj_m2 * 1e6) / max(self.W_eff_mm, 1e-6)
+
+    @property
+    def L_flow_mm(self) -> float:
+        """Hydraulic / gravity flow path length along one pass (mm).
+
+        Decoupled from heat-transfer area when ``area_model == 'bphe_port_net'`` so adding
+        port-surround chevron area does not artificially double-count frictional length beyond
+        the port-to-port center distance ``L_v_port``.
+        """
+        if self.L_eff_override > 0:
+            return float(self.L_eff_override)
+        if self.normalized_area_model == "bphe_port_net":
+            d_max = max(float(self.D_port), float(self.D_port_cold) if self.asymmetric else 0.0)
+            if self.L_v_port > d_max + 20.0:
+                return float(self.L_v_port)
+            l_in = max(float(self.L_p) - 2.0 * float(self.w_edge), self.L_eff_mm)
+            return max(self.L_eff_mm, min(l_in, float(self.L_p) - 1.15 * d_max))
+        return self.L_eff_mm
+
+    @property
+    def area_source(self) -> str:
+        if self.A_plate_override > 0:
+            return "A_plate_override (标称指定)"
+        if self.normalized_area_model == "bphe_port_net":
+            eta = max(0.0, min(1.0, float(self.port_zone_eta)))
+            return f"bphe_port_net (主区 + {eta:.2f}×角孔周边净人字纹)"
+        return "core_rect (中心主区 L_eff×W_eff)"
 
     @property
     def A_plate_m2(self) -> float:
@@ -347,9 +452,21 @@ class PlateGeometry:
         """Ratio A_channel_hot / A_channel_cold (>1 means wider hot channel)."""
         return self.A_channel_m2 / max(self.A_channel_cold_m2, 1e-9)
 
+    def _area_model_errors(self) -> list[str]:
+        errs: list[str] = []
+        raw_m = (self.area_model or "core_rect").strip().lower()
+        if raw_m not in AREA_MODELS:
+            errs.append(f"严重几何错误：不支持的面积模型 area_model={self.area_model!r}（仅支持 core_rect / bphe_port_net）")
+        if not math.isfinite(self.port_zone_eta) or not (0.0 <= float(self.port_zone_eta) <= 1.0):
+            errs.append(f"严重几何错误：角孔周边参与系数 port_zone_eta={self.port_zone_eta} 必须在 0~1 之间")
+        if not math.isfinite(self.port_collar_mm) or not (0.0 <= float(self.port_collar_mm) <= 30.0):
+            errs.append(f"严重几何错误：角孔封边环宽 port_collar_mm={self.port_collar_mm} 必须在 0~30 mm 之间")
+        return errs
+
     def hard_errors(self) -> list[str]:
         """Return blocking geometric/manufacturing interference errors (must fail sizing feasibility)."""
         errs = self.volume_errors()
+        errs.extend(self._area_model_errors())
         if errs:
             return errs
         if self.L_p <= 0.0 or self.W_p <= 0.0 or self.delta <= 0.0:
@@ -376,6 +493,7 @@ class PlateGeometry:
 
     def validate(self) -> list[str]:
         warns = self.volume_errors()
+        warns.extend(self._area_model_errors())
         if warns:
             return warns
         if (self.channel_volume_ml or self.channel_volume_cold_ml) and not (

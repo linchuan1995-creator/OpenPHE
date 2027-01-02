@@ -100,6 +100,20 @@
                 <label>板片材质</label>
                 <select id="p-material"></select>
               </div>
+              <div class="field">
+                <label>有效面积口径</label>
+                <select id="p-area-model" title="BPHE 钎焊板角孔之间及周边仍铺满人字波纹；GPHE 垫片板建议保持中心主区">
+                  <option value="core_rect">仅中心主区 (L_eff×W_eff)</option>
+                  <option value="bphe_port_net">BPHE 含角孔周边人字纹</option>
+                </select>
+              </div>
+            </div>
+            <div id="port-area-box" style="display:none;margin-top:7px;padding-top:7px;border-top:1px dashed var(--border-strong)">
+              <div style="font-size:11.5px;font-weight:700;color:var(--accent);margin-bottom:5px">BPHE 角孔周边人字纹面积折算（与沿程压降流路 L_flow 解耦）</div>
+              <div class="form-grid">
+                <div class="field"><label>角孔周边参与系数 η_port</label><input type="number" min="0" max="1" step="0.05" id="p-port-eta" value="0.80" title="0=仅主区，0.75~0.85 为 BPHE 工程常用值，1.0=100% 扣孔净面积" /></div>
+                <div class="field"><label>角孔封边环宽 (mm)</label><input type="number" min="0" max="30" step="0.5" id="p-port-collar" value="5.0" title="角孔周边的平环/钎焊密封环径向宽度，常规 BPHE 约 4~6 mm" /></div>
+              </div>
             </div>
             <p>中面峰谷高为半振幅的两倍，不含板厚。净间隙 b 默认取峰谷高 × kb。输入有效压紧节距后取 p − δ。冷侧单设峰谷高或 kb 时，该侧按峰谷高 × kb 计算。</p>
 
