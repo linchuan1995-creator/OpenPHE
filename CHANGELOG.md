@@ -1,5 +1,17 @@
 # OpenPHE 变更记录
 
+## v0.2.0-rc2（BPHE 角孔周边人字纹净面积模型与沿程流路解耦预发布）
+
+- **BPHE 角孔周边人字纹净面积模型（`area_model="bphe_port_net"`）**：
+  - 在 `PlateGeometry` / `ChannelGeometry` 中新增显式有效面积口径 `area_model`（`core_rect` / `bphe_port_net`）、角孔周边热力参与系数 `port_zone_eta`（默认 `0.80`，`0~1` 可调）与角孔封边环宽 `port_collar_mm`（默认 `5.0 mm`），支持冷热非对称角孔直径；
+  - 有效投影面积显式拆解为“中心主区 + 角孔带净人字纹 × η_port”，同步修复以往 BPHE 填入厂家标称单片面积时 `A_plate / A_proj` 虚高的问题（如阿法拉伐 CB210 由 `1.605` 恢复至合理 `1.352`）。
+- **传热面积与沿程摩擦流路长度解耦（`L_flow_mm`）**：
+  - 分段求解器与重力凝结模型使用物理孔心距流路长度 `L_flow_mm`，避免因计入角孔周边人字纹面积而重复放大摩擦压降与静压头；单流道有效容积同步对齐 `A_proj_m2`。
+- **默认策略与防误用保护**：
+  - 所有内置 BPHE 预设模板与内置板片库 BPHE 板型默认启用 `bphe_port_net`，GPHE 可拆垫片模板/板型及历史旧 `.ophe` 工程文件保持 `core_rect` 零漂移；对 GPHE 误开 `bphe_port_net` 给出明确工程提示。
+- **跨端全链路同步与回归**：
+  - 打通 Qt 桌面端、Web UI / API、2D 工程图参数表、板片库 CSV 与 Excel / 摘要 CSV 导出；新增 `tests/test_bphe_port_area_model.py`，全量 32 个单测模块全部通过。
+
 ## v0.2.0-rc1（R1234ze(E) 蒸发核查、数据分级、分侧标定与 Web 3D 重构预发布）
 
 - **蒸发关联式文献核查与显式配置（P0-A / P0-B）**：

@@ -1,6 +1,6 @@
 [project]
 name = "openphe"
-version = "0.2.0rc1"
+version = "0.2.0rc2"
 description = "Open-source Plate Heat Exchanger (BPHE/GPHE) Thermal-Hydraulic Design & Simulation Studio with NIST REFPROP & CoolProp"
 readme = "README.md"
 license = { text = "MIT" }
