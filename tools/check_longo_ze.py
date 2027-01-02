@@ -16,10 +16,17 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--mesh-check", action="store_true",
                         help="rerun the wet-outlet 24-plate case with 120 segments")
+    parser.add_argument("--backend", choices=("coolprop", "auto", "refprop"), default="coolprop",
+                        help="property backend mode (default: coolprop)")
+    parser.add_argument("--refprop-path", default="",
+                        help="optional custom path to NIST REFPROP installation directory")
     args = parser.parse_args()
-    engine = PropertyEngine("coolprop")
+    engine = PropertyEngine(args.backend, refprop_path=args.refprop_path)
+    if args.backend == "refprop" and not engine.refprop_available:
+        raise SystemExit(f"ERROR: REFPROP requested but unavailable: {engine.refprop_error}")
     p = make_template_project("evaporator")
-    p.solver.property_backend = "coolprop"
+    p.solver.property_backend = args.backend
+    p.solver.refprop_path = args.refprop_path
     p.solver.evap_corr = "Longo2015"
     cold = p.operating.cold
     cold.fluid_id = "R1234zeE"
@@ -34,8 +41,9 @@ def main():
         ("no_blend", {"evap_dryout_blend": False}),
     )
 
-    print("CoolProp", CoolProp.__version__, "h0", h0, "HEOS", estimate)
-    print("N,Th_in_C,m_cold_kg_s,case,Q_kW,delta_Q_pct,T_out_C,phase,converged,domain")
+    print("Backend", engine.status_summary, "| CoolProp", CoolProp.__version__,
+          "| h0", h0, "HEOS", estimate)
+    print("N,Th_in_C,m_cold_kg_s,case,Q_kW,delta_Q_pct,T_out_C,phase,converged,domain,backend_cold,backend_hot")
     cases = [(46, 12, .25), (24, 8, .40), (46, 12, .10), (24, 18, .15)]
     p.solver.n_segments = 120 if args.mesh_check else 40
     for n, temp, mass in (cases[1:2] if args.mesh_check else cases):
@@ -59,7 +67,8 @@ def main():
                 change = "N/A"
             print(f"{n},{temp},{mass},{case},{result.Q_total_kW:.6f},{change},"
                   f"{result.T_cold_out_C:.4f},{result.phase_cold_out},"
-                  f"{result.converged},{result.property_domain_valid}")
+                  f"{result.converged},{result.property_domain_valid},"
+                  f"{result.backend_cold},{result.backend_hot}")
 
 
 if __name__ == "__main__":
