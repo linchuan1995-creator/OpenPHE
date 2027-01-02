@@ -375,9 +375,9 @@ def eval_single_phase(
         exp_f = -(0.25 * (1.0 - w_t) + 0.17 * w_t)
         f_d = max(0.01, f_d * (visc_ratio ** exp_f))
 
-    # Apply optional user bench-calibration multipliers (exactly once)
+    # Apply optional user bench-calibration multipliers (exactly once, side-aware)
     if apply_calib:
-        Nu *= max(0.2, min(5.0, float(settings.calib_ht_scale)))
-        f_d *= max(0.2, min(5.0, float(settings.calib_dp_scale)))
+        Nu *= settings.effective_ht_scale(side)
+        f_d *= settings.effective_dp_scale(side)
     h = Nu * k / max(De_m, 1e-5)
     return SinglePhaseEval(Nu=Nu, h=h, f_darcy=f_d, Re=Re)

@@ -203,6 +203,10 @@ function projectToForm(proj) {
     $('s-tol').value = sv.tolerance || 1e-4;
     $('s-htscale').value = sv.calib_ht_scale ?? 1.0;
     $('s-dpscale').value = sv.calib_dp_scale ?? 1.0;
+    $('s-htscale-hot').value = sv.calib_ht_scale_hot ?? 1.0;
+    $('s-htscale-cold').value = sv.calib_ht_scale_cold ?? 1.0;
+    $('s-dpscale-hot').value = sv.calib_dp_scale_hot ?? 1.0;
+    $('s-dpscale-cold').value = sv.calib_dp_scale_cold ?? 1.0;
     $('s-wallvisc').checked = sv.enable_wall_viscosity !== false;
     $('s-evap-dryout-blend').checked = sv.evap_dryout_blend !== false;
     $('s-evap-dryout-onset').value = sv.evap_dryout_onset ?? 0.88;
@@ -354,6 +358,10 @@ function formToProject() {
     sp_corr_cold: $('s-spc').value,
     calib_ht_scale: numOr($('s-htscale').value, 1.0),
     calib_dp_scale: numOr($('s-dpscale').value, 1.0),
+    calib_ht_scale_hot: numOr($('s-htscale-hot').value, 1.0),
+    calib_ht_scale_cold: numOr($('s-htscale-cold').value, 1.0),
+    calib_dp_scale_hot: numOr($('s-dpscale-hot').value, 1.0),
+    calib_dp_scale_cold: numOr($('s-dpscale-cold').value, 1.0),
     custom_C: numOr($('s-cC').value, 0.30),
     custom_m: numOr($('s-cm').value, 0.68),
     custom_n: numOr($('s-cn').value, 0.333),
@@ -383,6 +391,10 @@ function formToProject() {
   sv.tolerance = numOr($('s-tol').value, 1e-4);
   sv.calib_ht_scale = nextCalib.calib_ht_scale;
   sv.calib_dp_scale = nextCalib.calib_dp_scale;
+  sv.calib_ht_scale_hot = nextCalib.calib_ht_scale_hot;
+  sv.calib_ht_scale_cold = nextCalib.calib_ht_scale_cold;
+  sv.calib_dp_scale_hot = nextCalib.calib_dp_scale_hot;
+  sv.calib_dp_scale_cold = nextCalib.calib_dp_scale_cold;
   sv.enable_wall_viscosity = $('s-wallvisc').checked;
   sv.evap_dryout_blend = $('s-evap-dryout-blend').checked === true;
   sv.evap_dryout_onset = Math.max(0.50, Math.min(0.98, numOr($('s-evap-dryout-onset').value, 0.88)));
@@ -703,11 +715,15 @@ function applyLibraryEntry(entry, opts = {}) {
   const cn1 = entry.custom_n1 ?? entry.calib_custom_n1;
   if (isCalib) {
     const baseSnap = Object.fromEntries(
-      ['sp_corr_hot','sp_corr_cold','calib_ht_scale','calib_dp_scale','custom_C','custom_m','custom_n','custom_K1','custom_n1']
+      ['sp_corr_hot','sp_corr_cold','calib_ht_scale','calib_dp_scale','calib_ht_scale_hot','calib_ht_scale_cold','calib_dp_scale_hot','calib_dp_scale_cold','custom_C','custom_m','custom_n','custom_K1','custom_n1']
         .map(k => [k, proj.solver[k]]));
     state.beforePlateCalibration = baseSnap;
     proj.solver.calib_base_snapshot = structuredClone(baseSnap);
     proj.solver.calib_source_plate = `${entry.exchanger_type}:${entry.plate.name}`;
+    proj.solver.calib_ht_scale_hot = 1.0;
+    proj.solver.calib_ht_scale_cold = 1.0;
+    proj.solver.calib_dp_scale_hot = 1.0;
+    proj.solver.calib_dp_scale_cold = 1.0;
     if (entry.calib_mode === 'scale') {
       proj.solver.calib_ht_scale = numOr(entry.calib_ht_scale, 1.0);
       proj.solver.calib_dp_scale = numOr(entry.calib_dp_scale, 1.0);
@@ -734,6 +750,7 @@ function applyLibraryEntry(entry, opts = {}) {
   }
   state.project = proj;
   projectToForm(proj);
+  if (typeof viewer !== 'undefined' && viewer) viewer.setState({ project: proj });
   toast(`已选用板型：${entry.plate.name}`);
   if (autoSolve) runSolve();
 }
@@ -1085,6 +1102,22 @@ function bindEvents() {
     const idx = $('sel-quick-plate').value;
     if (idx !== '') applyLibraryEntry(state.plates[parseInt(idx, 10)]);
   };
+  [
+    'p-Lp', 'p-Wp', 'p-bpress', 'p-pitch', 'p-beta', 'p-delta', 'p-Dport',
+    'p-wedge', 'p-Lvport', 'p-Lhport', 'p-angle-conv', 'p-type',
+  ].forEach((id) => {
+    const el = $(id);
+    if (!el) return;
+    const syncViewer = () => {
+      if (state._programmaticFormFill || !viewer || !state.project) return;
+      try {
+        const proj = formToProject();
+        viewer.setState({ project: proj });
+      } catch (_) { /* ignore intermediate incomplete edits */ }
+    };
+    el.addEventListener('input', syncViewer);
+    el.addEventListener('change', syncViewer);
+  });
   $('btn-open-lib').onclick = () => $('lib-modal').classList.add('open');
   $('btn-close-lib').onclick = () => $('lib-modal').classList.remove('open');
   $('lib-modal').onclick = (e) => { if (e.target === $('lib-modal')) $('lib-modal').classList.remove('open'); };
@@ -1233,7 +1266,9 @@ async function init() {
   const meta = await api('/api/meta');
   state.meta = meta;
   $('app-version').textContent = `v${meta.version}`;
-  $('backend-status').textContent = `物性引擎：${meta.backend_status}${meta.readonly_library ? ' · 公开只读库模式' : ''}`;
+  const bsText = String(meta.backend_status || '');
+  const bsPrefix = bsText.startsWith('物性引擎') ? '' : '物性引擎：';
+  $('backend-status').textContent = `${bsPrefix}${bsText}${meta.readonly_library ? ' · 公开只读库模式' : ''}`;
   if (meta.readonly_library && $('btn-save-to-lib')) {
     $('btn-save-to-lib').disabled = true;
     $('btn-save-to-lib').title = '公开云端部署为只读板片库，请点击顶部「保存工程」下载本地 .ophe 文件保存自定义板型';

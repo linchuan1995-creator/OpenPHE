@@ -136,6 +136,7 @@ class VolumeGeometryTests(unittest.TestCase):
         groups = (SINGLE_PHASE_CORRELATIONS, EVAPORATION_CORRELATIONS,
                   CONDENSATION_CORRELATIONS, TWO_PHASE_DP_CORRELATIONS)
         self.assertEqual(set(_ORIGINAL_BASES), {key for group in groups for key, _ in group})
-        self.assertEqual(geometry_basis("Longo2015", "evaporation")["original_area"], "待核")
+        # Verified from open-access Longo et al. (2016) Purdue IRACC Paper 2166 Eqs. 1-4 (2015 IJHMT PDF paywalled)
+        self.assertEqual(geometry_basis("Longo2015", "evaporation")["original_area"], "投影面积 (2016 IRACC)")
         self.assertEqual(geometry_basis("LongoCond2015", "condensation")["original_area"], "投影面积")
         self.assertEqual(geometry_basis("Martin1996", "single_phase_dp")["original_area"], "不适用")

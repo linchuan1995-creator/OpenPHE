@@ -33,6 +33,10 @@ def audit():
             inventory[key] = dict(dataset=key[0], regime=ds["regime"], point=pt,
                                   claimed_origin=ds.get("provenance"), citation=ds["citation"],
                                   status="quarantined" if pt.get("quarantine") else "unverified",
+                                  evidence_group=v.normalize_evidence_group(
+                                      pt.get("evidence_group", ds.get("evidence_group")), default="D"),
+                                  usage_role=v.normalize_usage_role(
+                                      pt.get("usage_role", ds.get("usage_role")), default="regression"),
                                   area_basis=pt.get("area_basis", ds.get("area_basis", "unknown")),
                                   eligible_for_accuracy_claim=False)
 
@@ -70,10 +74,14 @@ def audit():
                         archive=describe(groups[key, "archive"]),
                         reference=describe(groups[key, "reference"]), verified=describe([]))
                    for key in sorted(keys) for f, r, m, c in [key]]
+    by_evidence_group = {
+        g: sum(1 for r in inventory.values() if r["evidence_group"] == g)
+        for g in ("A", "B", "C", "D")
+    }
     return dict(coolprop=CoolProp.__version__,
                 sha256=hashlib.sha256(v.default_benchmark_json_path().read_bytes()).hexdigest(),
-                **count(inventory.values()), verified=0, focus=focus,
-                inventory=list(inventory.values()), comparisons=comparisons)
+                **count(inventory.values()), verified=0, by_evidence_group=by_evidence_group,
+                focus=focus, inventory=list(inventory.values()), comparisons=comparisons)
 
 
 if __name__ == "__main__":

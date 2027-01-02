@@ -1,6 +1,6 @@
 # R1234ze(E) 蒸发关联式核查、干涸敏感性与 570×495 mm 选型对照报告（P0-A / P0-B / P0-C）
 
-> **运行环境与物性声明**：本报告全部数值均在 Linux 开发容器内基于 **CoolProp 8.1.0 (HEOS)**、Python 3.12.16、OpenPHE 0.1.9（分支 `work/ze-evaporation`，基线 `8df9b796139a3744ec80d0453b6872048524a05f`）实测生成。**本机未安装 NIST REFPROP 10 DLL（`REFPROP available: False`）**，未进行任何静默回退冒充；Windows 本机 REFPROP 10 复算命令见第 7 节。
+> **运行环境与物性声明**：本报告基础扫描与 56 组选型对照在 Linux 开发容器内基于 **CoolProp 8.1.0 (HEOS)**、Python 3.12.16、OpenPHE 0.1.9 生成；随后已在 **Windows 11 + Python 3.12.9 + 真实 NIST REFPROP 10.0 (`C:\Program Files (x86)\REFPROP`, 提交 `0c40059`)** 上完成严格双后端对标（0 次回退），饱和热物性偏差 ≤ `0.0008%`、表面张力偏差 `-2.38% ~ -0.67%`、10 组蒸发整机 `|ΔQ| ≤ 0.0177%` / `|ΔΔP_c| ≤ 0.0569%`、三组选型最小片数 `ΔN = 0`，详见第 7 节。
 >
 > **工程适用声明**：大型蒸发器 `570×495 mm` 的板厚（`0.40 mm`）、角孔直径（`110 mm`）、板片数区间、允许压降、目标过热度及 `30% MPG` 热侧工况均为**研究合成边界**，**不得据此签发正式设备选型结论**；实际选型须以图纸、实测单流道容积/板厚与独立 R1234ze(E) 蒸发实验数据复核为准。
 
@@ -154,16 +154,31 @@ PYTHONPATH=src:tests QT_QPA_PLATFORM=offscreen OPENPHE_DISABLE_REFPROP=1 python 
 
 ---
 
-## 七、Windows 本机 REFPROP 10 实测验收指引
+## 七、Windows 本机 NIST REFPROP 10.0 实测对标结果（已完成，提交 `0c40059`）
 
-因本 Linux 容器无 NIST REFPROP 10 DLL，请在本机 Windows 环境（已装 REFPROP 10）中拉取分支 `work/ze-evaporation` 后执行以下命令确认真实后端加载与复算一致性：
+在 Windows 11 (`10.0.26300`)、Python `3.12.9`、CoolProp `8.1.0`、**真实加载 `NIST REFPROP 10.0`**（`C:\Program Files (x86)\REFPROP`，强制优先模式，无任何静默回退，`fallback_count = 0`）下，运行 `python tools/check_refprop_ze.py --sizing` 得到如下实测对标数据（原始文件见 `docs/ze_p0_study/refprop10/`）：
 
-```powershell
-# 1. 确认 REFPROP 10 DLL 实际加载（不得静默回退 CoolProp）
-uv run python -c "from openphe.properties.backend import PropertyEngine; e = PropertyEngine('refprop'); print('REFPROP:', e.refprop_available, e.refprop_dir, e.refprop_error); s = e.saturation_P('R1234ze(E)', 233.0); print(s.backend_used, s.T_bub_C, s.sigma)"
+### 7.1 R1234ze(E) 饱和物性对标（`-5 ~ 20 °C`，REFPROP 10.0 vs CoolProp 8.1.0）
 
-# 2. 全量回归（含 3 项 REFPROP 专属测试）
-uv run python -m unittest discover -s tests -v
+| `T_sat` (°C) | `P_sat` (kPa) | `ΔP_sat` (%) | `Δρ_l / Δρ_g` (%) | `Δh_fg` (%) | `Δμ_l / Δμ_g` (%) | `Δk_l` (%) | `Δσ` (%) |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| -5.0 | 179.4231 | -0.00015 | 0.0000 / 0.0000 | -0.0002 | 0.0000 / 0.0000 | +0.0008 | **-2.3805** |
+| 2.0 | 232.9569 | -0.00015 | 0.0000 / 0.0000 | -0.0002 | 0.0000 / 0.0000 | +0.0008 | **-1.7221** |
+| 5.0 | 259.3440 | -0.00015 | 0.0000 / 0.0000 | -0.0002 | 0.0000 / 0.0000 | +0.0008 | **-1.4882** |
+| 10.0 | 308.3564 | -0.00015 | 0.0000 / 0.0000 | -0.0002 | 0.0000 / 0.0000 | +0.0008 | **-1.1546** |
+| 20.0 | 427.3428 | -0.00015 | 0.0000 / 0.0000 | -0.0002 | 0.0000 / 0.0000 | +0.0007 | **-0.6651** |
 
-# 3. 对比 REFPROP vs CoolProp 的 R1234ze(E) 关键边界（可将 property_backend 改为 'refprop' 复跑）
-```
+### 7.2 10 组蒸发整机与 3 组最小片数选型对标
+
+- **后端核验**：全部 10 组整机工况冷侧均为 `REFPROP 10.0`，热侧（30% MPG）为 `CoolProp INCOMP`，全部收敛，`fallback_count = 0`。
+- **整机偏差上界**：
+  - 最大换热量相对偏差 `|ΔQ| = 0.0177%`（`legacy_24_8_040`: `39.9720 vs 39.9791 kW`；大型工况最大 `-0.0123%`）；
+  - 最大冷侧本体压降偏差 `|ΔΔP_c| = 0.0569%`（主要源自表面张力 `σ` 约 `-1.7%` 差异经 Friedel `We` 项传递）；
+  - 出口过热度最大差 `0.0029 K`（`large_sh_proj_d88`: `0.3371 vs 0.3400 K`），10/10 工况出口相态完全一致。
+- **最小合格片数对标（`refprop10_sizing_parity.csv`）**：
+  - `S1_plate_d88`：`N_min = 58`（REFPROP）vs `58`（CoolProp），**`ΔN = 0`**；
+  - `S1_proj_d88`：`N_min = 94`（REFPROP）vs `94`（CoolProp），**`ΔN = 0`**；
+  - `S3_dp_plate_d88`：`N_min = 62`（REFPROP）vs `62`（CoolProp），**`ΔN = 0`**。
+
+**结论**：真实 NIST REFPROP 10.0 完全确认了前文 CoolProp 8.1.0 的全部敏感性与选型翻盘结论（面积口径 `+36` 片、干涸过渡 `14–26` 片、两相压降模型 `14` 片），物性后端差异（`< 0.06%`）不是选型不确定性的主因。
+

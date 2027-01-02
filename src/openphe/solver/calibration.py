@@ -76,9 +76,13 @@ class CalibrationPointComparison:
 class CalibrationResult:
     success: bool
     message: str
-    fit_mode: str = "scale"          # "scale" | "power_law"
+    fit_mode: str = "scale"          # "scale" | "scale_dp_split" | "scale_split" | "power_law"
     calib_ht_scale: float = 1.0
     calib_dp_scale: float = 1.0
+    calib_ht_scale_hot: float = 1.0
+    calib_ht_scale_cold: float = 1.0
+    calib_dp_scale_hot: float = 1.0
+    calib_dp_scale_cold: float = 1.0
     custom_C: float = 0.30
     custom_m: float = 0.68
     custom_n: float = 0.333
@@ -91,6 +95,8 @@ class CalibrationResult:
     has_Q_obs: bool = False
     has_dP_obs: bool = False
     identifiable: bool = True
+    jacobian_cond: float = float("nan")
+    identifiability_warnings: list[str] = field(default_factory=list)
     comparisons: list[CalibrationPointComparison] = field(default_factory=list)
 
 
@@ -639,6 +645,10 @@ def run_calibration(
             proj.solver.sp_corr_cold = "CustomPowerLaw"
             proj.solver.calib_ht_scale = 1.0
             proj.solver.calib_dp_scale = 1.0
+            proj.solver.calib_ht_scale_hot = 1.0
+            proj.solver.calib_ht_scale_cold = 1.0
+            proj.solver.calib_dp_scale_hot = 1.0
+            proj.solver.calib_dp_scale_cold = 1.0
             proj.solver.custom_C = C
             proj.solver.custom_m = m
             proj.solver.custom_K1 = K1
@@ -695,7 +705,7 @@ def run_calibration(
         sims = [_eval_pl(pt, C_fit, m_fit, K1_fit, n1_fit) for pt in points]
         comps, q_mape, dp_mape = _build_comparisons(points, sims)
         all_valid = all(s.converged and getattr(s, "property_domain_valid", True) for s in sims)
-        rank, full_rank, _ = _jacobian_rank_info(opt.jac, len(x0))
+        rank, full_rank, cond = _jacobian_rank_info(opt.jac, len(x0))
 
         notes: list[str] = []
         if has_q and (C_fit <= 0.055 or C_fit >= 2.45 or m_fit <= 0.36 or m_fit >= 0.94):
@@ -728,6 +738,186 @@ def run_calibration(
             has_Q_obs=has_q,
             has_dP_obs=has_dp,
             identifiable=full_rank,
+            jacobian_cond=cond,
+            identifiability_warnings=[n for n in notes if "欠定" in n or "辨识" in n],
+            comparisons=comps,
+        )
+
+    if fit_mode in ("scale_dp_split", "scale_split"):
+        has_dp_hot = any(p.dP_hot_meas_kPa > 0.0 for p in points)
+        has_dp_cold = any(p.dP_cold_meas_kPa > 0.0 for p in points)
+        split_ht = (fit_mode == "scale_split")
+        id_warnings: list[str] = []
+
+        if split_ht and has_q:
+            # Physical identifiability pre-check: overall Q alone only constrains 1/U = 1/(ah*hh) + Rw + 1/(ac*hc).
+            # Without wall-temperature measurements or wide hot/cold flow-ratio variation (Wilson-plot separation),
+            # hot-side and cold-side h multipliers are collinear and cannot be uniquely identified.
+            def _mass_flow_side(point: CalibrationPoint, side: str) -> float:
+                spec = getattr(base_project.operating, side)
+                temp = getattr(point, f"T_{side}_in_C")
+                try:
+                    rho = eng.state_TP(spec.fluid_id, temp, spec.P_in_kPa).rho
+                except Exception:
+                    rho = 1000.0
+                return max(unit_to_kgs(getattr(point, side + "_flow"), getattr(point, side + "_unit"), rho), 1e-9)
+
+            ratios = [_mass_flow_side(p, "hot") / _mass_flow_side(p, "cold") for p in q_points]
+            ratio_spread = (max(ratios) / min(ratios)) if ratios else 1.0
+            if len(q_points) < 2 or ratio_spread < 1.35:
+                warn = (
+                    f"仅有整机 Q 观测（有效 Q 测点 {len(q_points)} 组，冷热流比跨度 {ratio_spread:.2f} < 1.35），"
+                    "缺少单侧壁温或充分冷热流比变化（Wilson-plot 分离），无法唯一辨识冷热两侧各自换热倍率，禁止固化双侧传热倍率；"
+                    "请改用「分侧压降+全局传热 (scale_dp_split)」或补充宽流比实测点"
+                )
+                return CalibrationResult(
+                    False,
+                    warn,
+                    fit_mode="scale_split",
+                    has_Q_obs=has_q,
+                    has_dP_obs=has_dp,
+                    identifiable=False,
+                    jacobian_cond=float("inf"),
+                    identifiability_warnings=[warn],
+                )
+
+        def _eval_split(pt: CalibrationPoint, ht_g: float, ht_h: float, ht_c: float, dp_h: float, dp_c: float):
+            if cancel_check is not None and cancel_check():
+                raise InterruptedError("标定计算已取消")
+            proj = copy.deepcopy(base_project)
+            proj.operating.hot.flow_value = pt.hot_flow
+            proj.operating.hot.flow_unit = pt.hot_unit
+            proj.operating.hot.T_in_C = pt.T_hot_in_C
+            proj.operating.cold.flow_value = pt.cold_flow
+            proj.operating.cold.flow_unit = pt.cold_unit
+            proj.operating.cold.T_in_C = pt.T_cold_in_C
+            proj.solver.calib_ht_scale = ht_g
+            proj.solver.calib_dp_scale = 1.0
+            proj.solver.calib_ht_scale_hot = ht_h
+            proj.solver.calib_ht_scale_cold = ht_c
+            proj.solver.calib_dp_scale_hot = dp_h
+            proj.solver.calib_dp_scale_cold = dp_c
+            proj.solver.n_segments = min(22, max(16, proj.solver.n_segments))
+            return solve_project(proj, eng, cancel_check=cancel_check, verify_mesh=False)
+
+        x0_sp: list[float] = []
+        lb_sp: list[float] = []
+        ub_sp: list[float] = []
+        active_names: list[str] = []
+        if has_q:
+            if split_ht:
+                x0_sp.extend([float(base_project.solver.calib_ht_scale_hot), float(base_project.solver.calib_ht_scale_cold)])
+                lb_sp.extend([0.35, 0.35])
+                ub_sp.extend([2.80, 2.80])
+                active_names.extend(["ht_hot", "ht_cold"])
+            else:
+                x0_sp.append(float(base_project.solver.calib_ht_scale))
+                lb_sp.append(0.35)
+                ub_sp.append(2.80)
+                active_names.append("ht_global")
+        if has_dp_hot:
+            x0_sp.append(float(base_project.solver.calib_dp_scale_hot))
+            lb_sp.append(0.30)
+            ub_sp.append(3.00)
+            active_names.append("dp_hot")
+        if has_dp_cold:
+            x0_sp.append(float(base_project.solver.calib_dp_scale_cold))
+            lb_sp.append(0.30)
+            ub_sp.append(3.00)
+            active_names.append("dp_cold")
+        x0_sp = [min(max(v, lo + 1e-6), hi - 1e-6) for v, lo, hi in zip(x0_sp, lb_sp, ub_sp)]
+
+        def _unpack_split(params) -> tuple[float, float, float, float, float]:
+            vals = dict(zip(active_names, (float(v) for v in params)))
+            ht_g = vals.get("ht_global", 1.0 if split_ht else float(base_project.solver.calib_ht_scale))
+            ht_h = vals.get("ht_hot", 1.0 if not split_ht else float(base_project.solver.calib_ht_scale_hot))
+            ht_c = vals.get("ht_cold", 1.0 if not split_ht else float(base_project.solver.calib_ht_scale_cold))
+            dp_h = vals.get("dp_hot", float(base_project.solver.calib_dp_scale_hot))
+            dp_c = vals.get("dp_cold", float(base_project.solver.calib_dp_scale_cold))
+            return ht_g, ht_h, ht_c, dp_h, dp_c
+
+        def res_split(params):
+            ht_g, ht_h, ht_c, dp_h, dp_c = _unpack_split(params)
+            out: list[float] = []
+            for pt in points:
+                if not (pt.Q_meas_kW > 0 or pt.dP_hot_meas_kPa > 0 or pt.dP_cold_meas_kPa > 0):
+                    continue
+                sim = _eval_split(pt, ht_g, ht_h, ht_c, dp_h, dp_c)
+                pen = 0.0 if (sim.converged and getattr(sim, "property_domain_valid", True)) else 2.0
+                if pt.Q_meas_kW > 0:
+                    out.append((sim.Q_total_kW - pt.Q_meas_kW) / max(pt.Q_meas_kW, 0.1) + pen)
+                if pt.dP_hot_meas_kPa > 0:
+                    out.append((sim.dp_hot.hydraulic_kPa - pt.dP_hot_meas_kPa) / max(pt.dP_hot_meas_kPa, 0.5) + pen)
+                if pt.dP_cold_meas_kPa > 0:
+                    out.append((sim.dp_cold.hydraulic_kPa - pt.dP_cold_meas_kPa) / max(pt.dP_cold_meas_kPa, 0.5) + pen)
+            return out
+
+        opt = least_squares(res_split, x0=x0_sp, bounds=(lb_sp, ub_sp), xtol=1e-3, ftol=1e-3, max_nfev=45)
+        ht_g_fit, ht_h_fit, ht_c_fit, dp_h_fit, dp_c_fit = _unpack_split(opt.x)
+        sims = [_eval_split(pt, ht_g_fit, ht_h_fit, ht_c_fit, dp_h_fit, dp_c_fit) for pt in points]
+        comps, q_mape, dp_mape = _build_comparisons(points, sims)
+        all_valid = all(s.converged and getattr(s, "property_domain_valid", True) for s in sims)
+        rank, full_rank, cond = _jacobian_rank_info(opt.jac, len(x0_sp))
+
+        # Tight condition-number check for split heat-transfer identifiability
+        ht_cond_ok = True
+        if split_ht and has_q and (not math.isfinite(cond) or cond > 40.0):
+            ht_cond_ok = False
+            id_warnings.append(
+                f"冷热双侧传热倍率雅可比条件数过高（cond={cond:.1f} > 40），两侧 h 强共线、无法唯一辨识，禁止固化"
+            )
+        if not full_rank:
+            id_warnings.append(f"雅可比矩阵欠定/秩不足（rank={rank}/{len(x0_sp)}），禁止固化标定")
+        identifiable_ok = full_rank and ht_cond_ok
+
+        fail_notes: list[str] = list(id_warnings)
+        if not has_q:
+            fail_notes.append("无有效 Q 观测，传热倍率保持原值未拟合")
+        if not has_dp_hot:
+            fail_notes.append("无有效热侧 ΔP 观测，热侧压降倍率保持原值")
+        if not has_dp_cold:
+            fail_notes.append("无有效冷侧 ΔP 观测，冷侧压降倍率保持原值")
+        if not opt.success:
+            fail_notes.append(f"优化器未收敛: {opt.message}")
+        if not all_valid:
+            fail_notes.append("部分终解未收敛或物性域越界")
+
+        ok = bool(opt.success) and all_valid and identifiable_ok
+        note_str = f"（{'；'.join(fail_notes)}）" if fail_notes else ""
+        mode_cn = "冷热分侧四倍率标定" if split_ht else "分侧压降+全局传热标定"
+        ht_desc = (
+            f"传热热/冷 = {ht_h_fit:.4f}/{ht_c_fit:.4f}" if split_ht
+            else f"全局传热 = {ht_g_fit:.4f}"
+        )
+        msg = (
+            f"{mode_cn}{'完成' if ok else '未通过检验'}：{ht_desc}，"
+            f"压降热/冷 = {dp_h_fit:.4f}/{dp_c_fit:.4f} "
+            f"（Q 平均绝对误差 {_fmt_mape_pct(q_mape, has_q)}，ΔP 平均误差 {_fmt_mape_pct(dp_mape, has_dp)}，cond={cond:.1f}）{note_str}"
+        )
+        return CalibrationResult(
+            success=ok,
+            message=msg,
+            fit_mode=fit_mode,
+            calib_ht_scale=ht_g_fit,
+            calib_dp_scale=1.0,
+            calib_ht_scale_hot=ht_h_fit,
+            calib_ht_scale_cold=ht_c_fit,
+            calib_dp_scale_hot=dp_h_fit,
+            calib_dp_scale_cold=dp_c_fit,
+            custom_C=base_project.solver.custom_C,
+            custom_m=base_project.solver.custom_m,
+            custom_n=base_project.solver.custom_n,
+            custom_K1=base_project.solver.custom_K1,
+            custom_n1=base_project.solver.custom_n1,
+            base_corr_hot=base_project.solver.sp_corr_hot,
+            base_corr_cold=base_project.solver.sp_corr_cold,
+            Q_mape_pct=q_mape,
+            dP_mape_pct=dp_mape,
+            has_Q_obs=has_q,
+            has_dP_obs=has_dp,
+            identifiable=identifiable_ok,
+            jacobian_cond=cond,
+            identifiability_warnings=id_warnings,
             comparisons=comps,
         )
 
@@ -744,6 +934,10 @@ def run_calibration(
         proj.operating.cold.T_in_C = pt.T_cold_in_C
         proj.solver.calib_ht_scale = ht_s
         proj.solver.calib_dp_scale = dp_s
+        proj.solver.calib_ht_scale_hot = 1.0
+        proj.solver.calib_ht_scale_cold = 1.0
+        proj.solver.calib_dp_scale_hot = 1.0
+        proj.solver.calib_dp_scale_cold = 1.0
         proj.solver.n_segments = min(22, max(16, proj.solver.n_segments))
         return solve_project(proj, eng, cancel_check=cancel_check, verify_mesh=False)
 
@@ -795,7 +989,7 @@ def run_calibration(
     sims = [_eval_scale(pt, ht_fit, dp_fit) for pt in points]
     comps, q_mape, dp_mape = _build_comparisons(points, sims)
     all_valid = all(s.converged and getattr(s, "property_domain_valid", True) for s in sims)
-    rank, full_rank, _ = _jacobian_rank_info(opt.jac, len(x0_s))
+    rank, full_rank, cond = _jacobian_rank_info(opt.jac, len(x0_s))
 
     ok = bool(opt.success) and all_valid and full_rank
     fail_notes: list[str] = []
@@ -832,6 +1026,8 @@ def run_calibration(
         has_Q_obs=has_q,
         has_dP_obs=has_dp,
         identifiable=full_rank,
+        jacobian_cond=cond,
+        identifiability_warnings=[n for n in fail_notes if "欠定" in n],
         comparisons=comps,
     )
 

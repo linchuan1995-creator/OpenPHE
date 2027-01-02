@@ -96,6 +96,10 @@ class CorrelationPanel(QWidget):
         self.sp_tol = _dspin(1e-6, 1e-2, 6, 1e-5, 1e-4)
         self.sp_ht_scale = _dspin(0.30, 3.00, 4, 0.05, 1.0)
         self.sp_dp_scale = _dspin(0.30, 3.00, 4, 0.05, 1.0)
+        self.sp_ht_scale_hot = _dspin(0.30, 3.00, 4, 0.05, 1.0)
+        self.sp_ht_scale_cold = _dspin(0.30, 3.00, 4, 0.05, 1.0)
+        self.sp_dp_scale_hot = _dspin(0.30, 3.00, 4, 0.05, 1.0)
+        self.sp_dp_scale_cold = _dspin(0.30, 3.00, 4, 0.05, 1.0)
         self.chk_wall_visc = QCheckBox("启用单相壁面黏度修正 (μ/μ_w 真实壁温迭代)")
         self.chk_wall_visc.setChecked(True)
         self.chk_wall_visc.toggled.connect(lambda: (not self._loading) and self.settingsChanged.emit())
@@ -124,8 +128,12 @@ class CorrelationPanel(QWidget):
         nf.addRow("", self.chk_auto_mesh)
         nf.addRow("最大迭代步数 max_iter:", self.sp_max_iter)
         nf.addRow("相对收敛容差 tolerance:", self.sp_tol)
-        nf.addRow("传热标定修正倍率:", self.sp_ht_scale)
-        nf.addRow("压降标定修正倍率:", self.sp_dp_scale)
+        nf.addRow("全局传热标定修正倍率:", self.sp_ht_scale)
+        nf.addRow("全局压降标定修正倍率:", self.sp_dp_scale)
+        nf.addRow("热侧传热分侧倍率:", self.sp_ht_scale_hot)
+        nf.addRow("冷侧传热分侧倍率:", self.sp_ht_scale_cold)
+        nf.addRow("热侧压降分侧倍率:", self.sp_dp_scale_hot)
+        nf.addRow("冷侧压降分侧倍率:", self.sp_dp_scale_cold)
         nf.addRow("自定义 REFPROP 目录:", rp_row)
         nf.addRow("", self.chk_wall_visc)
         nf.addRow("", self.chk_evap_dryout_blend)
@@ -159,7 +167,12 @@ class CorrelationPanel(QWidget):
             w.currentIndexChanged.connect(lambda: (_on_user_calib_edit(), (not self._loading) and self.settingsChanged.emit()))
         for w in (self.cmb_evap, self.cmb_cond, self.cmb_tp_dp, self.cmb_longo_area_basis, self.cmb_longo_h0_mode):
             w.currentIndexChanged.connect(lambda: (not self._loading) and self.settingsChanged.emit())
-        for w in (self.sp_ht_scale, self.sp_dp_scale, self.sp_C, self.sp_m, self.sp_n, self.sp_K1, self.sp_n1):
+        for w in (
+            self.sp_ht_scale, self.sp_dp_scale,
+            self.sp_ht_scale_hot, self.sp_ht_scale_cold,
+            self.sp_dp_scale_hot, self.sp_dp_scale_cold,
+            self.sp_C, self.sp_m, self.sp_n, self.sp_K1, self.sp_n1,
+        ):
             w.valueChanged.connect(lambda: (_on_user_calib_edit(), (not self._loading) and self.settingsChanged.emit()))
         for w in (self.sp_nseg, self.sp_max_iter, self.sp_tol, self.sp_evap_dryout_onset):
             w.valueChanged.connect(lambda: (not self._loading) and self.settingsChanged.emit())
@@ -184,6 +197,10 @@ class CorrelationPanel(QWidget):
             "sp_corr_cold": str(self.cmb_sp_cold.currentData() or "Martin1996"),
             "calib_ht_scale": float(self.sp_ht_scale.value()),
             "calib_dp_scale": float(self.sp_dp_scale.value()),
+            "calib_ht_scale_hot": float(self.sp_ht_scale_hot.value()),
+            "calib_ht_scale_cold": float(self.sp_ht_scale_cold.value()),
+            "calib_dp_scale_hot": float(self.sp_dp_scale_hot.value()),
+            "calib_dp_scale_cold": float(self.sp_dp_scale_cold.value()),
             "custom_C": float(self.sp_C.value()),
             "custom_m": float(self.sp_m.value()),
             "custom_n": float(self.sp_n.value()),
@@ -211,6 +228,10 @@ class CorrelationPanel(QWidget):
             longo_h0_mode=str(self.cmb_longo_h0_mode.currentData() or "legacy"),
             calib_ht_scale=self.sp_ht_scale.value(),
             calib_dp_scale=self.sp_dp_scale.value(),
+            calib_ht_scale_hot=self.sp_ht_scale_hot.value(),
+            calib_ht_scale_cold=self.sp_ht_scale_cold.value(),
+            calib_dp_scale_hot=self.sp_dp_scale_hot.value(),
+            calib_dp_scale_cold=self.sp_dp_scale_cold.value(),
             custom_C=self.sp_C.value(),
             custom_m=self.sp_m.value(),
             custom_n=self.sp_n.value(),
@@ -227,6 +248,10 @@ class CorrelationPanel(QWidget):
             if getattr(entry, "is_calibrated", False) and getattr(entry, "calib_mode", "generic") in ("power_law", "scale"):
                 if not self._calib_source_plate:
                     self._calib_base_snapshot = self._capture_calib_snapshot()
+                self.sp_ht_scale_hot.setValue(1.0)
+                self.sp_ht_scale_cold.setValue(1.0)
+                self.sp_dp_scale_hot.setValue(1.0)
+                self.sp_dp_scale_cold.setValue(1.0)
                 if entry.calib_mode == "power_law":
                     self.apply_power_law_params(
                         entry.custom_C, entry.custom_m, entry.custom_K1, entry.custom_n1, n=entry.custom_n,
@@ -261,6 +286,10 @@ class CorrelationPanel(QWidget):
                             cmb.setCurrentIndex(idx)
                     self.sp_ht_scale.setValue(float(snap.get("calib_ht_scale", 1.0)))
                     self.sp_dp_scale.setValue(float(snap.get("calib_dp_scale", 1.0)))
+                    self.sp_ht_scale_hot.setValue(float(snap.get("calib_ht_scale_hot", 1.0)))
+                    self.sp_ht_scale_cold.setValue(float(snap.get("calib_ht_scale_cold", 1.0)))
+                    self.sp_dp_scale_hot.setValue(float(snap.get("calib_dp_scale_hot", 1.0)))
+                    self.sp_dp_scale_cold.setValue(float(snap.get("calib_dp_scale_cold", 1.0)))
                     self.sp_C.setValue(0.30 if snap.get("sp_corr_hot") == "CustomPowerLaw" else float(snap.get("custom_C", 0.30)))
                     self.sp_m.setValue(0.68 if snap.get("sp_corr_hot") == "CustomPowerLaw" else float(snap.get("custom_m", 0.68)))
                     self.sp_n.setValue(0.333 if snap.get("sp_corr_hot") == "CustomPowerLaw" else float(snap.get("custom_n", 0.333)))
@@ -372,6 +401,10 @@ class CorrelationPanel(QWidget):
             self.sp_evap_dryout_onset.setValue(float(s.evap_dryout_onset))
             self.sp_ht_scale.setValue(s.calib_ht_scale)
             self.sp_dp_scale.setValue(s.calib_dp_scale)
+            self.sp_ht_scale_hot.setValue(float(getattr(s, "calib_ht_scale_hot", 1.0)))
+            self.sp_ht_scale_cold.setValue(float(getattr(s, "calib_ht_scale_cold", 1.0)))
+            self.sp_dp_scale_hot.setValue(float(getattr(s, "calib_dp_scale_hot", 1.0)))
+            self.sp_dp_scale_cold.setValue(float(getattr(s, "calib_dp_scale_cold", 1.0)))
             self.sp_C.setValue(s.custom_C)
             self.sp_m.setValue(s.custom_m)
             self.sp_n.setValue(s.custom_n)

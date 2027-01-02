@@ -60,7 +60,7 @@ def boiling_formula(name: str, plate: PlateGeometry, sat: SaturationState, G: fl
 
 def compare_films(name, plate, settings, side, cells) -> FilmComparison:
     """Replay (G, x, |q|, sat, film dT) on identical final two-phase cells."""
-    cfg = replace(settings, calib_ht_scale=1.)
+    cfg = replace(settings, calib_ht_scale=1., calib_ht_scale_hot=1., calib_ht_scale_cold=1.)
     formula, engineering = [], []
     for g, x, q, sat, film in cells:
         if sat is None:

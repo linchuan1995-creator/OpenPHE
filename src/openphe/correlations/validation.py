@@ -43,6 +43,54 @@ from .two_phase import (
 )
 
 
+EVIDENCE_GROUPS: dict[str, str] = {
+    "A": "A组-原始实验数据",
+    "B": "B组-可复核读图数据",
+    "C": "C组-商业软件对标",
+    "D": "D组-历史回归算例",
+}
+
+USAGE_ROLES: dict[str, str] = {
+    "validation": "独立验证",
+    "calibration": "参数校准",
+    "regression": "回归对照",
+}
+
+
+def normalize_evidence_group(raw: Any, default: str = "D") -> str:
+    val = str(raw or "").strip().upper()
+    if not val:
+        return default
+    if val not in EVIDENCE_GROUPS:
+        raise ValueError(f"无效的证据分组 evidence_group={raw!r}，仅支持 A / B / C / D")
+    return val
+
+
+def normalize_usage_role(raw: Any, default: str = "regression") -> str:
+    val = str(raw or "").strip().lower()
+    if not val:
+        return default
+    if val not in USAGE_ROLES:
+        raise ValueError(f"无效的样本用途 usage_role={raw!r}，仅支持 validation / calibration / regression")
+    return val
+
+
+def validate_calibration_validation_split(
+    calibration_ids: set[str] | list[str] | tuple[str, ...],
+    validation_ids: set[str] | list[str] | tuple[str, ...],
+) -> None:
+    """Enforce strict separation between calibration and independent validation samples."""
+    cal = {str(x).strip() for x in calibration_ids if str(x).strip()}
+    val = {str(x).strip() for x in validation_ids if str(x).strip()}
+    overlap = sorted(cal & val)
+    if overlap:
+        sample_str = ", ".join(overlap[:8])
+        more = f" 等共 {len(overlap)} 项" if len(overlap) > 8 else ""
+        raise ValueError(
+            f"校准集与独立验证集禁止共用样本（检测到重叠 ID: {sample_str}{more}）"
+        )
+
+
 @dataclass
 class BenchmarkPointResult:
     """Single predicted-vs-experimental comparison record."""
@@ -59,6 +107,15 @@ class BenchmarkPointResult:
     citation: str = ""
     geometry_note: str = ""
     quality: float | None = None
+    evidence_group: str = "D"   # "A" | "B" | "C" | "D"
+    usage_role: str = "regression"  # "validation" | "calibration" | "regression"
+    figure_or_table: str = ""
+    raw_x: str = ""
+    raw_y: str = ""
+    units: str = ""
+    area_basis: str = "unknown"
+    dp_tap_location: str = ""
+    exp_uncertainty_pct: float | None = None
 
 
 @dataclass
@@ -83,6 +140,9 @@ class CorrelationValidationStats:
     source_kind: str = "unknown"
     verification_status: str = "unverified"
     eligible_for_accuracy_claim: bool = False
+    max_abs_err_pct: float | None = None
+    evidence_group: str = "D"
+    usage_role: str = "regression"
 
     def rounded_metrics(self) -> tuple[float | None, ...]:
         values = self.mape_pct, self.bias_pct, self.within_20_pct, self.within_30_pct
@@ -92,9 +152,10 @@ class CorrelationValidationStats:
     def compact_summary(self) -> str:
         if self.n_points <= 0:
             return f"{self.display_name}: 无样本，未验证"
+        max_s = f", Max|e|={self.max_abs_err_pct:.1f}%" if self.max_abs_err_pct is not None else ""
         return (
             f"{self.display_name}（{self.status_badge}）: N={self.n_points}, MAPE={self.mape_pct:.1f}%, "
-            f"Bias={self.bias_pct:+.1f}%, ±30%命中={self.within_30_pct:.0f}% | 适用: {self.applicability_range}"
+            f"Bias={self.bias_pct:+.1f}%{max_s}, ±30%命中={self.within_30_pct:.0f}% | 适用: {self.applicability_range}"
         )
 
 
@@ -291,15 +352,25 @@ def load_custom_benchmark_csv(filepath: str | Path) -> list[dict[str, Any]]:
             ids[pid] = line
             point = _benchmark_row(row, regime, line)
             point.update(id=pid, fluid=row["fluid"], csv_line=line)
-            groups.setdefault(regime, []).append(point)
+            ev_grp = point.get("evidence_group", "D")
+            u_role = point.get("usage_role", "validation")
+            groups.setdefault((regime, ev_grp, u_role), []).append(point)
     except csv.Error as exc:
         raise ValueError(f"第 {reader.line_num} 行 CSV 语法错误：{exc}") from exc
     if not groups:
         raise ValueError("CSV 中没有实验数据行")
     return [
-        {"id": f"custom_{reg}", "regime": reg, "source_kind": "user",
-         "citation": f"用户导入数据 ({fp.name})", "provenance": "User CSV", "points": pts}
-        for reg, pts in groups.items()
+        {
+            "id": f"custom_{reg}_{ev_grp}_{u_role}",
+            "regime": reg,
+            "source_kind": "user",
+            "evidence_group": ev_grp,
+            "usage_role": u_role,
+            "citation": f"用户导入数据 ({fp.name})",
+            "provenance": f"User CSV ({EVIDENCE_GROUPS[ev_grp]} / {USAGE_ROLES[u_role]})",
+            "points": pts,
+        }
+        for (reg, ev_grp, u_role), pts in groups.items()
     ]
 
 
@@ -346,6 +417,27 @@ def _benchmark_row(row: dict[str, str], regime: str, line: int) -> dict[str, Any
         point[field_name] = value
     if ht not in point and dp not in point:
         raise ValueError(f"第 {line} 行至少填写一项有效观测 {ht} 或 {dp}")
+    # Optional point-level provenance & evidence tier metadata
+    if row.get("evidence_group"):
+        point["evidence_group"] = normalize_evidence_group(row["evidence_group"], default="D")
+    if row.get("usage_role"):
+        point["usage_role"] = normalize_usage_role(row["usage_role"], default="validation")
+    if row.get("area_basis"):
+        ab = row["area_basis"].strip().lower()
+        if ab not in ("projected", "developed", "unknown"):
+            raise ValueError(f"第 {line} 行 area_basis={row['area_basis']!r} 无效，仅支持 projected / developed / unknown")
+        point["area_basis"] = ab
+    for meta_key in ("figure_or_table", "raw_x", "raw_y", "units", "dp_tap_location"):
+        if row.get(meta_key):
+            point[meta_key] = row[meta_key].strip()
+    if row.get("exp_uncertainty_pct"):
+        try:
+            unc = float(row["exp_uncertainty_pct"])
+        except ValueError as exc:
+            raise ValueError(f"第 {line} 行 exp_uncertainty_pct={row['exp_uncertainty_pct']!r}，请填写数值") from exc
+        if not math.isfinite(unc) or unc < 0.0:
+            raise ValueError(f"第 {line} 行 exp_uncertainty_pct 必须为非负有限数")
+        point["exp_uncertainty_pct"] = unc
     return point
 
 
@@ -369,6 +461,8 @@ def _aggregate(
     fluids: set[str],
     sources: set[str],
     source_kind: str = "unknown",
+    evidence_group: str = "D",
+    usage_role: str = "regression",
 ) -> CorrelationValidationStats:
     meta = CORRELATION_METADATA.get(corr_id, {"name": corr_id, "range": "通用", "published": ""})
     n = len(pts)
@@ -389,6 +483,9 @@ def _aggregate(
             published_benchmark_note=meta["published"],
             source_kind=source_kind,
             status_badge="无样本/未验证",
+            max_abs_err_pct=None,
+            evidence_group=evidence_group,
+            usage_role=usage_role,
         )
     notes = sorted({p.geometry_note for p in pts if p.geometry_note})
     if category == "two_phase_dp":
@@ -400,10 +497,24 @@ def _aggregate(
                              f"Bias={sum(errs)/len(errs):+.1f}%（未核实参考）")
             elif reg == "condensation" and corr_id == "Amalfi2016DP":
                 notes.append("冷凝不适用，不计入 Amalfi2016DP 统计")
-    mape = sum(abs(p.err_pct) for p in pts) / n
+    abs_errs = [abs(p.err_pct) for p in pts]
+    mape = sum(abs_errs) / n
+    max_abs = max(abs_errs)
     bias = sum(p.err_pct for p in pts) / n
-    w20 = 100.0 * sum(1 for p in pts if abs(p.err_pct) <= 20.0) / n
-    w30 = 100.0 * sum(1 for p in pts if abs(p.err_pct) <= 30.0) / n
+    w20 = 100.0 * sum(1 for e in abs_errs if e <= 20.0) / n
+    w30 = 100.0 * sum(1 for e in abs_errs if e <= 30.0) / n
+    if source_kind == "synthetic":
+        badge = "合成数据/仅测试"
+    elif usage_role == "calibration":
+        badge = f"{evidence_group}组校准样本/非独立验证"
+    elif evidence_group == "C":
+        badge = "C组商业对标/非实验验证"
+    elif source_kind == "builtin":
+        badge = "内置参考/待核实"
+    elif source_kind == "user":
+        badge = f"用户数据({evidence_group}组)/未核实" if evidence_group != "D" else "用户数据/未核实"
+    else:
+        badge = "来源未知/未验证"
     return CorrelationValidationStats(
         corr_id=corr_id,
         category=category,
@@ -419,29 +530,67 @@ def _aggregate(
         dataset_sources="; ".join(sorted(sources)),
         published_benchmark_note=" | ".join([*notes, meta["published"]]),
         source_kind=source_kind,
-        status_badge={"builtin": "内置参考/待核实", "user": "用户数据/未核实",
-                      "synthetic": "合成数据/仅测试"}.get(source_kind, "来源未知/未验证"),
+        status_badge=badge,
         point_results=pts,
+        max_abs_err_pct=max_abs,
+        evidence_group=evidence_group,
+        usage_role=usage_role,
     )
 
 
 def run_experimental_validation(
     engine: Optional[PropertyEngine] = None,
     datasets: Optional[list[dict[str, Any]]] = None,
-    *, include_quarantined: bool = False,
+    *,
+    include_quarantined: bool = False,
+    calibration_point_ids: Optional[set[str] | list[str] | tuple[str, ...]] = None,
 ) -> list[CorrelationValidationStats]:
-    """Run all built-in OpenPHE correlations against experimental datasets and return MAPE/Bias stats."""
+    """Run all built-in OpenPHE correlations against experimental datasets and return MAPE/Bias stats.
+
+    Enforces A/B/C/D evidence-group separation and prohibits sharing sample IDs between
+    calibration and independent validation roles.
+    """
     eng = engine or PropertyEngine("auto")
     ds_list = datasets if datasets is not None else load_benchmark_datasets()
-    # Never pool observations from unlike sources. No imported claim grants verification.
-    groups: dict[str, list[dict[str, Any]]] = {}
+
+    # Check calibration vs validation sample-ID isolation across all incoming datasets
+    cal_ids: set[str] = {str(x).strip() for x in (calibration_point_ids or ()) if str(x).strip()}
+    val_ids: set[str] = set()
+    for ds in ds_list:
+        ds_role = normalize_usage_role(ds.get("usage_role"), default="regression")
+        for pt in ds.get("points", []):
+            if pt.get("quarantine") and not include_quarantined:
+                continue
+            p_role = normalize_usage_role(pt.get("usage_role"), default=ds_role)
+            pid = str(pt.get("id", "")).strip()
+            if pid:
+                if p_role == "calibration":
+                    cal_ids.add(pid)
+                elif p_role == "validation":
+                    val_ids.add(pid)
+    validate_calibration_validation_split(cal_ids, val_ids)
+
+    # Never pool observations from unlike sources, evidence groups, or usage roles.
+    # No imported self-declared flag grants verification.
+    groups: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
     for ds in ds_list:
         kind = ds.get("source_kind", "unknown")
-        groups.setdefault(kind, []).append(ds)
+        ev_grp = normalize_evidence_group(ds.get("evidence_group"), default="D")
+        u_role = normalize_usage_role(ds.get("usage_role"), default="regression")
+        groups.setdefault((kind, ev_grp, u_role), []).append(ds)
     if len(groups) > 1:
-        return [stat for subset in groups.values()
-                for stat in run_experimental_validation(eng, subset, include_quarantined=include_quarantined) if stat.n_points]
-    source_kind = next(iter(groups), "unknown")
+        return [
+            stat
+            for subset in groups.values()
+            for stat in run_experimental_validation(
+                eng,
+                subset,
+                include_quarantined=include_quarantined,
+                calibration_point_ids=cal_ids,
+            )
+            if stat.n_points
+        ]
+    source_kind, evidence_group, usage_role = next(iter(groups), ("unknown", "D", "regression"))
     settings = SolverSettings(enable_wall_viscosity=False)
 
     sp_corrs = (
@@ -468,6 +617,18 @@ def run_experimental_validation(
         pr.citation = citation
         pr.geometry_note = geometry_note
         pr.quality = None if regime == "single_phase" else float(pt["x"])
+        pr.evidence_group = normalize_evidence_group(pt.get("evidence_group"), default=evidence_group)
+        pr.usage_role = normalize_usage_role(pt.get("usage_role"), default=usage_role)
+        pr.figure_or_table = str(pt.get("figure_or_table", ds.get("figure_or_table", "")) or "")
+        pr.raw_x = str(pt.get("raw_x", "") or "")
+        pr.raw_y = str(pt.get("raw_y", "") or "")
+        pr.units = str(pt.get("units", ds.get("units", "")) or "")
+        pr.area_basis = str(pt.get("area_basis", ds.get("area_basis", "unknown")) or "unknown")
+        pr.dp_tap_location = str(pt.get("dp_tap_location", ds.get("dp_tap_location", "")) or "")
+        raw_unc = pt.get("exp_uncertainty_pct")
+        if raw_unc is None:
+            raw_unc = ds.get("uncertainty_dp_pct" if pr.metric in ("f_darcy", "dP_fric_kPa") else "uncertainty_htc_pct")
+        pr.exp_uncertainty_pct = float(raw_unc) if raw_unc is not None else None
         buckets.setdefault(key, []).append(pr)
         fluids_map.setdefault(key, set()).add(pr.fluid.replace("INCOMP::", ""))
         sources_map.setdefault(key, set()).add(citation)
@@ -614,6 +775,8 @@ def run_experimental_validation(
             fluids_map.get(key, set()),
             sources_map.get(key, set()),
             source_kind,
+            evidence_group,
+            usage_role,
         ))
     return results
 
@@ -701,10 +864,14 @@ def project_reference_rows(project, result, *, lookup, engine=None):
             pool = lookup(corr, category, engine=engine)
             points = [p for p in pool.point_results if p.regime == regime
                       and _fluid_key(p.fluid) == _fluid_key(stream.fluid_id)]
-            stat = _aggregate(corr, category, label, points, {stream.fluid_id},
-                              {p.citation for p in points}, pool.source_kind)
+            stat = _aggregate(
+                corr, category, label, points, {stream.fluid_id},
+                {p.citation for p in points}, pool.source_kind,
+                pool.evidence_group, pool.usage_role,
+            )
             mape, bias, _, _ = stat.rounded_metrics()
-            summary = (f"N={len(points)}, MAPE={mape}%, Bias={bias}%" if points
+            max_abs = None if stat.max_abs_err_pct is None else round(stat.max_abs_err_pct, 2)
+            summary = (f"N={len(points)}, MAPE={mape}%, Bias={bias}%, Max|e|={max_abs}%" if points
                        else "N=0，无同工质同相态样本")
             qualities = [p.quality for p in points if p.quality is not None]
             bounds = [min(qualities), max(qualities)] if qualities else None
@@ -713,7 +880,8 @@ def project_reference_rows(project, result, *, lookup, engine=None):
             basis = resolved_basis(project.plate, side, corr, category)
             rows.append(dict(quality_range=bounds, side=side, fluid=stream.fluid_id, category=category, regime=regime,
                              geometry_basis=basis, basis_label=basis_label(corr, category) + "；" + basis["applied"],
-                             label=label, corr=corr, n=len(points), mape=mape, bias=bias,
+                             label=label, corr=corr, n=len(points), mape=mape, bias=bias, max_abs_err_pct=max_abs,
+                             evidence_group=stat.evidence_group, usage_role=stat.usage_role,
                              status_badge=stat.status_badge, summary=summary,
                              geometry_notes=sorted({p.geometry_note for p in points if p.geometry_note}),
                              eligible_for_accuracy_claim=False, range=stat.applicability_range))
@@ -729,6 +897,7 @@ def export_validation_report_csv(stats: list[CorrelationValidationStats], filepa
             "类别", "关联式ID", "关联式名称", "验证状态", "实测样本数N",
             "MAPE_%", "Bias_%", "±20%命中率_%", "±30%命中率_%",
             "适用范围", "验证工质", "实验数据源", "原文献全库说明", "来源类型", "核实状态", "可用于精度声明",
+            "最大绝对偏差_%", "证据分组", "样本用途",
         ])
         for s in stats:
             metrics = (s.mape_pct, s.bias_pct, s.within_20_pct, s.within_30_pct)
@@ -738,5 +907,7 @@ def export_validation_report_csv(stats: list[CorrelationValidationStats], filepa
                   for x, fmt in zip(metrics, (".2f", "+.2f", ".1f", ".1f"))),
                 s.applicability_range, s.validated_fluids, s.dataset_sources, s.published_benchmark_note,
                 s.source_kind, s.verification_status, s.eligible_for_accuracy_claim,
+                "" if s.max_abs_err_pct is None else format(s.max_abs_err_pct, ".2f"),
+                s.evidence_group, s.usage_role,
             ])
     return out

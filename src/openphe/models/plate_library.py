@@ -121,12 +121,19 @@ class PlateLibraryEntry:
                 "sp_corr_cold": getattr(solver, "sp_corr_cold", "Martin1996"),
                 "calib_ht_scale": float(getattr(solver, "calib_ht_scale", 1.0)),
                 "calib_dp_scale": float(getattr(solver, "calib_dp_scale", 1.0)),
+                "calib_ht_scale_hot": float(getattr(solver, "calib_ht_scale_hot", 1.0)),
+                "calib_ht_scale_cold": float(getattr(solver, "calib_ht_scale_cold", 1.0)),
+                "calib_dp_scale_hot": float(getattr(solver, "calib_dp_scale_hot", 1.0)),
+                "calib_dp_scale_cold": float(getattr(solver, "calib_dp_scale_cold", 1.0)),
                 "custom_C": float(getattr(solver, "custom_C", 0.30)),
                 "custom_m": float(getattr(solver, "custom_m", 0.68)),
                 "custom_n": float(getattr(solver, "custom_n", 0.333)),
                 "custom_K1": float(getattr(solver, "custom_K1", 1.20)),
                 "custom_n1": float(getattr(solver, "custom_n1", -0.25)),
             }
+        for _sk in ("calib_ht_scale_hot", "calib_ht_scale_cold", "calib_dp_scale_hot", "calib_dp_scale_cold"):
+            if hasattr(solver, _sk):
+                setattr(solver, _sk, 1.0)
         if self.calib_mode == "power_law":
             solver.sp_corr_hot = "CustomPowerLaw"
             solver.sp_corr_cold = "CustomPowerLaw"

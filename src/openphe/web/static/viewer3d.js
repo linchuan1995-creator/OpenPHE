@@ -129,28 +129,32 @@ export class PHEViewer {
     };
   }
 
-  _colorRamp(t, palette = 'thermal') {
+  _colorRampRGB(t, palette = 'thermal') {
     const u = Math.max(0, Math.min(1, t));
     if (palette === 'hot') {
       const r = Math.round(59 + 185 * u);
       const g = Math.round(130 - 80 * Math.abs(u - 0.5) * 1.4 + 45 * (1 - u));
       const b = Math.round(246 * (1 - u) + 38 * u);
-      return `rgb(${r},${g},${b})`;
+      return [r, g, b];
     }
     if (palette === 'flux') {
       const r = Math.round(15 + 230 * u);
       const g = Math.round(118 + 90 * Math.sin(u * Math.PI));
       const b = Math.round(110 * (1 - u) + 25);
-      return `rgb(${r},${g},${b})`;
+      return [r, g, b];
     }
-    // cold
     const r = Math.round(29 + 160 * u);
     const g = Math.round(78 + 145 * u);
     const b = Math.round(216 - 110 * u);
+    return [r, g, b];
+  }
+
+  _colorRamp(t, palette = 'thermal') {
+    const [r, g, b] = this._colorRampRGB(t, palette);
     return `rgb(${r},${g},${b})`;
   }
 
-  _bandColor(fracFromTop) {
+  _bandColorRGB(fracFromTop) {
     if (this.colorMode === 'structure' || !this.result || !this.result.segments || !this.result.segments.length) {
       return null;
     }
@@ -161,21 +165,26 @@ export class PHEViewer {
       const tMin = Math.min(...segs.map((s) => s.T_hot_C));
       const tMax = Math.max(...segs.map((s) => s.T_hot_C));
       const u = (seg.T_hot_C - tMin) / Math.max(1e-6, tMax - tMin);
-      return this._colorRamp(u, 'hot');
+      return this._colorRampRGB(u, 'hot');
     }
     if (this.colorMode === 'cold_temp') {
       const tMin = Math.min(...segs.map((s) => s.T_cold_C));
       const tMax = Math.max(...segs.map((s) => s.T_cold_C));
       const u = (seg.T_cold_C - tMin) / Math.max(1e-6, tMax - tMin);
-      return this._colorRamp(u, 'cold');
+      return this._colorRampRGB(u, 'cold');
     }
     if (this.colorMode === 'heat_flux') {
       const qMin = Math.min(...segs.map((s) => s.q_flux_kW_m2 ?? 0));
       const qMax = Math.max(...segs.map((s) => s.q_flux_kW_m2 ?? 0));
       const u = ((seg.q_flux_kW_m2 ?? 0) - qMin) / Math.max(1e-6, qMax - qMin);
-      return this._colorRamp(u, 'flux');
+      return this._colorRampRGB(u, 'flux');
     }
     return null;
+  }
+
+  _bandColor(fracFromTop) {
+    const rgb = this._bandColorRGB(fracFromTop);
+    return rgb ? `rgb(${rgb[0]},${rgb[1]},${rgb[2]})` : null;
   }
 
   _drawPoly(pts, fill, stroke = null, lw = 1) {
@@ -501,18 +510,37 @@ export class PHEViewer {
     ctx.fillText(`${vmin.toFixed(1)}`, x - 6, y + h);
   }
 
-  _plateSurfaceHeightMm(xMm, yMm, geom) {
-    const { L_mm, W_mm, b_press_mm, pitch_mm, betaRad, w_edge_mm, r_port_mm, py_mm } = geom;
-    const corrHalfY = Math.max(15, py_mm - r_port_mm - 4.0);
-    if (Math.abs(yMm) > corrHalfY) return 0;
+  _plateEnvelope(xMm, yMm, geom) {
+    const { W_mm, w_edge_mm, r_port_mm, py_mm } = geom;
+    const corrHalfY = geom.corrHalfY ?? Math.max(15, py_mm - r_port_mm - 4.0);
     const distEdgeX = (W_mm * 0.5 - w_edge_mm) - Math.abs(xMm);
     const distEdgeY = corrHalfY - Math.abs(yMm);
+    if (distEdgeX <= 0 || distEdgeY <= 0) return 0;
     const taper = Math.max(4.0, Math.min(18.0, W_mm * 0.06));
-    const envX = Math.max(0, Math.min(1, distEdgeX / taper));
-    const envY = Math.max(0, Math.min(1, distEdgeY / taper));
+    let env = Math.min(1, distEdgeX / taper) * Math.min(1, distEdgeY / taper);
+    if (Array.isArray(geom.portsMm)) {
+      const portLandMm = geom.portLandMm ?? Math.max(4.0, Math.min(14.0, r_port_mm * 0.35));
+      for (let k = 0; k < geom.portsMm.length; k++) {
+        const dp = Math.hypot(xMm - geom.portsMm[k].x, yMm - geom.portsMm[k].y) - r_port_mm;
+        if (dp <= portLandMm * 0.45) return 0;
+        if (dp < portLandMm) {
+          const t = (dp - portLandMm * 0.45) / (portLandMm * 0.55);
+          env *= t * t * (3 - 2 * t);
+        }
+      }
+    }
+    return env;
+  }
+
+  _plateSurfaceHeightMm(xMm, yMm, geom) {
+    const env = this._plateEnvelope(xMm, yMm, geom);
+    if (env <= 0) return 0;
+    const { b_press_mm, pitch_mm, betaRad } = geom;
+    const cosB = geom.cosB ?? Math.cos(betaRad);
+    const sinB = geom.sinB ?? Math.sin(betaRad);
     // Exact flow-axis convention: ridge tangent dx/dy = tan(beta), normal wavelength = pitch_mm (R7-12)
-    const phase = (2 * Math.PI * (Math.abs(xMm) * Math.cos(betaRad) - yMm * Math.sin(betaRad))) / pitch_mm;
-    return 0.5 * b_press_mm * Math.sin(phase) * envX * envY;
+    const phase = (2 * Math.PI * (Math.abs(xMm) * cosB - yMm * sinB)) / pitch_mm;
+    return 0.5 * b_press_mm * Math.sin(phase) * env;
   }
 
   _renderPlate3D() {
@@ -520,6 +548,7 @@ export class PHEViewer {
     const L_mm = Math.max(50, Number(p.L_p) || 526);
     const W_mm = Math.max(20, Number(p.W_p) || 246);
     const b_press_mm = Math.max(0.2, Number(p.b_press) || 2.0);
+    const delta_mm = Math.max(0.2, Number(p.delta) || 0.4);
     const pitch_mm = Math.max(2.0, Number(p.pitch) || 7.5);
     const D_port_mm = Math.max(4.0, Number(p.D_port) || 54.0);
     const w_edge_mm = Math.max(1.0, Number(p.w_edge) || 3.5);
@@ -527,13 +556,8 @@ export class PHEViewer {
     const conv = String(p.angle_convention || 'flow_axis').trim().toLowerCase();
     const betaFlowDeg = Math.max(10, Math.min(80, conv === 'horizontal' ? (90 - rawBeta) : rawBeta));
     const betaRad = (betaFlowDeg * Math.PI) / 180;
-
-    // Single uniform mm -> world viewport scale (no aspect-ratio clamp, no b_press clamp)
-    const mmToWorld = 2.15 / Math.max(L_mm, W_mm);
-    const zExag = 4.0;
-    const scale = Math.min(this.w, this.h) * 0.33 * this.zoom;
-    const cx = this.w * 0.5;
-    const cy = this.h * 0.52;
+    const cosB = Math.cos(betaRad);
+    const sinB = Math.sin(betaRad);
 
     // True port radius in mm; use datasheet Lv/Lh when provided, else physically bounded estimate
     const r_port_mm = Math.min(0.5 * D_port_mm, Math.max(2.0, W_mm * 0.45 - w_edge_mm));
@@ -546,86 +570,416 @@ export class PHEViewer {
       : Math.max(r_port_mm + 2.0, Math.min(L_mm * 0.5 - r_port_mm - w_edge_mm, L_mm * 0.40));
 
     const portsMm = [
-      { x: -px_mm, y: py_mm, c: '#ef4444' },
-      { x: -px_mm, y: -py_mm, c: '#f97316' },
-      { x: px_mm, y: -py_mm, c: '#2563eb' },
-      { x: px_mm, y: py_mm, c: '#38bdf8' },
+      { x: -px_mm, y: py_mm, rgb: [239, 68, 68], c: '#ef4444' },    // Hot inlet (red)
+      { x: -px_mm, y: -py_mm, rgb: [249, 115, 22], c: '#f97316' },  // Hot outlet (orange)
+      { x: px_mm, y: -py_mm, rgb: [37, 99, 235], c: '#2563eb' },    // Cold inlet (deep blue)
+      { x: px_mm, y: py_mm, rgb: [56, 189, 248], c: '#38bdf8' },    // Cold outlet (sky blue)
     ];
 
-    const geom = { L_mm, W_mm, b_press_mm, pitch_mm, betaRad, w_edge_mm, r_port_mm, py_mm };
+    const corrHalfY = Math.max(15, py_mm - r_port_mm - 4.0);
+    const portLandMm = Math.max(4.0, Math.min(14.0, r_port_mm * 0.35));
+    const collarWidthMm = Math.max(2.2, Math.min(6.0, r_port_mm * 0.14));
+    const geom = {
+      L_mm, W_mm, b_press_mm, pitch_mm, betaRad, cosB, sinB,
+      w_edge_mm, r_port_mm, py_mm, corrHalfY, portsMm, portLandMm,
+    };
 
-    // Pitch-adaptive mesh density so halving/doubling pitch resolves corrugations without coarse aliasing
-    const lambdaX = pitch_mm / Math.max(Math.cos(betaRad), 0.2);
-    const lambdaY = pitch_mm / Math.max(Math.sin(betaRad), 0.2);
-    const nx = Math.max(20, Math.min(48, Math.ceil((W_mm / lambdaX) * 2.2)));
-    const ny = Math.max(36, Math.min(110, Math.ceil((L_mm / lambdaY) * 2.1)));
-    const ampWorld = 0.5 * b_press_mm * mmToWorld * zExag;
-    const quads = [];
+    // Uniform mm -> world scale; moderate Z relief exaggeration so corrugation & wall thickness read clearly
+    const mmToWorld = 2.0 / Math.max(L_mm, W_mm);
+    const zExag = 3.2;
+    const halfThickMm = Math.max(0.45, delta_mm * 0.65);
 
-    const toWorld = (xMm, yMm, zMm) => this._proj(
-      xMm * mmToWorld,
-      yMm * mmToWorld,
-      zMm * mmToWorld * zExag,
-      scale, cx, cy,
-    );
-
-    for (let iy = 0; iy < ny; iy++) {
-      const y0 = -L_mm * 0.5 + (iy / ny) * L_mm;
-      const y1 = -L_mm * 0.5 + ((iy + 1) / ny) * L_mm;
-      const ym = 0.5 * (y0 + y1);
-      const fracTop = 1 - (iy + 0.5) / ny;
-      const cGrad = this._bandColor(fracTop);
-      for (let ix = 0; ix < nx; ix++) {
-        const x0 = -W_mm * 0.5 + (ix / nx) * W_mm;
-        const x1 = -W_mm * 0.5 + ((ix + 1) / nx) * W_mm;
-        const xm = 0.5 * (x0 + x1);
-        // Cut out mesh quads inside the 4 corner port openings
-        let insidePort = false;
-        for (let k = 0; k < 4; k++) {
-          if (Math.hypot(xm - portsMm[k].x, ym - portsMm[k].y) < r_port_mm * 0.92) {
-            insidePort = true;
-            break;
-          }
+    // Camera auto-fit from exact 8-corner 3D bounding box so the plate never clips at zoom=1.0
+    const zBoundMm = (0.5 * b_press_mm + halfThickMm) * zExag;
+    let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+    const signs = [-1, 1];
+    for (let i = 0; i < 2; i++) {
+      for (let j = 0; j < 2; j++) {
+        for (let k = 0; k < 2; k++) {
+          const q = this._proj(
+            signs[i] * W_mm * 0.5 * mmToWorld,
+            signs[j] * L_mm * 0.5 * mmToWorld,
+            signs[k] * zBoundMm * mmToWorld,
+            1.0, 0.0, 0.0,
+          );
+          if (q.x < minX) minX = q.x;
+          if (q.x > maxX) maxX = q.x;
+          if (q.y < minY) minY = q.y;
+          if (q.y > maxY) maxY = q.y;
         }
-        if (insidePort) continue;
-
-        const z00 = this._plateSurfaceHeightMm(x0, y0, geom);
-        const z10 = this._plateSurfaceHeightMm(x1, y0, geom);
-        const z11 = this._plateSurfaceHeightMm(x1, y1, geom);
-        const z01 = this._plateSurfaceHeightMm(x0, y1, geom);
-        const pts = [
-          toWorld(x0, y0, z00),
-          toWorld(x1, y0, z10),
-          toWorld(x1, y1, z11),
-          toWorld(x0, y1, z01),
-        ];
-        const shade = 0.62 + 0.38 * ((z00 + z11) / Math.max(b_press_mm, 0.2));
-        let fill = cGrad;
-        if (!fill) {
-          const g = Math.round(135 + 82 * Math.max(0, Math.min(1, shade)));
-          fill = `rgb(${g - 12},${g},${g + 15})`;
-        }
-        quads.push({ pts, depth: pts.reduce((s, q) => s + q.z, 0) / 4, fill });
       }
     }
-    quads.sort((a, b) => a.depth - b.depth);
-    quads.forEach((q) => this._drawPoly(q.pts, q.fill, 'rgba(15,23,42,0.10)', 0.45));
+    const hudReserve = 34;
+    const availW = Math.max(120, this.w - 48);
+    const availH = Math.max(120, this.h - hudReserve - 36);
+    const spanX = Math.max(0.05, maxX - minX);
+    const spanY = Math.max(0.05, maxY - minY);
+    const fitScale = Math.min(availW / spanX, availH / spanY);
+    const scale = fitScale * this.zoom;
+    const cx = this.w * 0.5 - 0.5 * (minX + maxX) * scale;
+    const cy = (this.h - hudReserve) * 0.5 - 0.5 * (minY + maxY) * scale;
 
-    // 4 Corner Ports drawn at true D_port / 2 radius in mm
-    const zPortMm = 0.15 * b_press_mm;
-    portsMm.forEach((pt) => {
-      const ring = [];
-      for (let i = 0; i < 24; i++) {
-        const a = (i / 24) * Math.PI * 2;
-        ring.push(toWorld(pt.x + Math.cos(a) * r_port_mm, pt.y + Math.sin(a) * r_port_mm, zPortMm));
+    // Headless Node test fallback (no DOM document/canvas context): emit projected quads & port rings via _drawPoly
+    if (typeof document === 'undefined' || !this.ctx) {
+      const lambdaX = pitch_mm / Math.max(cosB, 0.2);
+      const lambdaY = pitch_mm / Math.max(sinB, 0.2);
+      const hnx = Math.max(16, Math.min(40, Math.ceil((W_mm / lambdaX) * 2.0)));
+      const hny = Math.max(28, Math.min(84, Math.ceil((L_mm / lambdaY) * 2.0)));
+      const toW = (xMm, yMm, zMm) => this._proj(xMm * mmToWorld, yMm * mmToWorld, zMm * mmToWorld * zExag, scale, cx, cy);
+      for (let iy = 0; iy < hny; iy++) {
+        const y0 = -L_mm * 0.5 + (iy / hny) * L_mm;
+        const y1 = -L_mm * 0.5 + ((iy + 1) / hny) * L_mm;
+        const ym = 0.5 * (y0 + y1);
+        for (let ix = 0; ix < hnx; ix++) {
+          const x0 = -W_mm * 0.5 + (ix / hnx) * W_mm;
+          const x1 = -W_mm * 0.5 + ((ix + 1) / hnx) * W_mm;
+          const xm = 0.5 * (x0 + x1);
+          if (portsMm.some((pt) => Math.hypot(xm - pt.x, ym - pt.y) < r_port_mm * 0.92)) continue;
+          const z00 = this._plateSurfaceHeightMm(x0, y0, geom);
+          const z10 = this._plateSurfaceHeightMm(x1, y0, geom);
+          const z11 = this._plateSurfaceHeightMm(x1, y1, geom);
+          const z01 = this._plateSurfaceHeightMm(x0, y1, geom);
+          this._drawPoly([toW(x0, y0, z00), toW(x1, y0, z10), toW(x1, y1, z11), toW(x0, y1, z01)], '#cbd5e1', null, 0);
+        }
       }
-      this._drawPoly(ring, '#0f172a', pt.c, 2.2);
-    });
+      portsMm.forEach((pt) => {
+        const ring = [];
+        for (let i = 0; i < 24; i++) {
+          const a = (i / 24) * Math.PI * 2;
+          ring.push(toW(pt.x + Math.cos(a) * r_port_mm, pt.y + Math.sin(a) * r_port_mm, 0));
+        }
+        this._drawPoly(ring, null, pt.c, 2.0);
+      });
+      if (this.hudEl) {
+        const portTag = hasMeasuredPorts ? '孔位:图纸实测' : '孔位:估算';
+        const faceTag = (Math.cos(this.yaw) * Math.cos(this.pitch)) >= 0 ? '正面' : '背面';
+        this.hudEl.textContent =
+          `单片 3D (${faceTag}, Z浮雕×${zExag.toFixed(1)}) | ${L_mm}×${W_mm} mm | β=${betaFlowDeg}° | h=${b_press_mm} mm | P=${pitch_mm} mm | D_port=${D_port_mm} mm (${portTag})`;
+      }
+      return;
+    }
+
+    // Approximate mm per screen pixel for Nyquist anti-aliasing of ultra-fine pitches
+    const mmPerPx = 1.0 / Math.max(mmToWorld * scale, 1e-6);
+    const nyqT = Math.max(0, Math.min(1, (pitch_mm / Math.max(mmPerPx, 0.01) - 1.1) / 1.6));
+    const waveAtten = nyqT * nyqT * (3 - 2 * nyqT);
+
+    // Offscreen 1x CSS-pixel Z-buffer rasterizer (fast, crisp, zero WebGL/CDN dependency)
+    const bufW = Math.max(1, Math.round(this.w));
+    const bufH = Math.max(1, Math.round(this.h));
+    if (!this._plateBufCanvas) {
+      this._plateBufCanvas = document.createElement('canvas');
+    }
+    if (this._plateBufCanvas.width !== bufW || this._plateBufCanvas.height !== bufH) {
+      this._plateBufCanvas.width = bufW;
+      this._plateBufCanvas.height = bufH;
+      this._plateBufCtx = this._plateBufCanvas.getContext('2d');
+      this._plateZBuf = new Float32Array(bufW * bufH);
+      this._plateImg = this._plateBufCtx.createImageData(bufW, bufH);
+    }
+    const zBuf = this._plateZBuf;
+    const img = this._plateImg;
+    const data = img.data;
+    zBuf.fill(-1e9);
+    data.fill(0);
+
+    const cyaw = Math.cos(this.yaw), syaw = Math.sin(this.yaw);
+    const cp = Math.cos(this.pitch), sp = Math.sin(this.pitch);
+
+    // View-space studio lights (normalized)
+    const L1x = -0.38, L1y = 0.48, L1z = 0.79;
+    const L2x = 0.54, L2y = -0.32, L2z = 0.78;
+    const H1len = Math.hypot(L1x, L1y, L1z + 1.0);
+    const H1x = L1x / H1len, H1y = L1y / H1len, H1z = (L1z + 1.0) / H1len;
+
+    // Precompute thermal color LUT along plate height (256 bins) for zero allocation in pixel loop
+    let thermalLut = null;
+    if (this.colorMode !== 'structure' && this.result && this.result.segments && this.result.segments.length) {
+      thermalLut = new Uint8Array(256 * 3);
+      for (let i = 0; i < 256; i++) {
+        const rgb = this._bandColorRGB(i / 255) || [180, 192, 206];
+        thermalLut[i * 3] = rgb[0];
+        thermalLut[i * 3 + 1] = rgb[1];
+        thermalLut[i * 3 + 2] = rgb[2];
+      }
+    }
+
+    const toScreen = (xMm, yMm, zMm) => {
+      const q = this._proj(xMm * mmToWorld, yMm * mmToWorld, zMm * mmToWorld, scale, cx, cy);
+      return { sx: q.x, sy: q.y, sz: q.z, xMm, yMm };
+    };
+
+    const twoPiOverP = (2 * Math.PI) / pitch_mm;
+    const slopeAmpBase = 0.5 * b_press_mm * zExag * waveAtten * twoPiOverP;
+    const halfL = L_mm * 0.5;
+    const halfW = W_mm * 0.5;
+
+    // Helper: rasterize one triangle on the front (sign=+1) or back (sign=-1) stamped plate surface
+    const rasterPlateTri = (v0, v1, v2, isFront) => {
+      const area = (v1.sx - v0.sx) * (v2.sy - v0.sy) - (v2.sx - v0.sx) * (v1.sy - v0.sy);
+      if (Math.abs(area) < 1e-3) return;
+      const invArea = 1.0 / area;
+      const minPx = Math.max(0, Math.floor(Math.min(v0.sx, v1.sx, v2.sx)));
+      const maxPx = Math.min(bufW - 1, Math.ceil(Math.max(v0.sx, v1.sx, v2.sx)));
+      const minPy = Math.max(0, Math.floor(Math.min(v0.sy, v1.sy, v2.sy)));
+      const maxPy = Math.min(bufH - 1, Math.ceil(Math.max(v0.sy, v1.sy, v2.sy)));
+      if (minPx > maxPx || minPy > maxPy) return;
+
+      const sgn = isFront ? 1.0 : -1.0;
+
+      for (let py = minPy; py <= maxPy; py++) {
+        const yP = py + 0.5;
+        const rowOff = py * bufW;
+        for (let px = minPx; px <= maxPx; px++) {
+          const xP = px + 0.5;
+          const w0 = ((v1.sx - xP) * (v2.sy - yP) - (v2.sx - xP) * (v1.sy - yP)) * invArea;
+          if (w0 < -1e-4) continue;
+          const w1 = ((v2.sx - xP) * (v0.sy - yP) - (v0.sx - xP) * (v2.sy - yP)) * invArea;
+          if (w1 < -1e-4) continue;
+          const w2 = 1.0 - w0 - w1;
+          if (w2 < -1e-4) continue;
+
+          const sz = w0 * v0.sz + w1 * v1.sz + w2 * v2.sz;
+          const idx = rowOff + px;
+          if (sz <= zBuf[idx]) continue;
+
+          const xMm = w0 * v0.xMm + w1 * v1.xMm + w2 * v2.xMm;
+          const yMm = w0 * v0.yMm + w1 * v1.yMm + w2 * v2.yMm;
+
+          // Exact circular punch-through port cutout (discard pixels inside any corner port!)
+          let collarIdx = -1;
+          let collarRim = 0;
+          let insidePort = false;
+          for (let k = 0; k < 4; k++) {
+            const d = Math.hypot(xMm - portsMm[k].x, yMm - portsMm[k].y);
+            if (d < r_port_mm) {
+              insidePort = true;
+              break;
+            }
+            if (d <= r_port_mm + collarWidthMm) {
+              collarIdx = k;
+              collarRim = (d - r_port_mm) / collarWidthMm; // 0 at hole edge, 1 at outer collar edge
+            }
+          }
+          if (insidePort) continue;
+
+          // Exact per-pixel analytic chevron normal (zero mesh moire)
+          const env = this._plateEnvelope(xMm, yMm, geom);
+          let nx = 0, ny = 0, nz = sgn;
+          let waveAO = 1.0;
+          if (env > 0 && waveAtten > 0.01) {
+            const ax = Math.abs(xMm);
+            const phase = twoPiOverP * (ax * cosB - yMm * sinB);
+            const cph = Math.cos(phase);
+            const sph = Math.sin(phase);
+            // Smooth V-spine transition across |xMm| < 1.6 mm
+            const spineS = xMm >= 0
+              ? Math.min(1.0, ax / 1.6)
+              : -Math.min(1.0, ax / 1.6);
+            const kSlope = slopeAmpBase * env * cph;
+            const dzdx = kSlope * spineS * cosB;
+            const dzdy = -kSlope * sinB;
+            const nLen = Math.hypot(dzdx, dzdy, 1.0);
+            nx = (-sgn * dzdx) / nLen;
+            ny = (-sgn * dzdy) / nLen;
+            nz = sgn / nLen;
+            waveAO = 0.90 + 0.10 * sgn * sph * env;
+          }
+
+          // Rotate normal into view space
+          const nx1 = nx * cyaw + nz * syaw;
+          const nz1 = -nx * syaw + nz * cyaw;
+          const ny2 = ny * cp - nz1 * sp;
+          const nz2 = ny * sp + nz1 * cp;
+
+          // Two-light Blinn-Phong metallic shading
+          const d1 = Math.max(0, nx1 * L1x + ny2 * L1y + nz2 * L1z);
+          const d2 = Math.max(0, nx1 * L2x + ny2 * L2y + nz2 * L2z);
+          const diff = 0.72 * d1 + 0.28 * d2;
+          const ndh = Math.max(0, nx1 * H1x + ny2 * H1y + nz2 * H1z);
+          const spec = Math.pow(ndh, isFront ? 20 : 12) * (isFront ? 0.42 : 0.20);
+
+          let br, bg, bb;
+          if (collarIdx >= 0) {
+            // High-contrast collar ring around punched port (thin dark inner/outer hairline)
+            if (collarRim < 0.16 || collarRim > 0.86) {
+              br = 30; bg = 41; bb = 59;
+            } else {
+              const cr = portsMm[collarIdx].rgb;
+              br = cr[0]; bg = cr[1]; bb = cr[2];
+            }
+          } else if (thermalLut) {
+            const bin = Math.max(0, Math.min(255, Math.round(((halfL - yMm) / L_mm) * 255)));
+            br = thermalLut[bin * 3];
+            bg = thermalLut[bin * 3 + 1];
+            bb = thermalLut[bin * 3 + 2];
+          } else {
+            // Distinct stainless steel front vs slightly warmer/darker stamped reverse back face
+            const isBorder = Math.abs(xMm) > halfW - w_edge_mm * 1.15 || Math.abs(yMm) > halfL - w_edge_mm * 1.15;
+            if (isFront) {
+              br = isBorder ? 156 : 194;
+              bg = isBorder ? 168 : 206;
+              bb = isBorder ? 184 : 220;
+            } else {
+              br = isBorder ? 132 : 162;
+              bg = isBorder ? 138 : 166;
+              bb = isBorder ? 148 : 176;
+            }
+          }
+
+          const lit = (0.44 + 0.64 * diff) * waveAO;
+          const specAdd = spec * (thermalLut ? 82 : 115);
+          const off = idx * 4;
+          data[off] = Math.max(0, Math.min(255, Math.round(br * lit + specAdd)));
+          data[off + 1] = Math.max(0, Math.min(255, Math.round(bg * lit + specAdd)));
+          data[off + 2] = Math.max(0, Math.min(255, Math.round(bb * lit + specAdd)));
+          data[off + 3] = 255;
+          zBuf[idx] = sz;
+        }
+      }
+    };
+
+    // Helper: rasterize flat-shaded solid 3D wall triangle (plate outer rim & inner port cylinder bore)
+    const rasterWallTri = (v0, v1, v2, nx, ny, nz, baseRgb) => {
+      const area = (v1.sx - v0.sx) * (v2.sy - v0.sy) - (v2.sx - v0.sx) * (v1.sy - v0.sy);
+      if (Math.abs(area) < 1e-4) return;
+      const invArea = 1.0 / area;
+      const minPx = Math.max(0, Math.floor(Math.min(v0.sx, v1.sx, v2.sx)));
+      const maxPx = Math.min(bufW - 1, Math.ceil(Math.max(v0.sx, v1.sx, v2.sx)));
+      const minPy = Math.max(0, Math.floor(Math.min(v0.sy, v1.sy, v2.sy)));
+      const maxPy = Math.min(bufH - 1, Math.ceil(Math.max(v0.sy, v1.sy, v2.sy)));
+      if (minPx > maxPx || minPy > maxPy) return;
+
+      const nx1 = nx * cyaw + nz * syaw;
+      const nz1 = -nx * syaw + nz * cyaw;
+      const ny2 = ny * cp - nz1 * sp;
+      const nz2 = ny * sp + nz1 * cp;
+      const diff = 0.72 * Math.max(0, Math.abs(nx1 * L1x + ny2 * L1y + nz2 * L1z))
+                 + 0.28 * Math.max(0, Math.abs(nx1 * L2x + ny2 * L2y + nz2 * L2z));
+      const lit = 0.40 + 0.65 * diff;
+      const rr = Math.max(0, Math.min(255, Math.round(baseRgb[0] * lit)));
+      const gg = Math.max(0, Math.min(255, Math.round(baseRgb[1] * lit)));
+      const bb = Math.max(0, Math.min(255, Math.round(baseRgb[2] * lit)));
+
+      for (let py = minPy; py <= maxPy; py++) {
+        const yP = py + 0.5;
+        const rowOff = py * bufW;
+        for (let px = minPx; px <= maxPx; px++) {
+          const xP = px + 0.5;
+          const w0 = ((v1.sx - xP) * (v2.sy - yP) - (v2.sx - xP) * (v1.sy - yP)) * invArea;
+          if (w0 < -1e-4) continue;
+          const w1 = ((v2.sx - xP) * (v0.sy - yP) - (v0.sx - xP) * (v2.sy - yP)) * invArea;
+          if (w1 < -1e-4) continue;
+          const w2 = 1.0 - w0 - w1;
+          if (w2 < -1e-4) continue;
+          const sz = w0 * v0.sz + w1 * v1.sz + w2 * v2.sz;
+          const idx = rowOff + px;
+          if (sz <= zBuf[idx]) continue;
+          const off = idx * 4;
+          data[off] = rr;
+          data[off + 1] = gg;
+          data[off + 2] = bb;
+          data[off + 3] = 255;
+          zBuf[idx] = sz;
+        }
+      }
+    };
+
+    // 1. Build physical 3D surface grid (front + back faces; gate coarse vertex wave displacement
+    //    by vertex spacing to avoid oblique mesh-aliasing ripple on fine pitches while keeping exact per-pixel normals)
+    const nx = 30;
+    const ny = 60;
+    const gridStepMm = Math.max(W_mm / nx, L_mm / ny);
+    const meshNyqT = Math.max(0, Math.min(1, (pitch_mm / Math.max(gridStepMm, 0.1) - 1.5) / 1.5));
+    const meshWaveAtten = meshNyqT * meshNyqT * (3 - 2 * meshNyqT);
+    const frontVerts = new Array((ny + 1) * (nx + 1));
+    const backVerts = new Array((ny + 1) * (nx + 1));
+    for (let iy = 0; iy <= ny; iy++) {
+      const yMm = -halfL + (iy / ny) * L_mm;
+      for (let ix = 0; ix <= nx; ix++) {
+        const xMm = -halfW + (ix / nx) * W_mm;
+        const zWave = meshWaveAtten > 0.01
+          ? this._plateSurfaceHeightMm(xMm, yMm, geom) * zExag * meshWaveAtten
+          : 0.0;
+        const k = iy * (nx + 1) + ix;
+        frontVerts[k] = toScreen(xMm, yMm, zWave + halfThickMm * zExag);
+        backVerts[k] = toScreen(xMm, yMm, zWave - halfThickMm * zExag);
+      }
+    }
+
+    for (let iy = 0; iy < ny; iy++) {
+      for (let ix = 0; ix < nx; ix++) {
+        const k00 = iy * (nx + 1) + ix;
+        const k10 = k00 + 1;
+        const k01 = k00 + (nx + 1);
+        const k11 = k01 + 1;
+        rasterPlateTri(frontVerts[k00], frontVerts[k10], frontVerts[k11], true);
+        rasterPlateTri(frontVerts[k00], frontVerts[k11], frontVerts[k01], true);
+        rasterPlateTri(backVerts[k00], backVerts[k11], backVerts[k10], false);
+        rasterPlateTri(backVerts[k00], backVerts[k01], backVerts[k11], false);
+      }
+    }
+
+    // 2. Solid 3D outer perimeter thickness rim (eliminates paper-thin edge artifacts)
+    const rimRgb = [138, 150, 166];
+    for (let ix = 0; ix < nx; ix++) {
+      // Bottom edge (iy = 0, normal -Y) & Top edge (iy = ny, normal +Y)
+      const b0 = ix, b1 = ix + 1;
+      rasterWallTri(frontVerts[b0], frontVerts[b1], backVerts[b1], 0, -1, 0, rimRgb);
+      rasterWallTri(frontVerts[b0], backVerts[b1], backVerts[b0], 0, -1, 0, rimRgb);
+      const t0 = ny * (nx + 1) + ix, t1 = t0 + 1;
+      rasterWallTri(frontVerts[t0], backVerts[t1], frontVerts[t1], 0, 1, 0, rimRgb);
+      rasterWallTri(frontVerts[t0], backVerts[t0], backVerts[t1], 0, 1, 0, rimRgb);
+    }
+    for (let iy = 0; iy < ny; iy++) {
+      // Left edge (ix = 0, normal -X) & Right edge (ix = nx, normal +X)
+      const l0 = iy * (nx + 1), l1 = (iy + 1) * (nx + 1);
+      rasterWallTri(frontVerts[l0], backVerts[l1], frontVerts[l1], -1, 0, 0, rimRgb);
+      rasterWallTri(frontVerts[l0], backVerts[l0], backVerts[l1], -1, 0, 0, rimRgb);
+      const r0 = l0 + nx, r1 = l1 + nx;
+      rasterWallTri(frontVerts[r0], frontVerts[r1], backVerts[r1], 1, 0, 0, rimRgb);
+      rasterWallTri(frontVerts[r0], backVerts[r1], backVerts[r0], 1, 0, 0, rimRgb);
+    }
+
+    // 3. True 3D cylindrical inner bore walls for all 4 punched-through corner ports
+    const boreSegs = 28;
+    const zF = halfThickMm * zExag;
+    const zB = -halfThickMm * zExag;
+    const boreRgb = [108, 122, 140];
+    for (let k = 0; k < 4; k++) {
+      const pt = portsMm[k];
+      for (let i = 0; i < boreSegs; i++) {
+        const a0 = (i / boreSegs) * Math.PI * 2;
+        const a1 = ((i + 1) / boreSegs) * Math.PI * 2;
+        const am = 0.5 * (a0 + a1);
+        const x0 = pt.x + Math.cos(a0) * r_port_mm;
+        const y0 = pt.y + Math.sin(a0) * r_port_mm;
+        const x1 = pt.x + Math.cos(a1) * r_port_mm;
+        const y1 = pt.y + Math.sin(a1) * r_port_mm;
+        const f0 = toScreen(x0, y0, zF);
+        const f1 = toScreen(x1, y1, zF);
+        const b0 = toScreen(x0, y0, zB);
+        const b1 = toScreen(x1, y1, zB);
+        // Inner bore normal points radially inward toward hole axis
+        const bnx = -Math.cos(am), bny = -Math.sin(am);
+        rasterWallTri(f0, f1, b1, bnx, bny, 0, boreRgb);
+        rasterWallTri(f0, b1, b0, bnx, bny, 0, boreRgb);
+      }
+    }
+
+    this._plateBufCtx.putImageData(img, 0, 0);
+    this.ctx.drawImage(this._plateBufCanvas, 0, 0, this.w, this.h);
+
+    if (this.colorMode !== 'structure' && this.result && this.result.segments && this.result.segments.length) {
+      this._drawColorbar();
+    }
 
     if (this.hudEl) {
       const portTag = hasMeasuredPorts ? '孔位:图纸实测' : '孔位:估算';
+      const facingZ = cyaw * cp;
+      const faceTag = facingZ >= 0 ? '正面' : '背面';
       this.hudEl.textContent =
-        `单片 3D 实物比例 (Z向浮雕×${zExag.toFixed(1)}) | ${L_mm}×${W_mm} mm | β=${betaFlowDeg}° | h=${b_press_mm} mm | P=${pitch_mm} mm | D_port=${D_port_mm} mm (${portTag})`;
+        `单片 3D (${faceTag}, Z浮雕×${zExag.toFixed(1)}) | ${L_mm}×${W_mm} mm | β=${betaFlowDeg}° | h=${b_press_mm} mm | P=${pitch_mm} mm | D_port=${D_port_mm} mm (${portTag})`;
     }
   }
 

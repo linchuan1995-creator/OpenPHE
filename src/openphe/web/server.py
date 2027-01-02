@@ -756,6 +756,9 @@ def create_app() -> FastAPI:
                     "source_kind": s.source_kind,
                     "verification_status": s.verification_status,
                     "eligible_for_accuracy_claim": s.eligible_for_accuracy_claim,
+                    "max_abs_err_pct": None if s.max_abs_err_pct is None else round(s.max_abs_err_pct, 2),
+                    "evidence_group": s.evidence_group,
+                    "usage_role": s.usage_role,
                     "points": [
                         {
                             "id": p.point_id,
@@ -765,6 +768,12 @@ def create_app() -> FastAPI:
                             "exp": round(p.exp_val, 4),
                             "pred": round(p.pred_val, 4),
                             "err_pct": round(p.err_pct, 2),
+                            "evidence_group": p.evidence_group,
+                            "usage_role": p.usage_role,
+                            "figure_or_table": p.figure_or_table,
+                            "area_basis": p.area_basis,
+                            "dp_tap_location": p.dp_tap_location,
+                            "exp_uncertainty_pct": p.exp_uncertainty_pct,
                         }
                         for p in s.point_results
                     ],

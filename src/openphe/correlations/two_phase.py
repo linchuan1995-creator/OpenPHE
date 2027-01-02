@@ -340,7 +340,7 @@ def _finish_evaporation(h_tp, plate, sat, G_kg_m2s, settings, side, x, *, dryout
         w = min(1.0, max(0.0, (x - float(dryout_onset)) / span))
         h_tp = (1.0 - w) * h_tp + w * h_g
 
-    h_tp *= max(0.2, min(5.0, float(settings.calib_ht_scale)))
+    h_tp *= settings.effective_ht_scale(side)
     return _endpoint_htc(max(300.0, min(65000.0, h_tp)), plate, sat, G_kg_m2s, settings, side, x)
 
 
@@ -460,7 +460,7 @@ def eval_condensation(
     # the original regime selection on the normalized area basis.
     if name != "LongoCond2015":
         h_tp = max(h_tp, h_nusselt)
-    h_tp *= max(0.2, min(5.0, float(settings.calib_ht_scale)))
+    h_tp *= settings.effective_ht_scale(side)
     return _endpoint_htc(max(400.0, min(65000.0, h_tp)), plate, sat, G_kg_m2s, settings, side, x)
 
 
@@ -547,7 +547,7 @@ def _effective_darcy(corr_name, plate, sat, G_kg_m2s, x, settings, side, f_lo=No
         Bd = (sat.rho_l - sat.rho_g) * 9.81 * De_m**2 / sat.sigma
         C_tp = 2.125 * (beta_star ** 9.993) + 0.955
         f_tp = 15.698 * C_tp * (We_m ** (-0.475)) * (Bd ** 0.255) * (rho_ratio ** (-0.571))
-        f_tp_darcy = 4.0 * f_tp * max(0.2, min(5.0, float(settings.calib_dp_scale)))
+        f_tp_darcy = 4.0 * f_tp * settings.effective_dp_scale(side)
         core = f_tp_darcy * (sat.rho_l / rho_h)
         # Engineering blends only need the adjacent phase.
         if xc < .02:

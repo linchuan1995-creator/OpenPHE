@@ -388,8 +388,12 @@
               <div class="field"><label>轴向分段数 N</label><input type="number" min="10" max="120" id="s-nseg" /></div>
               <div class="field form-row-full"><label class="checkbox-row"><input type="checkbox" id="s-auto-mesh" />单工况自动加密复核（最多 120 段，计算较慢）</label></div>
               <div class="field"><label>收敛容差 tol</label><input type="number" step="0.0001" id="s-tol" /></div>
-              <div class="field"><label>传热标定倍率</label><input type="number" step="0.02" id="s-htscale" /></div>
-              <div class="field"><label>压降标定倍率</label><input type="number" step="0.02" id="s-dpscale" /></div>
+              <div class="field"><label>全局传热标定倍率</label><input type="number" step="0.02" id="s-htscale" /></div>
+              <div class="field"><label>全局压降标定倍率</label><input type="number" step="0.02" id="s-dpscale" /></div>
+              <div class="field"><label>热侧传热分侧倍率</label><input type="number" step="0.02" id="s-htscale-hot" /></div>
+              <div class="field"><label>冷侧传热分侧倍率</label><input type="number" step="0.02" id="s-htscale-cold" /></div>
+              <div class="field"><label>热侧压降分侧倍率</label><input type="number" step="0.02" id="s-dpscale-hot" /></div>
+              <div class="field"><label>冷侧压降分侧倍率</label><input type="number" step="0.02" id="s-dpscale-cold" /></div>
               <div class="field form-row-full">
                 <label class="checkbox-row"><input type="checkbox" id="s-wallvisc" />启用单相壁面黏度修正 (μ/μ_w)⁰·¹⁴</label>
               </div>
